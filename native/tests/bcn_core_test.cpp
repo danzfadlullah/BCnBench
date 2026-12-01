@@ -1,0 +1,90 @@
+// Host unit tests for bcn_core extensions (header-only standalone)
+#include "../bcn_core.hpp"
+
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+static bool Near(float a, float b, float eps) {
+    return std::fabs(a - b) <= eps;
+}
+
+int main() {
+    // 1. Solid red BC2 block: first 8 bytes alpha = 0xFF, bytes 8..15 decode as BC1 red
+    uint8_t solidRed[64];
+    for (int i = 0; i < 16; i++) {
+        solidRed[i * 4 + 0] = 255;
+        solidRed[i * 4 + 1] = 0;
+        solidRed[i * 4 + 2] = 0;
+        solidRed[i * 4 + 3] = 255;
+    }
+    uint8_t bc2blk[16];
+    bcn::EncodeBC2Block(solidRed, bc2blk);
+    for (int i = 0; i < 8; i++) assert(bc2blk[i] == 0xFF);
+    uint16_t c0 = (uint16_t)(bc2blk[8] | (bc2blk[9] << 8));
+    uint16_t c1 = (uint16_t)(bc2blk[10] | (bc2blk[11] << 8));
+    int r0, g0, b0, r1, g1, b1;
+    bcn::Unpack565(c0, r0, g0, b0);
+    bcn::Unpack565(c1, r1, g1, b1);
+    assert(r1 == 255 && g1 == 0 && b1 == 0);
+    assert(c0 > c1);
+    std::printf("PASS: BC2 solid red\n");
+
+    // 2. Alpha ramp 0x00/0x11/.../0xFF in BC2 within 1/15
+    uint8_t alphaBlk[64];
+    for (int i = 0; i < 16; i++) {
+        alphaBlk[i * 4 + 0] = 128;
+        alphaBlk[i * 4 + 1] = 64;
+        alphaBlk[i * 4 + 2] = 192;
+        alphaBlk[i * 4 + 3] = (uint8_t)(i * 0x11);
+    }
+    bcn::EncodeBC2Block(alphaBlk, bc2blk);
+    for (int row = 0; row < 4; row++) {
+        uint16_t word = (uint16_t)(bc2blk[row * 2] | (bc2blk[row * 2 + 1] << 8));
+        for (int col = 0; col < 4; col++) {
+            int i = row * 4 + col;
+            uint8_t nib = (uint8_t)((word >> (col * 4)) & 0xF);
+            float decodedA = (float)(nib * 17) / 255.0f;
+            float expectedA = (float)(i * 0x11) / 255.0f;
+            assert(Near(decodedA, expectedA, 1.0f / 15.0f + 1e-4f));
+        }
+    }
+    std::printf("PASS: BC2 4-bit alpha ramp\n");
+
+    // 3. Odd dimensions size checks (17x17 -> 5x5 = 25 blocks)
+    std::vector<uint8_t> img17 = bcn::MakeTestImageRGBA(17, 17);
+    assert(img17.size() == 17 * 17 * 4);
+    assert(bcn::EncodeImageBCn(bcn::MODE_BC1, img17, 17, 17).size() == 25 * 8);
+    assert(bcn::EncodeImageBCn(bcn::MODE_BC2, img17, 17, 17).size() == 25 * 16);
+    assert(bcn::EncodeBC2Image(img17, 17, 17).size() == 25 * 16);
+    assert(bcn::EncodeImageBCn(bcn::MODE_BC3, img17, 17, 17).size() == 25 * 16);
+    assert(bcn::EncodeImageBCn(bcn::MODE_BC4, img17, 17, 17).size() == 25 * 8);
+    assert(bcn::EncodeImageBCn(bcn::MODE_BC5, img17, 17, 17).size() == 25 * 16);
+    assert(bcn::EncodeImageBCn(bcn::MODE_BC7, img17, 17, 17).size() == 25 * 16);
+    assert(std::string(bcn::kModeNames[bcn::MODE_BC2]) == "BC2 (DXT3)");
+    std::printf("PASS: EncodeImageBCn 17x17 block byte sizes\n");
+
+    // 4. MakeTestImageRGBA bands, gradient quadrant, and 4x4 pattern block
+    std::vector<uint8_t> img = bcn::MakeTestImageRGBA(256, 256);
+    for (int band = 0; band < 16; band++) {
+        int y = band * 8;
+        size_t o = ((size_t)y * 256 + 0) * 4;
+        uint8_t er = (uint8_t)(band * 8);
+        uint8_t eg = (uint8_t)(255 - er);
+        uint8_t eb = (uint8_t)((er * 7) & 0xFF);
+        assert(img[o + 0] == er && img[o + 1] == eg && img[o + 2] == eb);
+    }
+    assert(img[((size_t)128 * 256 + 128) * 4 + 0] == 0);
+    assert(img[((size_t)128 * 256 + 255) * 4 + 0] == 255);
+    uint8_t p0 = img[(size_t)(252) * 4 + 0];
+    uint8_t p1 = img[(size_t)(253) * 4 + 0];
+    uint8_t p2 = img[(size_t)(254) * 4 + 0];
+    uint8_t p3 = img[(size_t)(255) * 4 + 0];
+    assert(p0 != p1 && p1 != p2 && p2 != p3 && p0 != p3);
+    std::printf("PASS: MakeTestImageRGBA\n");
+
+    return 0;
+}

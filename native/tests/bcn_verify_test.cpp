@@ -1,0 +1,119 @@
+// Host unit tests for bcn_verify (reference decode & delta)
+#include "../bcn_verify.hpp"
+
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+#include <vector>
+
+static bool Near(float a, float b, float eps = 1e-4f) {
+    return std::fabs(a - b) <= eps;
+}
+
+int main() {
+    // 1. FmtBlockBytes
+    assert(bcn::FmtBlockBytes(bcn::FMT_BC1) == 8);
+    assert(bcn::FmtBlockBytes(bcn::FMT_BC4U) == 8);
+    assert(bcn::FmtBlockBytes(bcn::FMT_BC4S) == 8);
+    assert(bcn::FmtBlockBytes(bcn::FMT_BC2) == 16);
+    assert(bcn::FmtBlockBytes(bcn::FMT_BC3) == 16);
+    assert(bcn::FmtBlockBytes(bcn::FMT_BC5U) == 16);
+    assert(bcn::FmtBlockBytes(bcn::FMT_BC5S) == 16);
+    assert(bcn::FmtBlockBytes(bcn::FMT_BC6HU) == 16);
+    assert(bcn::FmtBlockBytes(bcn::FMT_BC6HS) == 16);
+    assert(bcn::FmtBlockBytes(bcn::FMT_BC7) == 16);
+    std::printf("PASS: FmtBlockBytes\n");
+
+    // 2. BC1 solid red
+    const uint8_t red_bc1[8] = {0x00, 0xF8, 0x00, 0xF8, 0, 0, 0, 0};
+    bcn::RefImage ref;
+    assert(bcn::DecodeReference(bcn::FMT_BC1, red_bc1, sizeof(red_bc1), 4, 4, 8, &ref));
+    assert(!ref.snorm);
+    assert(ref.w == 4 && ref.h == 4);
+    for (int i = 0; i < 16; i++) {
+        assert(Near(ref.rgba[i * 4 + 0], 1.0f));
+        assert(Near(ref.rgba[i * 4 + 1], 0.0f));
+        assert(Near(ref.rgba[i * 4 + 2], 0.0f));
+        assert(Near(ref.rgba[i * 4 + 3], 1.0f));
+    }
+    std::printf("PASS: BC1 solid red\n");
+
+    // 3. BC1 4-colour ramp (c0=white, c1=black, row0 indices 0,1,2,3 -> 0b11_10_01_00 = 0xE4)
+    const uint8_t ramp_bc1[8] = {0xFF, 0xFF, 0x00, 0x00, 0xE4, 0xE4, 0xE4, 0xE4};
+    assert(bcn::DecodeReference(bcn::FMT_BC1, ramp_bc1, sizeof(ramp_bc1), 4, 4, 8, &ref));
+    assert(Near(ref.rgba[0 * 4 + 0], 1.0f, 1.0f / 255.0f));
+    assert(Near(ref.rgba[1 * 4 + 0], 0.0f, 1.0f / 255.0f));
+    assert(Near(ref.rgba[2 * 4 + 0], 2.0f / 3.0f, 1.0f / 255.0f));
+    assert(Near(ref.rgba[3 * 4 + 0], 1.0f / 3.0f, 1.0f / 255.0f));
+    std::printf("PASS: BC1 4-colour interpolation\n");
+
+    // 4. BC4 UNORM: e0=255, e1=0, 8-value mode with indices 0..7 in texels 0..7 and 8..15
+    const uint8_t bc4u[8] = {255, 0, 0x88, 0xC6, 0xFA, 0x88, 0xC6, 0xFA};
+    assert(bcn::DecodeReference(bcn::FMT_BC4U, bc4u, sizeof(bc4u), 4, 4, 8, &ref));
+    assert(!ref.snorm);
+    const float eps4u = 1.0f / 255.0f + 1e-4f;
+    assert(Near(ref.rgba[0 * 4 + 0], 1.0f, eps4u));
+    assert(Near(ref.rgba[1 * 4 + 0], 0.0f, eps4u));
+    assert(Near(ref.rgba[2 * 4 + 0], 6.0f / 7.0f, eps4u));
+    assert(Near(ref.rgba[3 * 4 + 0], 5.0f / 7.0f, eps4u));
+    assert(Near(ref.rgba[4 * 4 + 0], 4.0f / 7.0f, eps4u));
+    assert(Near(ref.rgba[5 * 4 + 0], 3.0f / 7.0f, eps4u));
+    assert(Near(ref.rgba[6 * 4 + 0], 2.0f / 7.0f, eps4u));
+    assert(Near(ref.rgba[7 * 4 + 0], 1.0f / 7.0f, eps4u));
+    std::printf("PASS: BC4 UNORM decode\n");
+
+    // 5. BC4 SNORM: e0=127, e1=-127 (0x81), 8-value mode with indices 0..7
+    const uint8_t bc4s[8] = {127, 0x81, 0x88, 0xC6, 0xFA, 0x88, 0xC6, 0xFA};
+    assert(bcn::DecodeReference(bcn::FMT_BC4S, bc4s, sizeof(bc4s), 4, 4, 8, &ref));
+    assert(ref.snorm);
+    assert(Near(ref.rgba[0 * 4 + 0],  1.0f));
+    assert(Near(ref.rgba[1 * 4 + 0], -1.0f));
+    assert(Near(ref.rgba[2 * 4 + 0],  5.0f / 7.0f));
+    assert(Near(ref.rgba[3 * 4 + 0],  3.0f / 7.0f));
+    assert(Near(ref.rgba[4 * 4 + 0],  1.0f / 7.0f));
+    assert(Near(ref.rgba[5 * 4 + 0], -1.0f / 7.0f));
+    assert(Near(ref.rgba[6 * 4 + 0], -3.0f / 7.0f));
+    assert(Near(ref.rgba[7 * 4 + 0], -5.0f / 7.0f));
+    // Replicated into R,G,B; A=1
+    assert(Near(ref.rgba[2 * 4 + 1], 5.0f / 7.0f));
+    assert(Near(ref.rgba[2 * 4 + 2], 5.0f / 7.0f));
+    assert(Near(ref.rgba[2 * 4 + 3], 1.0f));
+    std::printf("PASS: BC4 SNORM decode\n");
+
+    // 6. Too-small buffer rejected
+    assert(!bcn::DecodeReference(bcn::FMT_BC1, red_bc1, 7, 4, 4, 8, &ref));
+    assert(!bcn::DecodeReference(bcn::FMT_BC3, red_bc1, 8, 4, 4, 16, &ref));
+    std::printf("PASS: Truncated buffer rejection\n");
+
+    // 7. ComputeDelta zero, +0.25 offset, and SNORM_REMAP_2U_MINUS_1
+    assert(bcn::DecodeReference(bcn::FMT_BC1, red_bc1, sizeof(red_bc1), 4, 4, 8, &ref));
+    std::vector<float> gpu = ref.rgba;
+    bcn::Delta d0 = bcn::ComputeDelta(gpu.data(), 4, 4, 16, ref, bcn::ChannelsRGBA(), bcn::SNORM_NONE);
+    assert(d0.pixels == 16);
+    assert(Near(d0.max_v[0], 0.0f) && Near(d0.max_v[1], 0.0f) && Near(d0.max_v[2], 0.0f) && Near(d0.max_v[3], 0.0f));
+
+    gpu[0] -= 0.25f;
+    bcn::Delta d1 = bcn::ComputeDelta(gpu.data(), 4, 4, 16, ref, bcn::ChannelsRGB(), bcn::SNORM_NONE);
+    assert(d1.pixels == 16);
+    assert(Near(d1.max_v[0], 0.25f));
+    assert(Near(d1.max_v[1], 0.0f));
+
+    // SNORM remap test: ref has -1.0 (t3) and +1.0 (t0) in bc4s
+    assert(bcn::DecodeReference(bcn::FMT_BC4S, bc4s, sizeof(bc4s), 4, 4, 8, &ref));
+    std::vector<float> gpuUnorm(16 * 4, 0.5f);
+    for (int i = 0; i < 16; i++) {
+        float u = (ref.rgba[i * 4 + 0] + 1.0f) * 0.5f;
+        gpuUnorm[i * 4 + 0] = u;
+        gpuUnorm[i * 4 + 1] = u;
+        gpuUnorm[i * 4 + 2] = u;
+        gpuUnorm[i * 4 + 3] = 1.0f;
+    }
+    // Texel 1 has ref -1.0 -> u = 0.0 -> 2*u - 1 = -1.0; texel 0 has ref +1.0 -> u = 1.0 -> 2*u - 1 = +1.0
+    assert(Near(gpuUnorm[1 * 4 + 0], 0.0f));
+    assert(Near(gpuUnorm[0 * 4 + 0], 1.0f));
+    bcn::Delta dSnorm = bcn::ComputeDelta(gpuUnorm.data(), 4, 4, 16, ref, bcn::ChannelsRGB(), bcn::SNORM_REMAP_2U_MINUS_1);
+    assert(Near(dSnorm.max_v[0], 0.0f));
+    std::printf("PASS: ComputeDelta & SNORM remap\n");
+
+    return 0;
+}

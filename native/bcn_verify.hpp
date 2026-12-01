@@ -1,0 +1,58 @@
+// bcn_verify.hpp — Pure CPU Reference Decode & Delta Module (No Windows/D3D11 headers)
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+namespace bcn {
+
+enum Fmt {
+    FMT_BC1 = 0,
+    FMT_BC2,
+    FMT_BC3,
+    FMT_BC4U,
+    FMT_BC4S,
+    FMT_BC5U,
+    FMT_BC5S,
+    FMT_BC6HU,
+    FMT_BC6HS,
+    FMT_BC7,
+    FMT_COUNT
+};
+
+const char* FmtName(Fmt fmt);
+int FmtBlockBytes(Fmt fmt);
+
+struct RefImage {
+    int w = 0;
+    int h = 0;
+    std::vector<float> rgba;
+    bool snorm = false;
+};
+
+bool DecodeReference(Fmt fmt, const uint8_t* blocks, size_t bytes,
+                     int w, int h, int row_pitch_bytes, RefImage* out);
+
+void LinearizeSrgb(RefImage* img);
+
+enum SnormMode {
+    SNORM_NONE = 0,
+    SNORM_REMAP_2U_MINUS_1 = 1
+};
+
+struct Delta {
+    float max_v[4] = {};
+    float mean_v[4] = {};
+    int pixels = 0;
+};
+
+Delta ComputeDelta(const float* gpu, int w, int h, int row_floats,
+                   const RefImage& ref, unsigned channels, SnormMode mode);
+
+inline unsigned ChannelsR()    { return 1u; }
+inline unsigned ChannelsRG()   { return 1u | 2u; }
+inline unsigned ChannelsRGB()  { return 1u | 2u | 4u; }
+inline unsigned ChannelsRGBA() { return 1u | 2u | 4u | 8u; }
+
+} // namespace bcn

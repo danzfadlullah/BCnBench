@@ -8,11 +8,14 @@
 #include <d3dcompiler.h>
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
 
+#include "bcn_bench_verify.hpp"
 #include "bcn_core.hpp"
+#include "bcn_options.hpp"
 
 #ifndef D3D_FEATURE_LEVEL_11_1
 #define D3D_FEATURE_LEVEL_11_1 ((D3D_FEATURE_LEVEL)0xb100)
@@ -102,11 +105,12 @@ enum ControlIds {
     ID_BTN_BC7      = 105,
     ID_BTN_RERUN    = 106,
     ID_BTN_SAVE     = 107,
-    ID_LAUNCH_RUN   = 201,
-    ID_LAUNCH_SAVE  = 202,
-    ID_COMBO_RES    = 203,
-    ID_COMBO_PRESET = 204,
-    ID_COMBO_SCOPE  = 205
+    ID_LAUNCH_RUN    = 201,
+    ID_LAUNCH_SAVE   = 202,
+    ID_COMBO_RES     = 203,
+    ID_COMBO_PRESET  = 204,
+    ID_COMBO_SCOPE   = 205,
+    ID_LAUNCH_VERIFY = 206
 };
 
 struct AppState {
@@ -123,6 +127,7 @@ struct AppState {
     HWND comboPreset = nullptr;
     HWND comboScope = nullptr;
     HWND btnLaunchRun = nullptr;
+    HWND btnLaunchVerify = nullptr;
     HWND btnLaunchSave = nullptr;
     HWND statusBanner = nullptr;
 
@@ -143,8 +148,8 @@ struct AppState {
     ID3D11Buffer* ib = nullptr;
     ID3D11Buffer* cb = nullptr;
     ID3D11SamplerState* samp = nullptr;
-    ID3D11ShaderResourceView* srvs[bcn::MODE_COUNT] = {};
-    size_t vramBytes[bcn::MODE_COUNT] = {};
+    ID3D11ShaderResourceView* srvs[bcn::MODE_INTERACTIVE_COUNT] = {};
+    size_t vramBytes[bcn::MODE_INTERACTIVE_COUNT] = {};
 
     // Hardware probe info
     std::string gpuName = "Unknown GPU";
@@ -152,7 +157,7 @@ struct AppState {
     unsigned int deviceId = 0;
     unsigned long long dedicatedVramMB = 0;
     D3D_FEATURE_LEVEL featureLevel = D3D_FEATURE_LEVEL_11_0;
-    bool fmtSupported[bcn::MODE_COUNT] = {};
+    bool fmtSupported[bcn::MODE_INTERACTIVE_COUNT] = {};
     bool bc4Supported = false;
     bool bc6Supported = false;
 
@@ -170,7 +175,7 @@ struct AppState {
     int benchStep = 0;
     int benchFrames = 0;
     double benchStepStart = 0.0;
-    double benchFps[bcn::MODE_COUNT] = {};
+    double benchFps[bcn::MODE_INTERACTIVE_COUNT] = {};
     bool benchDone = false;
 };
 
@@ -211,7 +216,7 @@ static ID3D11ShaderResourceView* CreateTexSRV(ID3D11Device* dev, DXGI_FORMAT fmt
 }
 
 static void ReleaseBenchmarkTextures() {
-    for (int i = 0; i < bcn::MODE_COUNT; i++) {
+    for (int i = 0; i < bcn::MODE_INTERACTIVE_COUNT; i++) {
         if (gApp.srvs[i]) {
             gApp.srvs[i]->Release();
             gApp.srvs[i] = nullptr;
@@ -292,10 +297,46 @@ static void SaveReport() {
     rep.activeMode = gApp.activeMode;
     rep.liveFps = gApp.currentFps;
     rep.benchDone = gApp.benchDone;
-    for (int i = 0; i < bcn::MODE_COUNT; i++) rep.benchFps[i] = gApp.benchFps[i];
+    for (int i = 0; i < bcn::MODE_INTERACTIVE_COUNT; i++) rep.benchFps[i] = gApp.benchFps[i];
 
     bcn::WriteBenchmarkReport("BCnBench_Report.txt", rep);
-    MessageBoxA(gApp.hwnd, "Saved report to BCnBench_Report.txt", "BCn Bench", MB_OK | MB_ICONINFORMATION);
+    MessageBoxA(gApp.hwnd, "Saved report to BCnBench_Report.txt (use Run Verification for BCnBench_RESULT.txt)", "BCn Bench", MB_OK | MB_ICONINFORMATION);
+}
+
+static void RunVerificationFromLauncher() {
+    if (!gApp.dev || !gApp.ctx) return;
+    if (gApp.btnLaunchRun) EnableWindow(gApp.btnLaunchRun, FALSE);
+    if (gApp.btnLaunchVerify) EnableWindow(gApp.btnLaunchVerify, FALSE);
+    if (gApp.btnLaunchSave) EnableWindow(gApp.btnLaunchSave, FALSE);
+    if (gApp.statusBanner) {
+        SetWindowTextA(gApp.statusBanner, "Running D3D11 BC1-BC7 verification & readback suite... please wait.");
+        UpdateWindow(gApp.hwnd);
+    }
+
+    bcn::Options opt{};
+    opt.full = true;
+    opt.verify = true;
+    bcn::VerifySummary summary{};
+    int code = bcn::RunVerification(gApp.dev, gApp.ctx, opt, "BCnBench_RESULT.txt", &summary);
+
+    if (gApp.btnLaunchRun) EnableWindow(gApp.btnLaunchRun, TRUE);
+    if (gApp.btnLaunchVerify) EnableWindow(gApp.btnLaunchVerify, TRUE);
+    if (gApp.btnLaunchSave) EnableWindow(gApp.btnLaunchSave, TRUE);
+    if (gApp.statusBanner) {
+        SetWindowTextA(gApp.statusBanner, "Verification complete — results written to BCnBench_RESULT.txt.");
+    }
+
+    char msg[512];
+    std::snprintf(msg, sizeof(msg),
+        "D3D11 BCn Verification Complete (%s)\n\n"
+        "Pass: %d  |  Fail: %d  |  Skipped: %d  |  Limited: %d\n"
+        "Total Uploads: %d  |  Exit Code: %d\n\n"
+        "Detailed results written to BCnBench_RESULT.txt",
+        gApp.gpuName.c_str(),
+        summary.pass, summary.fail, summary.skipped, summary.limited,
+        summary.uploads, code);
+    MessageBoxA(gApp.hwnd, msg, "BCn Bench Verification Results",
+                code == 0 ? (MB_OK | MB_ICONINFORMATION) : (MB_OK | MB_ICONWARNING));
 }
 
 static bool InitD3D11DeviceAndPipeline(HWND hWnd) {
@@ -444,7 +485,7 @@ static void StartBenchmarkFromLauncher() {
 
     if (resIdx >= 0 && resIdx < 3) gApp.selectedResolution = bcn::kResolutions[resIdx];
     if (preIdx >= 0 && preIdx < bcn::PRESET_COUNT) gApp.selectedPreset = (bcn::TexPreset)preIdx;
-    gApp.selectedScope = (scpIdx >= 0 && scpIdx <= bcn::MODE_COUNT) ? scpIdx : 0;
+    gApp.selectedScope = (scpIdx >= 0 && scpIdx <= bcn::MODE_INTERACTIVE_COUNT) ? scpIdx : 0;
 
     if (gApp.statusBanner) {
         SetWindowTextA(gApp.statusBanner, "Encoding BCn textures for benchmark... please wait.");
@@ -455,7 +496,7 @@ static void StartBenchmarkFromLauncher() {
 
     gApp.benchDone = false;
     gApp.benchRunning = true;
-    for (int i = 0; i < bcn::MODE_COUNT; i++) gApp.benchFps[i] = 0.0;
+    for (int i = 0; i < bcn::MODE_INTERACTIVE_COUNT; i++) gApp.benchFps[i] = 0.0;
 
     if (gApp.selectedScope == 0) {
         gApp.benchStep = 0;
@@ -663,21 +704,23 @@ static void CreateUIControls(HWND hWnd, HINSTANCE hInst) {
     gApp.comboScope = CreateWindowA("COMBOBOX", "", WS_CHILD | CBS_DROPDOWNLIST | WS_VSCROLL,
         588, 366, 260, 200, hWnd, (HMENU)(intptr_t)ID_COMBO_SCOPE, hInst, nullptr);
     SendMessageA(gApp.comboScope, CB_ADDSTRING, 0, (LPARAM)"All Formats (RGBA8 + BC1-BC7)");
-    for (int i = 0; i < bcn::MODE_COUNT; i++) {
+    for (int i = 0; i < bcn::MODE_INTERACTIVE_COUNT; i++) {
         SendMessageA(gApp.comboScope, CB_ADDSTRING, 0, (LPARAM)bcn::kModeNames[i]);
     }
     SendMessageA(gApp.comboScope, CB_SETCURSEL, 0, 0);
 
     gApp.btnLaunchRun = CreateWindowA("BUTTON", "Run Benchmark", WS_CHILD | BS_DEFPUSHBUTTON,
-        48, 424, 220, 42, hWnd, (HMENU)(intptr_t)ID_LAUNCH_RUN, hInst, nullptr);
+        48, 424, 190, 42, hWnd, (HMENU)(intptr_t)ID_LAUNCH_RUN, hInst, nullptr);
+    gApp.btnLaunchVerify = CreateWindowA("BUTTON", "Run Verification", WS_CHILD | BS_PUSHBUTTON,
+        252, 424, 190, 42, hWnd, (HMENU)(intptr_t)ID_LAUNCH_VERIFY, hInst, nullptr);
     gApp.btnLaunchSave = CreateWindowA("BUTTON", "Save Probe Report (.txt)", WS_CHILD | BS_PUSHBUTTON,
-        286, 424, 210, 42, hWnd, (HMENU)(intptr_t)ID_LAUNCH_SAVE, hInst, nullptr);
-    gApp.statusBanner = CreateWindowA("STATIC", "Idle — 3D renderer will not start until you click Run Benchmark.",
+        456, 424, 210, 42, hWnd, (HMENU)(intptr_t)ID_LAUNCH_SAVE, hInst, nullptr);
+    gApp.statusBanner = CreateWindowA("STATIC", "Idle — 3D renderer will not start until you click Run Benchmark or Run Verification.",
         WS_CHILD, 28, 514, 900, 24, hWnd, nullptr, hInst, nullptr);
 
     gApp.launcherCtrls = {
         gApp.comboRes, gApp.comboPreset, gApp.comboScope,
-        gApp.btnLaunchRun, gApp.btnLaunchSave, gApp.statusBanner
+        gApp.btnLaunchRun, gApp.btnLaunchVerify, gApp.btnLaunchSave, gApp.statusBanner
     };
     for (HWND h : gApp.launcherCtrls) SendMessageA(h, WM_SETFONT, (WPARAM)gApp.uiFont, TRUE);
 
@@ -726,6 +769,8 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
             int id = LOWORD(wp);
             if (id == ID_LAUNCH_RUN) {
                 StartBenchmarkFromLauncher();
+            } else if (id == ID_LAUNCH_VERIFY) {
+                RunVerificationFromLauncher();
             } else if (id == ID_LAUNCH_SAVE || id == ID_BTN_SAVE) {
                 SaveReport();
             } else if (id == ID_BTN_BACK) {
@@ -741,7 +786,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
                 gApp.benchFrames = 0;
                 gApp.benchStepStart = NowMs();
                 gApp.activeMode = bcn::MODE_RAW;
-                for (int i = 0; i < bcn::MODE_COUNT; i++) gApp.benchFps[i] = 0.0;
+                for (int i = 0; i < bcn::MODE_INTERACTIVE_COUNT; i++) gApp.benchFps[i] = 0.0;
                 UpdateHudText();
             }
             return 0;
@@ -782,6 +827,26 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
+    bcn::Options cliOpt = bcn::ParseOptions(__argc, __argv);
+    if (cliOpt.error != nullptr) {
+        MessageBoxA(nullptr, cliOpt.error, "BCn Bench CLI Error", MB_OK | MB_ICONERROR);
+        ExitProcess(2);
+    }
+    if (cliOpt.verify) {
+        D3D_FEATURE_LEVEL reqLevels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0 };
+        D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+        ID3D11Device* offDev = nullptr;
+        ID3D11DeviceContext* offCtx = nullptr;
+        if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
+            reqLevels, 3, D3D11_SDK_VERSION, &offDev, &fl, &offCtx))) {
+            ExitProcess(2);
+        }
+        int exitCode = bcn::RunVerification(offDev, offCtx, cliOpt, "BCnBench_RESULT.txt");
+        offCtx->Release();
+        offDev->Release();
+        ExitProcess((UINT)exitCode);
+    }
+
     WNDCLASSA wc{};
     wc.lpfnWndProc = WndProc;
     wc.hInstance = hInst;
@@ -854,11 +919,11 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
                         MessageBoxA(gApp.hwnd, summary, "BCn Bench Results", MB_OK | MB_ICONINFORMATION);
                     } else {
                         gApp.benchStep++;
-                        while (gApp.benchStep < bcn::MODE_COUNT && !gApp.srvs[gApp.benchStep]) {
+                        while (gApp.benchStep < bcn::MODE_INTERACTIVE_COUNT && !gApp.srvs[gApp.benchStep]) {
                             gApp.benchFps[gApp.benchStep] = 0.0;
                             gApp.benchStep++;
                         }
-                        if (gApp.benchStep >= bcn::MODE_COUNT) {
+                        if (gApp.benchStep >= bcn::MODE_INTERACTIVE_COUNT) {
                             gApp.benchRunning = false;
                             gApp.benchDone = true;
                             UpdateHudText();

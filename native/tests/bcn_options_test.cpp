@@ -1,0 +1,69 @@
+// Host unit tests for bcn_options
+#include "../bcn_options.hpp"
+
+#include <cassert>
+#include <cstdio>
+
+int main() {
+    {
+        char arg0[] = "BCnBench";
+        char* argv[] = { arg0 };
+        bcn::Options o = bcn::ParseOptions(1, argv);
+        assert(!o.verify);
+        assert(!o.quick);
+        assert(!o.full);
+        assert(!o.legacy);
+        assert(o.error == nullptr);
+    }
+    {
+        char arg0[] = "BCnBench";
+        char arg1[] = "--quick";
+        char* argv[] = { arg0, arg1 };
+        bcn::Options o = bcn::ParseOptions(2, argv);
+        assert(o.quick && o.verify && o.error == nullptr);
+    }
+    {
+        char arg0[] = "BCnBench";
+        char arg1[] = "--full";
+        char* argv[] = { arg0, arg1 };
+        bcn::Options o = bcn::ParseOptions(2, argv);
+        assert(o.full && o.verify && o.error == nullptr);
+    }
+    {
+        char arg0[] = "BCnBench";
+        char arg1[] = "--formats=BC1_UNORM,BC7_SRGB";
+        char* argv[] = { arg0, arg1 };
+        bcn::Options o = bcn::ParseOptions(2, argv);
+        assert(o.error == nullptr);
+        assert(bcn::FormatEnabled(o, "BC1_UNORM"));
+        assert(bcn::FormatEnabled(o, "BC7_SRGB"));
+        assert(!bcn::FormatEnabled(o, "BC3_UNORM"));
+        assert(!bcn::FormatEnabled(o, "BC1"));
+    }
+    {
+        char arg0[] = "BCnBench";
+        char arg1[] = "--legacy";
+        char* argv[] = { arg0, arg1 };
+        bcn::Options o = bcn::ParseOptions(2, argv);
+        assert(o.legacy && o.error == nullptr);
+    }
+    {
+        char arg0[] = "BCnBench";
+        char arg1[] = "--bogus";
+        char* argv[] = { arg0, arg1 };
+        bcn::Options o = bcn::ParseOptions(2, argv);
+        assert(o.error != nullptr);
+    }
+    {
+        char arg0[] = "BCnBench";
+        char arg1[] = "--formats=BC1";
+        char arg2[] = "--full";
+        char* argv[] = { arg0, arg1, arg2 };
+        bcn::Options o = bcn::ParseOptions(3, argv);
+        assert(o.error == nullptr && o.full && o.verify);
+        assert(bcn::FormatEnabled(o, "BC1"));
+        assert(!bcn::FormatEnabled(o, "BC3"));
+    }
+    std::printf("PASS: bcn_options_test\n");
+    return 0;
+}

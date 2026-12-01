@@ -8,8 +8,26 @@ on:
   workflow_dispatch:
 
 jobs:
+  host-tests:
+    name: C++ Host Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compile and run all C++ host tests
+        run: |
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror native/tests/bcn_verify_test.cpp native/bcn_verify.cpp -o /tmp/t1 && /tmp/t1
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror native/tests/bcn_result_test.cpp native/bcn_result.cpp -o /tmp/t2 && /tmp/t2
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror native/tests/bcn_options_test.cpp -o /tmp/t3 && /tmp/t3
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror native/tests/bcn_core_test.cpp -o /tmp/t4 && /tmp/t4
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror native/tests/bcn_snorm_test.cpp native/bcn_verify.cpp -o /tmp/t5 && /tmp/t5
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror native/tests/bcn_bc6h_test.cpp native/bcn_bc6h.cpp native/bcn_verify.cpp -o /tmp/t6 && /tmp/t6
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror native/tests/bcn_bench_verify_test.cpp -o /tmp/t7 && /tmp/t7
+
   build-windows:
     name: Windows (x64 & x32 Direct3D 11)
+    needs: host-tests
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -25,9 +43,9 @@ jobs:
       - name: Compile Windows x64 and x32 executables
         run: |
           mkdir -p release/windows
-          x86_64-w64-mingw32-g++ -O2 -std=c++17 native/BCnBench.cpp -o release/windows/BCnBench_x64.exe \
+          x86_64-w64-mingw32-g++ -O2 -std=c++17 native/*.cpp -o release/windows/BCnBench_x64.exe \
             -static -static-libgcc -static-libstdc++ -mwindows -ld3d11 -ldxgi -lgdi32 -luser32
-          i686-w64-mingw32-g++ -O2 -std=c++17 native/BCnBench.cpp -o release/windows/BCnBench_x32.exe \
+          i686-w64-mingw32-g++ -O2 -std=c++17 native/*.cpp -o release/windows/BCnBench_x32.exe \
             -static -static-libgcc -static-libstdc++ -mwindows -ld3d11 -ldxgi -lgdi32 -luser32
           file release/windows/BCnBench_x64.exe release/windows/BCnBench_x32.exe
 
@@ -39,6 +57,7 @@ jobs:
 
   build-linux:
     name: Linux (x64 OpenGL/GLX)
+    needs: host-tests
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -52,7 +71,7 @@ jobs:
       - name: Compile Linux x64 binary
         run: |
           mkdir -p release/linux
-          g++ -O2 -std=c++17 native/BCnBenchLinux.cpp -o release/linux/BCnBench_linux_x64 \
+          g++ -O2 -std=c++17 native/linux/BCnBenchLinux.cpp -o release/linux/BCnBench_linux_x64 \
             -lX11 -lGL -ldl -lpthread
           file release/linux/BCnBench_linux_x64
 

@@ -1,0 +1,144 @@
+// bcn_bench_verify.hpp — Windows-header-free verification cases, HLSL shader source & entry API
+#pragma once
+
+#include "bcn_options.hpp"
+#include "bcn_verify.hpp"
+
+#include <cmath>
+#include <vector>
+
+struct ID3D11Device;
+struct ID3D11DeviceContext;
+
+namespace bcn {
+
+struct VerifyCase {
+    Fmt fmt;
+    bool srgb;
+    int w;
+    int h;
+    int mips;
+    int layers;
+    int depth;
+    int src_row_pitch_pad;
+    const char* name;
+    bool subrect_skipped;
+};
+
+struct VerifySummary {
+    int pass = 0;
+    int fail = 0;
+    int skipped = 0;
+    int required_skipped = 0;
+    int limited = 0;
+    int uploads = 0;
+    int exit_code = 0;
+};
+
+inline int CalcMaxMips(int w, int h) {
+    int m = 1;
+    int dim = (w > h) ? w : h;
+    while (dim > 1) {
+        dim >>= 1;
+        m++;
+    }
+    return m;
+}
+
+inline std::vector<VerifyCase> VerificationCases(const Options& opt) {
+    std::vector<VerifyCase> all;
+    auto push = [&](Fmt fmt, bool srgb, int w, int h, int mips, int layers, int depth,
+                    int pad, const char* name, bool subrect_skipped) {
+        if (!FormatEnabled(opt, name)) return;
+        all.push_back({ fmt, srgb, w, h, mips, layers, depth, pad, name, subrect_skipped });
+    };
+
+    if (opt.quick) {
+        push(FMT_BC1, false, 256, 256, 1, 1, 1, 0, "BC1_UNORM", false);
+        push(FMT_BC3, false, 256, 256, 1, 1, 1, 0, "BC3_UNORM", false);
+        push(FMT_BC5U, false, 256, 256, 1, 1, 1, 0, "BC5_UNORM", false);
+        push(FMT_BC7, false, 256, 256, 1, 1, 1, 0, "BC7_UNORM", false);
+        return all;
+    }
+
+    // 8-bit UNORM & SRGB matrix (Task 3 & 4)
+    push(FMT_BC1, false, 256, 256, 1, 1, 1, 0, "BC1_UNORM", false);
+    push(FMT_BC1, true,  256, 256, 1, 1, 1, 0, "BC1_SRGB",  false);
+    push(FMT_BC2, false, 256, 256, 1, 1, 1, 0, "BC2_UNORM", false);
+    push(FMT_BC2, true,  256, 256, 1, 1, 1, 0, "BC2_SRGB",  false);
+    push(FMT_BC3, false, 256, 256, 1, 1, 1, 0, "BC3_UNORM", false);
+    push(FMT_BC3, true,  256, 256, 1, 1, 1, 0, "BC3_SRGB",  false);
+    push(FMT_BC7, false, 256, 256, 1, 1, 1, 0, "BC7_UNORM", false);
+    push(FMT_BC7, true,  256, 256, 1, 1, 1, 0, "BC7_SRGB",  false);
+
+    // BC4 / BC5 UNORM & SNORM (Task 5)
+    push(FMT_BC4U, false, 256, 256, 1, 1, 1, 0, "BC4_UNORM", false);
+    push(FMT_BC4S, false, 256, 256, 1, 1, 1, 0, "BC4_SNORM", false);
+    push(FMT_BC5U, false, 256, 256, 1, 1, 1, 0, "BC5_UNORM", false);
+    push(FMT_BC5S, false, 256, 256, 1, 1, 1, 0, "BC5_SNORM", false);
+
+    // Sizes, mip chains, arrays, 3D, pitch & subrect (Task 6)
+    push(FMT_BC1, false, 256, 256, 9, 1, 1, 0,  "BC1_mips9",        false);
+    push(FMT_BC1, false,   1,   1, 1, 1, 1, 0,  "BC1_1x1",          false);
+    push(FMT_BC1, false,   2,   2, 1, 1, 1, 0,  "BC1_2x2",          false);
+    push(FMT_BC1, false,   7,   3, 1, 1, 1, 0,  "BC1_7x3",          false);
+    push(FMT_BC1, false,  15,  17, 1, 1, 1, 0,  "BC1_15x17",        false);
+    push(FMT_BC1, false, 130,  66, 1, 1, 1, 0,  "BC1_130x66",       false);
+    push(FMT_BC3, false,  64,  64, 1, 2, 1, 0,  "BC3_array2",       false);
+    push(FMT_BC1, false,  64,  64, 1, 1, 2, 0,  "BC1_3d2",          false);
+    push(FMT_BC3, false,  64,  64, 1, 1, 1, 64, "BC3_padded_pitch", false);
+    push(FMT_BC3, false,  64,  64, 1, 1, 1, 0,  "BC3_subrect",      true);
+
+    // Memory-heavy 2048x2048 at the end
+    push(FMT_BC1, false, 2048, 2048, 1, 1, 1, 0, "BC1_2048", false);
+
+    return all;
+}
+
+inline const char* PsSource() {
+    return R"(
+cbuffer VerifyCB : register(b0) {
+    uint2 texSize;
+    uint mode;
+    uint slice;
+    float sliceW;
+    float3 _pad;
+};
+
+Texture2D<float4> tex2d : register(t0);
+Texture2DArray<float4> texArr : register(t1);
+Texture3D<float4> tex3d : register(t2);
+SamplerState sampPoint : register(s0);
+
+struct VSOut {
+    float4 pos : SV_POSITION;
+    nointerpolation uint tag : TEXCOORD0;
+};
+
+VSOut VSMain(uint vid : SV_VertexID) {
+    VSOut o;
+    float2 uv = float2((vid << 1) & 2, vid & 2);
+    o.pos = float4(uv * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f), 0.0f, 1.0f);
+    o.tag = vid;
+    return o;
+}
+
+float4 PSMain(VSOut input) : SV_TARGET {
+    float2 size = float2(texSize);
+    float2 uv = (floor(input.pos.xy) + 0.5f) / size;
+    if (mode == 1u) {
+        return texArr.SampleLevel(sampPoint, float3(uv, (float)slice), 0.0f);
+    }
+    if (mode == 2u) {
+        return tex3d.SampleLevel(sampPoint, float3(uv, sliceW), 0.0f);
+    }
+    return tex2d.SampleLevel(sampPoint, uv, 0.0f);
+}
+)";
+}
+
+int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
+                    const Options& opt, const char* out_path,
+                    VerifySummary* summary_out = nullptr);
+
+} // namespace bcn

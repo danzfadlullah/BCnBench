@@ -177,10 +177,10 @@ export const WindowsExportView: React.FC<WindowsExportViewProps> = ({
                 Launch your Winlator container configured with <span className="text-slate-200 font-medium">Turnip + DXVK</span> (or <span className="text-slate-200 font-medium">VirGL + WineD3D</span> for non-Adreno GPUs).
               </li>
               <li>
-                Double-click the executable to open the <span className="text-slate-200 font-medium">Launcher</span>—review your GPU adapter and BC1–BC7 flags, pick resolution and preset, then click <span className="text-amber-300 font-medium">Run Benchmark</span>.
+                Double-click the executable to open the <span className="text-slate-200 font-medium">Launcher</span>—review your GPU adapter and BC1–BC7 flags, pick resolution and preset, then click <span className="text-amber-300 font-medium">Run Benchmark</span> or <span className="text-sky-300 font-medium">Run Verification</span> (or run with <span className="font-mono text-slate-200">--full</span> / <span className="font-mono text-slate-200">--quick</span> CLI flags).
               </li>
               <li>
-                Press <span className="font-mono text-slate-200">1–5</span> to switch formats, <span className="font-mono text-slate-200">B</span> to re-run the sweep, and <span className="font-mono text-slate-200">S</span> to export <span className="font-mono text-slate-200">BCnBench_Report.txt</span>.
+                Press <span className="font-mono text-slate-200">1–5</span> to switch formats, <span className="font-mono text-slate-200">B</span> to re-run the sweep, and <span className="font-mono text-slate-200">S</span> to export <span className="font-mono text-slate-200">BCnBench_Report.txt</span> (verification writes <span className="font-mono text-slate-200">BCnBench_RESULT.txt</span>).
               </li>
             </ol>
           </div>

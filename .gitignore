@@ -10,6 +10,7 @@ release/
 # Logs & generated reports
 *.log
 BCnBench_Report.txt
+BCnBench_RESULT.txt
 
 # Environment files
 .env*

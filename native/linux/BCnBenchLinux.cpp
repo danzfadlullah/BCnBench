@@ -1,5 +1,5 @@
 // BCnBenchLinux.cpp — Launcher-First Native Linux X11 + OpenGL/GLX BC1–BC7 GPU Benchmark
-// Build: g++ -O2 -std=c++17 native/BCnBenchLinux.cpp -o public/BCnBench_linux_x64 -lX11 -lGL -ldl -lpthread
+// Build: g++ -O2 -std=c++17 native/linux/BCnBenchLinux.cpp -o public/BCnBench_linux_x64 -lX11 -lGL -ldl -lpthread
 
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
@@ -14,7 +14,7 @@
 #include <vector>
 #include <algorithm>
 
-#include "bcn_core.hpp"
+#include "../bcn_core.hpp"
 
 #ifndef GL_COMPRESSED_RGBA_S3TC_DXT1_EXT
 #define GL_COMPRESSED_RGBA_S3TC_DXT1_EXT 0x83F1
@@ -65,11 +65,11 @@ struct LinuxAppState {
     bool supS3tc = false;
     bool supRgtc = false;
     bool supBptc = false;
-    bool fmtSupported[bcn::MODE_COUNT] = {};
+    bool fmtSupported[bcn::MODE_INTERACTIVE_COUNT] = {};
 
     // Textures
-    GLuint glTexIds[bcn::MODE_COUNT] = {};
-    size_t vramBytes[bcn::MODE_COUNT] = {};
+    GLuint glTexIds[bcn::MODE_INTERACTIVE_COUNT] = {};
+    size_t vramBytes[bcn::MODE_INTERACTIVE_COUNT] = {};
 
     // Launcher options
     AppViewState viewState = STATE_LAUNCHER;
@@ -86,7 +86,7 @@ struct LinuxAppState {
     int benchStep = 0;
     int benchFrames = 0;
     double benchStepStart = 0.0;
-    double benchFps[bcn::MODE_COUNT] = {};
+    double benchFps[bcn::MODE_INTERACTIVE_COUNT] = {};
     bool benchDone = false;
     std::string statusMsg = "Idle — 3D renderer will not start until you click Run Benchmark.";
 
@@ -147,7 +147,7 @@ static void DrawButton(const UiRect& r, const std::string& label, bool primary, 
 static void ReleaseBenchmarkTextures() {
     if (gApp.glCtx && gApp.glWin) {
         glXMakeCurrent(gApp.dpy, gApp.glWin, gApp.glCtx);
-        for (int i = 0; i < bcn::MODE_COUNT; i++) {
+        for (int i = 0; i < bcn::MODE_INTERACTIVE_COUNT; i++) {
             if (gApp.glTexIds[i] != 0) {
                 glDeleteTextures(1, &gApp.glTexIds[i]);
                 gApp.glTexIds[i] = 0;
@@ -216,7 +216,7 @@ static void SaveReport() {
     rep.activeMode = gApp.activeMode;
     rep.liveFps = gApp.currentFps;
     rep.benchDone = gApp.benchDone;
-    for (int i = 0; i < bcn::MODE_COUNT; i++) rep.benchFps[i] = gApp.benchFps[i];
+    for (int i = 0; i < bcn::MODE_INTERACTIVE_COUNT; i++) rep.benchFps[i] = gApp.benchFps[i];
 
     if (bcn::WriteBenchmarkReport("BCnBench_Report.txt", rep)) {
         gApp.statusMsg = "Saved report to BCnBench_Report.txt";
@@ -340,7 +340,7 @@ static void StartBenchmarkFromLauncher() {
     gApp.viewState = STATE_BENCHMARK;
     gApp.benchDone = false;
     gApp.benchRunning = true;
-    for (int i = 0; i < bcn::MODE_COUNT; i++) gApp.benchFps[i] = 0.0;
+    for (int i = 0; i < bcn::MODE_INTERACTIVE_COUNT; i++) gApp.benchFps[i] = 0.0;
 
     if (gApp.selectedScope == 0) {
         gApp.benchStep = 0;
@@ -608,11 +608,11 @@ int main(int argc, char** argv) {
                     DrawBenchmarkHud();
                 } else {
                     gApp.benchStep++;
-                    while (gApp.benchStep < bcn::MODE_COUNT && !gApp.glTexIds[gApp.benchStep]) {
+                    while (gApp.benchStep < bcn::MODE_INTERACTIVE_COUNT && !gApp.glTexIds[gApp.benchStep]) {
                         gApp.benchFps[gApp.benchStep] = 0.0;
                         gApp.benchStep++;
                     }
-                    if (gApp.benchStep >= bcn::MODE_COUNT) {
+                    if (gApp.benchStep >= bcn::MODE_INTERACTIVE_COUNT) {
                         gApp.benchRunning = false;
                         gApp.benchDone = true;
                         DrawBenchmarkHud();

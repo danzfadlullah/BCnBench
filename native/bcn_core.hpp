@@ -1,4 +1,4 @@
-// bcn_core.hpp — Shared BC1/BC3/BC4/BC5/BC7 Encoders, Procedural PBR Textures & Matrix Math
+// bcn_core.hpp — Shared BC1/BC2/BC3/BC4/BC5/BC7 Encoders, Procedural PBR Textures & Matrix Math
 #pragma once
 
 #include <algorithm>
@@ -18,7 +18,12 @@ enum TexMode {
     MODE_BC3 = 2,
     MODE_BC5 = 3,
     MODE_BC7 = 4,
-    MODE_COUNT = 5
+    MODE_INTERACTIVE_COUNT = 5,
+    MODE_BC2 = 5,
+    MODE_BC4 = 6,
+    MODE_BC4_SNORM = 7,
+    MODE_BC5_SNORM = 8,
+    MODE_COUNT = 9
 };
 
 enum TexPreset {
@@ -33,7 +38,11 @@ static const char* kModeNames[MODE_COUNT] = {
     "BC1 (DXT1)",
     "BC3 (DXT5)",
     "BC5 (Normal)",
-    "BC7 (BPTC)"
+    "BC7 (BPTC)",
+    "BC2 (DXT3)",
+    "BC4 (RGTC1 UNORM)",
+    "BC4 (RGTC1 SNORM)",
+    "BC5 (RGTC2 SNORM)"
 };
 
 static const char* kPresetNames[PRESET_COUNT] = {
@@ -100,7 +109,7 @@ inline void MatPerspLH(float fovY, float aspect, float zn, float zf, float* out)
     out[14] = (-zn * zf) / (zf - zn);
 }
 
-// --- BC1 / BC3 / BC4 / BC5 / BC7 Block Encoders ---
+// --- BC1 / BC2 / BC3 / BC4 / BC5 / BC7 Block Encoders ---
 inline uint8_t ClampB(int v) {
     return (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
 }
@@ -155,6 +164,19 @@ inline void EncodeBC1Block(const uint8_t* blk, uint8_t* out) {
     std::memcpy(out + 4, &idx, 4);
 }
 
+inline void EncodeBC2Block(const uint8_t* blk, uint8_t* out) {
+    for (int row = 0; row < 4; row++) {
+        uint16_t packed = 0;
+        for (int col = 0; col < 4; col++) {
+            uint8_t a4 = (uint8_t)((blk[(row * 4 + col) * 4 + 3] * 15 + 127) / 255);
+            packed |= (uint16_t)(a4 << (col * 4));
+        }
+        out[row * 2 + 0] = (uint8_t)(packed & 0xFF);
+        out[row * 2 + 1] = (uint8_t)(packed >> 8);
+    }
+    EncodeBC1Block(blk, out + 8);
+}
+
 inline void EncodeBC4ChannelBlock(const uint8_t* blk, int ch, uint8_t* out) {
     int mn = 255, mx = 0;
     for (int i = 0; i < 16; i++) {
@@ -177,6 +199,94 @@ inline void EncodeBC4ChannelBlock(const uint8_t* blk, int ch, uint8_t* out) {
         bits |= ((uint64_t)best) << (i * 3);
     }
     for (int b = 0; b < 6; b++) out[2 + b] = (uint8_t)((bits >> (b * 8)) & 0xFF);
+}
+
+inline void EncodeBC4ChannelBlockSignedStrided(const int8_t* blk, int ch, int stride, uint8_t* out) {
+    int mn = 127, mx = -127;
+    for (int i = 0; i < 16; i++) {
+        int v = std::max(-127, (int)blk[i * stride + ch]);
+        mn = std::min(mn, v);
+        mx = std::max(mx, v);
+    }
+    out[0] = (uint8_t)(int8_t)mx;
+    out[1] = (uint8_t)(int8_t)mn;
+    if (mx == mn) {
+        std::memset(out + 2, 0, 6);
+        return;
+    }
+    // mx > mn in signed order -> 8-value interpolation mode
+    float pal[8];
+    pal[0] = (float)mx;
+    pal[1] = (float)mn;
+    for (int k = 1; k <= 6; k++) {
+        pal[k + 1] = ((float)(7 - k) * (float)mx + (float)k * (float)mn) / 7.0f;
+    }
+    uint64_t bits = 0;
+    for (int i = 0; i < 16; i++) {
+        float v = (float)std::max(-127, (int)blk[i * stride + ch]);
+        int best = 0;
+        float bestD = 1e9f;
+        for (int p = 0; p < 8; p++) {
+            float d = std::fabs(v - pal[p]);
+            if (d < bestD) { bestD = d; best = p; }
+        }
+        bits |= ((uint64_t)best) << (i * 3);
+    }
+    for (int b = 0; b < 6; b++) out[2 + b] = (uint8_t)((bits >> (b * 8)) & 0xFF);
+}
+
+inline void EncodeBC4ChannelBlockSigned(const int8_t* blk, int ch, uint8_t* out) {
+    EncodeBC4ChannelBlockSignedStrided(blk, ch, 4, out);
+}
+
+inline std::vector<uint8_t> EncodeBC4SignedImage(const std::vector<int8_t>& channel,
+                                                 int w, int h, int stride) {
+    int bxCount = std::max(1, (w + 3) / 4);
+    int byCount = std::max(1, (h + 3) / 4);
+    std::vector<uint8_t> out((size_t)bxCount * byCount * 8);
+    int8_t blk[16];
+    size_t off = 0;
+    for (int by = 0; by < byCount; by++) {
+        for (int bx = 0; bx < bxCount; bx++) {
+            for (int y = 0; y < 4; y++) {
+                int sy = std::min(by * 4 + y, h - 1);
+                for (int x = 0; x < 4; x++) {
+                    int sx = std::min(bx * 4 + x, w - 1);
+                    blk[y * 4 + x] = channel[((size_t)sy * w + sx) * (size_t)stride];
+                }
+            }
+            EncodeBC4ChannelBlockSignedStrided(blk, 0, 1, &out[off]);
+            off += 8;
+        }
+    }
+    return out;
+}
+
+inline std::vector<uint8_t> EncodeBC5SignedImage(const std::vector<int8_t>& chR,
+                                                 const std::vector<int8_t>& chG,
+                                                 int w, int h) {
+    int bxCount = std::max(1, (w + 3) / 4);
+    int byCount = std::max(1, (h + 3) / 4);
+    std::vector<uint8_t> out((size_t)bxCount * byCount * 16);
+    int8_t blkR[16], blkG[16];
+    size_t off = 0;
+    for (int by = 0; by < byCount; by++) {
+        for (int bx = 0; bx < bxCount; bx++) {
+            for (int y = 0; y < 4; y++) {
+                int sy = std::min(by * 4 + y, h - 1);
+                for (int x = 0; x < 4; x++) {
+                    int sx = std::min(bx * 4 + x, w - 1);
+                    size_t idx = (size_t)sy * w + sx;
+                    blkR[y * 4 + x] = chR[idx];
+                    blkG[y * 4 + x] = chG[idx];
+                }
+            }
+            EncodeBC4ChannelBlockSignedStrided(blkR, 0, 1, &out[off]);
+            EncodeBC4ChannelBlockSignedStrided(blkG, 0, 1, &out[off + 8]);
+            off += 16;
+        }
+    }
+    return out;
 }
 
 inline void EncodeBC7Mode6Block(const uint8_t* blk, uint8_t* out) {
@@ -237,7 +347,7 @@ inline std::vector<uint8_t> EncodeImageBCn(TexMode mode, const std::vector<uint8
     if (mode == MODE_RAW) return rgba;
     int bxCount = std::max(1, (w + 3) / 4);
     int byCount = std::max(1, (h + 3) / 4);
-    int bpb = (mode == MODE_BC1) ? 8 : 16;
+    int bpb = (mode == MODE_BC1 || mode == MODE_BC4 || mode == MODE_BC4_SNORM) ? 8 : 16;
     std::vector<uint8_t> out((size_t)bxCount * byCount * bpb);
     uint8_t blk[64];
     size_t off = 0;
@@ -251,13 +361,104 @@ inline std::vector<uint8_t> EncodeImageBCn(TexMode mode, const std::vector<uint8
                 }
             }
             if (mode == MODE_BC1) EncodeBC1Block(blk, &out[off]);
+            else if (mode == MODE_BC2) EncodeBC2Block(blk, &out[off]);
             else if (mode == MODE_BC3) { EncodeBC4ChannelBlock(blk, 3, &out[off]); EncodeBC1Block(blk, &out[off + 8]); }
+            else if (mode == MODE_BC4) EncodeBC4ChannelBlock(blk, 0, &out[off]);
+            else if (mode == MODE_BC4_SNORM) EncodeBC4ChannelBlockSigned(reinterpret_cast<const int8_t*>(blk), 0, &out[off]);
             else if (mode == MODE_BC5) { EncodeBC4ChannelBlock(blk, 0, &out[off]); EncodeBC4ChannelBlock(blk, 1, &out[off + 8]); }
+            else if (mode == MODE_BC5_SNORM) {
+                const int8_t* sblk = reinterpret_cast<const int8_t*>(blk);
+                EncodeBC4ChannelBlockSigned(sblk, 0, &out[off]);
+                EncodeBC4ChannelBlockSigned(sblk, 1, &out[off + 8]);
+            }
             else if (mode == MODE_BC7) EncodeBC7Mode6Block(blk, &out[off]);
             off += bpb;
         }
     }
     return out;
+}
+
+inline std::vector<uint8_t> EncodeBC2Image(const std::vector<uint8_t>& rgba, int w, int h) {
+    return EncodeImageBCn(MODE_BC2, rgba, w, h);
+}
+
+// --- Deterministic Verification Test Image Generators ---
+inline std::vector<uint8_t> MakeTestImageRGBA(int w, int h) {
+    std::vector<uint8_t> rgba((size_t)w * h * 4, 255);
+    for (int y = 0; y < h; y++) {
+        int band = (y / 8) % 32;
+        uint8_t r = (uint8_t)(band * 8);
+        uint8_t g = (uint8_t)(255 - r);
+        uint8_t b = (uint8_t)((r * 7) & 0xFF);
+        for (int x = 0; x < w; x++) {
+            size_t o = ((size_t)y * w + x) * 4;
+            rgba[o + 0] = r;
+            rgba[o + 1] = g;
+            rgba[o + 2] = b;
+            rgba[o + 3] = (uint8_t)(255 - ((x + y) & 0x3F));
+        }
+    }
+    // Replace bottom-right quadrant with a horizontal 0..255 gradient
+    int qx = w / 2;
+    int qy = h / 2;
+    int span = std::max(1, w - 1 - qx);
+    for (int y = qy; y < h; y++) {
+        for (int x = qx; x < w; x++) {
+            uint8_t v = (uint8_t)(((x - qx) * 255) / span);
+            size_t o = ((size_t)y * w + x) * 4;
+            rgba[o + 0] = v;
+            rgba[o + 1] = v;
+            rgba[o + 2] = v;
+            rgba[o + 3] = v;
+        }
+    }
+    // Distinct 4-value 4x4 pattern block at top-right (preserves (0, band*8) band rows)
+    if (w >= 8 && h >= 4) {
+        const uint8_t pat[4][3] = { {255, 0, 0}, {170, 85, 0}, {85, 170, 0}, {0, 255, 0} };
+        for (int y = 0; y < 4; y++) {
+            for (int c = 0; c < 4; c++) {
+                int x = w - 4 + c;
+                size_t o = ((size_t)y * w + x) * 4;
+                rgba[o + 0] = pat[c][0];
+                rgba[o + 1] = pat[c][1];
+                rgba[o + 2] = pat[c][2];
+                rgba[o + 3] = 255;
+            }
+        }
+    }
+    return rgba;
+}
+
+inline std::vector<int8_t> MakeTestImageSNORM(int w, int h) {
+    static const int8_t kBands[9] = { -127, -96, -64, -32, 0, 32, 64, 96, 127 };
+    std::vector<int8_t> ch((size_t)w * h, 0);
+    for (int y = 0; y < h; y++) {
+        int band = std::min(8, (y * 9) / std::max(1, h));
+        int8_t val = kBands[band];
+        for (int x = 0; x < w; x++) {
+            ch[(size_t)y * w + x] = val;
+        }
+    }
+    // Bottom-right quadrant horizontal -127..+127 gradient
+    int qx = w / 2;
+    int qy = h / 2;
+    int span = std::max(1, w - 1 - qx);
+    for (int y = qy; y < h; y++) {
+        for (int x = qx; x < w; x++) {
+            int v = -127 + ((x - qx) * 254) / span;
+            ch[(size_t)y * w + x] = (int8_t)std::max(-127, std::min(127, v));
+        }
+    }
+    // 4x4 interpolation block at top-right
+    if (w >= 8 && h >= 4) {
+        static const int8_t kPat[4] = { -127, -42, 42, 127 };
+        for (int y = 0; y < 4; y++) {
+            for (int c = 0; c < 4; c++) {
+                ch[(size_t)y * w + (w - 4 + c)] = kPat[c];
+            }
+        }
+    }
+    return ch;
 }
 
 inline void BuildProceduralGameTextures(TexPreset preset, int size, std::vector<uint8_t>& albedo, std::vector<uint8_t>& normal) {
@@ -357,7 +558,7 @@ struct ReportInfo {
     TexMode activeMode = MODE_BC7;
     double liveFps = 0.0;
     bool benchDone = false;
-    double benchFps[MODE_COUNT] = {};
+    double benchFps[MODE_INTERACTIVE_COUNT] = {};
 };
 
 inline bool WriteBenchmarkReport(const char* filePath, const ReportInfo& info) {
@@ -379,7 +580,7 @@ inline bool WriteBenchmarkReport(const char* filePath, const ReportInfo& info) {
     }
     if (info.benchDone) {
         f << "\n--- Automated Benchmark Results ---\n";
-        for (int i = 0; i < MODE_COUNT; i++) {
+        for (int i = 0; i < MODE_INTERACTIVE_COUNT; i++) {
             if (info.benchFps[i] > 0.0) {
                 f << kModeNames[i] << " : " << info.benchFps[i] << " FPS\n";
             }
