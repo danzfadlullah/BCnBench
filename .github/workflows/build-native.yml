@@ -1,0 +1,63 @@
+name: Build Native Windows & Linux Binaries
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    name: Windows (x64 & x32 Direct3D 11)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install MinGW-w64 cross-compilers (x64 & x32)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            g++-mingw-w64-x86-64 mingw-w64-x86-64-dev \
+            g++-mingw-w64-i686 mingw-w64-i686-dev
+
+      - name: Compile Windows x64 and x32 executables
+        run: |
+          mkdir -p release/windows
+          x86_64-w64-mingw32-g++ -O2 -std=c++17 native/BCnBench.cpp -o release/windows/BCnBench_x64.exe \
+            -static -static-libgcc -static-libstdc++ -mwindows -ld3d11 -ldxgi -lgdi32 -luser32
+          i686-w64-mingw32-g++ -O2 -std=c++17 native/BCnBench.cpp -o release/windows/BCnBench_x32.exe \
+            -static -static-libgcc -static-libstdc++ -mwindows -ld3d11 -ldxgi -lgdi32 -luser32
+          file release/windows/BCnBench_x64.exe release/windows/BCnBench_x32.exe
+
+      - name: Upload Windows binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: BCnBench-Windows-x64-x32
+          path: release/windows/*.exe
+
+  build-linux:
+    name: Linux (x64 OpenGL/GLX)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install X11 & OpenGL development headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libx11-dev libgl1-mesa-dev
+
+      - name: Compile Linux x64 binary
+        run: |
+          mkdir -p release/linux
+          g++ -O2 -std=c++17 native/BCnBenchLinux.cpp -o release/linux/BCnBench_linux_x64 \
+            -lX11 -lGL -ldl -lpthread
+          file release/linux/BCnBench_linux_x64
+
+      - name: Upload Linux binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: BCnBench-Linux-x64
+          path: release/linux/BCnBench_linux_x64

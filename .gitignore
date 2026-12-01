@@ -1,0 +1,20 @@
+# Dependencies & Browser/Node build outputs (excluded from GitHub)
+node_modules/
+dist/
+build/
+.vite/
+coverage/
+.playwright-cli/
+release/
+
+# Logs & generated reports
+*.log
+BCnBench_Report.txt
+
+# Environment files
+.env*
+!.env.example
+
+# OS metadata
+.DS_Store
+Thumbs.db

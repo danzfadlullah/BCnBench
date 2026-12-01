@@ -1,0 +1,6 @@
+{
+  "name": "BCnBench Winlator",
+  "description": "Aplikasi pengujian kapabilitas GPU untuk merender tekstur game terkompresi BCn (BC1–BC7) dan paket benchmark Windows native untuk Winlator.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
