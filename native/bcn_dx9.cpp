@@ -5,6 +5,8 @@
 #include <d3dcompiler.h>
 
 #include "bcn_dx9.hpp"
+#include "bcn_diag.hpp"
+#include "bcn_png.hpp"
 #include "bcn_result.hpp"
 
 #include <algorithm>
@@ -47,19 +49,34 @@ static HWND CreateHiddenDx9Window() {
         0, 0, 16, 16, nullptr, nullptr, GetModuleHandleA(nullptr), nullptr);
 }
 
-static bool CheckDx9TexFormat(IDirect3D9* d3d, D3DFORMAT adapterFmt, D3DFORMAT fmt, bool volume = false) {
+static bool CheckDx9TexFormat(IDirect3D9* d3d, D3DFORMAT adapterFmt, D3DFORMAT fmt,
+                              bool volume = false, DWORD usage = 0) {
     if (!d3d) return false;
     return SUCCEEDED(d3d->CheckDeviceFormat(
         D3DADAPTER_DEFAULT,
         D3DDEVTYPE_HAL,
         adapterFmt,
-        0,
+        usage,
         volume ? D3DRTYPE_VOLUMETEXTURE : D3DRTYPE_TEXTURE,
         fmt));
 }
 
+static unsigned int ProbeDx9BcMask(IDirect3D9* d3d, D3DFORMAT adapterFmt, D3DFORMAT fmt) {
+    unsigned int mask = 0;
+    if (CheckDx9TexFormat(d3d, adapterFmt, fmt, false, 0)) mask |= 0x01u; // TEX2D
+    if (CheckDx9TexFormat(d3d, adapterFmt, fmt, true,  0)) mask |= 0x02u; // VOLTEX
+    if (CheckDx9TexFormat(d3d, adapterFmt, fmt, false, D3DUSAGE_QUERY_SRGBREAD)) mask |= 0x04u; // SRGBREAD
+    return mask;
+}
+
+static std::string Dx9BlobMsg(ID3DBlob* b) {
+    if (!b || !b->GetBufferPointer() || b->GetBufferSize() == 0) return "";
+    return std::string(static_cast<const char*>(b->GetBufferPointer()), b->GetBufferSize());
+}
+
 static bool CreateDx9DeviceOnHwnd(IDirect3D9* d3d, HWND hWnd, UINT w, UINT h, bool enableDepth,
-                                  IDirect3DDevice9** outDev, D3DDISPLAYMODE* outDisp = nullptr) {
+                                  IDirect3DDevice9** outDev, D3DDISPLAYMODE* outDisp = nullptr,
+                                  HRESULT* outHr = nullptr) {
     D3DDISPLAYMODE dm{};
     if (FAILED(d3d->GetAdapterDisplayMode(D3DADAPTER_DEFAULT, &dm))) {
         dm.Format = D3DFMT_X8R8G8B8;
@@ -97,6 +114,7 @@ static bool CreateDx9DeviceOnHwnd(IDirect3D9* d3d, HWND hWnd, UINT w, UINT h, bo
         hr = d3d->CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, hWnd,
                                D3DCREATE_SOFTWARE_VERTEXPROCESSING, &pp, outDev);
     }
+    if (outHr) *outHr = hr;
     return SUCCEEDED(hr) && (*outDev != nullptr);
 }
 
@@ -110,6 +128,7 @@ void ProbeCapabilitiesDx9(ApiCapabilities* out) {
         out->available = false;
         out->unavailableReason = "d3d9.dll not found";
         out->apiDetail = "Direct3D 9 unavailable (d3d9.dll missing)";
+        out->capsClipboardReport = "Direct3D 9 unavailable (d3d9.dll missing)\r\n";
         return;
     }
 
@@ -118,6 +137,7 @@ void ProbeCapabilitiesDx9(ApiCapabilities* out) {
         out->available = false;
         out->unavailableReason = "Direct3DCreate9 failed";
         out->apiDetail = "Direct3D 9 unavailable";
+        out->capsClipboardReport = "Direct3D 9 unavailable (Direct3DCreate9 failed)\r\n";
         return;
     }
 
@@ -139,6 +159,7 @@ void ProbeCapabilitiesDx9(ApiCapabilities* out) {
         out->available = false;
         out->unavailableReason = "D3D9 HAL device unavailable";
         out->apiDetail = "Direct3D 9 HAL unavailable";
+        out->capsClipboardReport = "Direct3D 9 HAL unavailable\r\n";
         d3d->Release();
         return;
     }
@@ -150,6 +171,7 @@ void ProbeCapabilitiesDx9(ApiCapabilities* out) {
         out->available = false;
         out->unavailableReason = "IDirect3D9::CreateDevice failed";
         out->apiDetail = "Direct3D 9 CreateDevice failed";
+        out->capsClipboardReport = "Direct3D 9 CreateDevice failed\r\n";
         d3d->Release();
         return;
     }
@@ -166,15 +188,77 @@ void ProbeCapabilitiesDx9(ApiCapabilities* out) {
                   vsMaj, vsMin, psMaj, psMin, out->vramMB);
     out->apiDetail = det;
 
-    out->fmtSupported[DIAG_BC1] = CheckDx9TexFormat(d3d, dm.Format, D3DFMT_DXT1);
-    out->fmtSupported[DIAG_BC2] = CheckDx9TexFormat(d3d, dm.Format, D3DFMT_DXT3);
-    out->fmtSupported[DIAG_BC3] = CheckDx9TexFormat(d3d, dm.Format, D3DFMT_DXT5);
-    out->fmtSupported[DIAG_BC4] = CheckDx9TexFormat(d3d, dm.Format, D3DFMT_ATI1);
-    out->fmtSupported[DIAG_BC5] = CheckDx9TexFormat(d3d, dm.Format, D3DFMT_ATI2);
+    struct Dx9ProbeEntry { DiagFamily fam; const char* name; D3DFORMAT df; };
+    const Dx9ProbeEntry kEntries[5] = {
+        { DIAG_BC1, "BC1 (DXT1)", D3DFMT_DXT1 },
+        { DIAG_BC2, "BC2 (DXT3)", D3DFMT_DXT3 },
+        { DIAG_BC3, "BC3 (DXT5)", D3DFMT_DXT5 },
+        { DIAG_BC4, "BC4 (ATI1)", D3DFMT_ATI1 },
+        { DIAG_BC5, "BC5 (ATI2)", D3DFMT_ATI2 },
+    };
+
+    std::string rep;
+    char hdrBuf[512];
+    std::snprintf(hdrBuf, sizeof(hdrBuf),
+        "=== %s Hardware Capability Dump ===\r\n"
+        "API        : %s\r\n"
+        "Adapter    : %s\r\n"
+        "Vendor/Dev : 0x%04X / 0x%04X\r\n"
+        "ShaderCaps : VS %d.%d (0x%08X) / PS %d.%d (0x%08X)\r\n"
+        "TexMem     : ~%llu MB\r\n",
+        VariantAppTitle(),
+        det,
+        out->gpuName.c_str(),
+        out->vendorId, out->deviceId,
+        vsMaj, vsMin, (unsigned)caps.VertexShaderVersion,
+        psMaj, psMin, (unsigned)caps.PixelShaderVersion,
+        out->vramMB);
+    rep += hdrBuf;
+
+    auto rtOk = [&](D3DFORMAT rtf) -> bool {
+        return SUCCEEDED(d3d->CheckDeviceFormat(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, dm.Format,
+                                                D3DUSAGE_RENDERTARGET, D3DRTYPE_SURFACE, rtf));
+    };
+    char rtBuf[256];
+    std::snprintf(rtBuf, sizeof(rtBuf),
+        "RT Support : A32B32G32R32F=%s | A16B16G16R16F=%s | A8R8G8B8=%s\r\n\r\n"
+        "Format       | Mask      | Flags (CheckDeviceFormat)\r\n"
+        "-------------+-----------+--------------------------\r\n",
+        rtOk(D3DFMT_A32B32G32R32F) ? "YES" : "NO",
+        rtOk(D3DFMT_A16B16G16R16F) ? "YES" : "NO",
+        rtOk(D3DFMT_A8R8G8B8) ? "YES" : "NO");
+    rep += rtBuf;
+
+    for (const auto& e : kEntries) {
+        unsigned int mask = ProbeDx9BcMask(d3d, dm.Format, e.df);
+        out->fmtSupported[e.fam] = ((mask & 0x01u) != 0);
+        out->fmtMask[e.fam] = mask;
+        char lbl[32];
+        std::snprintf(lbl, sizeof(lbl), "DX9:0x%02X", mask);
+        out->fmtCapsLabel[e.fam] = lbl;
+
+        char lineBuf[256];
+        std::snprintf(lineBuf, sizeof(lineBuf),
+            "%-12s | %-9s | TEX2D=%d VOLTEX=%d SRGBREAD=%d\r\n",
+            e.name, lbl,
+            (mask & 0x01u) ? 1 : 0,
+            (mask & 0x02u) ? 1 : 0,
+            (mask & 0x04u) ? 1 : 0);
+        rep += lineBuf;
+    }
+
     out->fmtSupported[DIAG_BC6H] = false;
     out->fmtSupported[DIAG_BC7] = false;
     out->fmtApiInapplicable[DIAG_BC6H] = true;
     out->fmtApiInapplicable[DIAG_BC7] = true;
+    out->fmtMask[DIAG_BC6H] = 0;
+    out->fmtMask[DIAG_BC7] = 0;
+    out->fmtCapsLabel[DIAG_BC6H] = "N/A (DX9)";
+    out->fmtCapsLabel[DIAG_BC7] = "N/A (DX9)";
+    rep += "BC6H (HDR)   | N/A (DX9) | Not exposed in Direct3D 9\r\n";
+    rep += "BC7 (BPTC)   | N/A (DX9) | Not exposed in Direct3D 9\r\n";
+    rep += "\r\nLegend: 0x01=TEX2D (D3DRTYPE_TEXTURE), 0x02=VOLTEX (D3DRTYPE_VOLUMETEXTURE), 0x04=SRGBREAD (D3DUSAGE_QUERY_SRGBREAD)\r\n";
+    out->capsClipboardReport = rep;
     out->available = true;
 
     dev->Release();
@@ -186,11 +270,8 @@ void ProbeCapabilitiesDx9(ApiCapabilities* out) {
 // Direct3D 9 Readback Verification Harness
 // =========================================================================
 
-static const char* kDx9VerifyHlsl = R"(
-float4 texParam : register(c0); // xy = texSize, z = mode (0=2D, 2=3D), w = sliceW
-
-sampler2D s2d : register(s0);
-sampler3D s3d : register(s1);
+static const char* kDx9VerifyVsHlsl = R"(
+float4 texParam : register(c0); // xy = texSize
 
 struct VSIn {
     float2 pos : POSITION0;
@@ -210,12 +291,32 @@ VSOut VSMain(VSIn input) {
     o.uv = input.uv;
     return o;
 }
+)";
+
+static const char* kDx9VerifyPs2dHlsl = R"(
+sampler2D s2d : register(s0);
+
+struct VSOut {
+    float4 pos : POSITION0;
+    float2 uv  : TEXCOORD0;
+};
 
 float4 PSMain(VSOut input) : COLOR0 {
-    if (texParam.z > 1.5f) {
-        return tex3D(s3d, float3(input.uv, texParam.w));
-    }
     return tex2D(s2d, input.uv);
+}
+)";
+
+static const char* kDx9VerifyPs3dHlsl = R"(
+float4 texParam : register(c0); // w = sliceW
+sampler3D s3d : register(s1);
+
+struct VSOut {
+    float4 pos : POSITION0;
+    float2 uv  : TEXCOORD0;
+};
+
+float4 PSMain(VSOut input) : COLOR0 {
+    return tex3D(s3d, float3(input.uv, texParam.w));
 }
 )";
 
@@ -317,57 +418,129 @@ struct Dx9QuadVert {
 
 struct Dx9VerifyPipe {
     IDirect3DVertexShader9* vs = nullptr;
-    IDirect3DPixelShader9* ps = nullptr;
+    IDirect3DPixelShader9* ps2d = nullptr;
+    IDirect3DPixelShader9* ps3d = nullptr;
     IDirect3DVertexDeclaration9* decl = nullptr;
     D3DFORMAT rtFmt = D3DFMT_A8R8G8B8;
+    bool rtUnsupported = false;
 
     ~Dx9VerifyPipe() {
         if (decl) decl->Release();
-        if (ps) ps->Release();
+        if (ps3d) ps3d->Release();
+        if (ps2d) ps2d->Release();
         if (vs) vs->Release();
     }
 
-    bool Init(IDirect3D9* d3d, IDirect3DDevice9* dev, D3DFORMAT adapterFmt) {
-        PFN_D3DCompile9 pCompile = LoadD3DCompile9();
-        if (!pCompile) return false;
-
+    bool Init(IDirect3D9* d3d, IDirect3DDevice9* dev, D3DFORMAT adapterFmt, RenderTargetPref rtPref, ShaderDiagLog* diag) {
         D3DCAPS9 caps{};
         dev->GetDeviceCaps(&caps);
-        const char* vsTarget = (D3DSHADER_VERSION_MAJOR(caps.VertexShaderVersion) >= 3) ? "vs_3_0" : "vs_2_0";
-        const char* psTarget = (D3DSHADER_VERSION_MAJOR(caps.PixelShaderVersion) >= 3) ? "ps_3_0" : "ps_2_0";
+        int vsMaj = D3DSHADER_VERSION_MAJOR(caps.VertexShaderVersion);
+        int vsMin = D3DSHADER_VERSION_MINOR(caps.VertexShaderVersion);
+        int psMaj = D3DSHADER_VERSION_MAJOR(caps.PixelShaderVersion);
+        int psMin = D3DSHADER_VERSION_MINOR(caps.PixelShaderVersion);
+        char capsBuf[64];
+        std::snprintf(capsBuf, sizeof(capsBuf), "vs=%d.%d,ps=%d.%d", vsMaj, vsMin, psMaj, psMin);
+        std::string capsStr(capsBuf);
+
+        auto rec = [&](const char* stage, const char* target, HRESULT hr, const std::string& msg) {
+            if (diag) diag->Record("dx9", stage, target, (uint32_t)hr, capsStr, msg);
+        };
+
+        PFN_D3DCompile9 pCompile = LoadD3DCompile9();
+        if (!pCompile) {
+            rec("d3dcompiler_load", "D3DCompile", (HRESULT)E_FAIL, "d3dcompiler dll or D3DCompile missing");
+            return false;
+        }
+
+        const char* vsTarget = (vsMaj >= 3) ? "vs_3_0" : "vs_2_0";
+        const char* psTarget = (psMaj >= 3) ? "ps_3_0" : "ps_2_0";
 
         ID3DBlob* vsBlob = nullptr;
-        ID3DBlob* psBlob = nullptr;
-        if (FAILED(pCompile(kDx9VerifyHlsl, std::strlen(kDx9VerifyHlsl), nullptr, nullptr, nullptr,
-                            "VSMain", vsTarget, 0, 0, &vsBlob, nullptr))) {
+        ID3DBlob* ps2dBlob = nullptr;
+        ID3DBlob* errBlob = nullptr;
+        HRESULT hrVsComp = pCompile(kDx9VerifyVsHlsl, std::strlen(kDx9VerifyVsHlsl), nullptr, nullptr, nullptr,
+                                    "VSMain", vsTarget, 0, 0, &vsBlob, &errBlob);
+        rec("compile_vs", vsTarget, hrVsComp, Dx9BlobMsg(errBlob));
+        if (errBlob) { errBlob->Release(); errBlob = nullptr; }
+        if (FAILED(hrVsComp) || !vsBlob) {
+            if (vsBlob) vsBlob->Release();
             return false;
         }
-        if (FAILED(pCompile(kDx9VerifyHlsl, std::strlen(kDx9VerifyHlsl), nullptr, nullptr, nullptr,
-                            "PSMain", psTarget, 0, 0, &psBlob, nullptr))) {
+
+        HRESULT hrPs2dComp = pCompile(kDx9VerifyPs2dHlsl, std::strlen(kDx9VerifyPs2dHlsl), nullptr, nullptr, nullptr,
+                                      "PSMain", psTarget, 0, 0, &ps2dBlob, &errBlob);
+        rec("compile_ps2d", psTarget, hrPs2dComp, Dx9BlobMsg(errBlob));
+        if (errBlob) { errBlob->Release(); errBlob = nullptr; }
+        if (FAILED(hrPs2dComp) || !ps2dBlob) {
             vsBlob->Release();
+            if (ps2dBlob) ps2dBlob->Release();
             return false;
         }
+
         HRESULT hr1 = dev->CreateVertexShader(reinterpret_cast<const DWORD*>(vsBlob->GetBufferPointer()), &vs);
-        HRESULT hr2 = dev->CreatePixelShader(reinterpret_cast<const DWORD*>(psBlob->GetBufferPointer()), &ps);
+        rec("create_vs", vsTarget, hr1, FAILED(hr1) ? "CreateVertexShader failed" : "");
+        HRESULT hr2 = dev->CreatePixelShader(reinterpret_cast<const DWORD*>(ps2dBlob->GetBufferPointer()), &ps2d);
+        rec("create_ps2d", psTarget, hr2, FAILED(hr2) ? "CreatePixelShader(2D) failed" : "");
         vsBlob->Release();
-        psBlob->Release();
-        if (FAILED(hr1) || FAILED(hr2)) return false;
+        ps2dBlob->Release();
+        if (FAILED(hr1) || FAILED(hr2) || !vs || !ps2d) return false;
+
+        // 3D PS is compiled separately & non-fatally so tex3D failures never block 2D BC1-BC5 verification
+        ID3DBlob* ps3dBlob = nullptr;
+        HRESULT hrPs3dComp = pCompile(kDx9VerifyPs3dHlsl, std::strlen(kDx9VerifyPs3dHlsl), nullptr, nullptr, nullptr,
+                                      "PSMain", psTarget, 0, 0, &ps3dBlob, &errBlob);
+        rec("compile_ps3d", psTarget, hrPs3dComp, Dx9BlobMsg(errBlob));
+        if (errBlob) { errBlob->Release(); errBlob = nullptr; }
+        if (SUCCEEDED(hrPs3dComp) && ps3dBlob) {
+            HRESULT hr3 = dev->CreatePixelShader(reinterpret_cast<const DWORD*>(ps3dBlob->GetBufferPointer()), &ps3d);
+            rec("create_ps3d", psTarget, hr3, FAILED(hr3) ? "CreatePixelShader(3D) failed" : "");
+            ps3dBlob->Release();
+            if (FAILED(hr3) && ps3d) { ps3d->Release(); ps3d = nullptr; }
+        } else if (ps3dBlob) {
+            ps3dBlob->Release();
+        }
 
         D3DVERTEXELEMENT9 elems[] = {
             { 0, 0,  D3DDECLTYPE_FLOAT2, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0 },
             { 0, 8,  D3DDECLTYPE_FLOAT2, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 0 },
             D3DDECL_END()
         };
-        if (FAILED(dev->CreateVertexDeclaration(elems, &decl))) return false;
+        HRESULT hrDecl = dev->CreateVertexDeclaration(elems, &decl);
+        rec("create_vdecl", "pos2_uv2", hrDecl, FAILED(hrDecl) ? "CreateVertexDeclaration failed" : "");
+        if (FAILED(hrDecl) || !decl) return false;
 
-        if (SUCCEEDED(d3d->CheckDeviceFormat(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, adapterFmt,
-                                             D3DUSAGE_RENDERTARGET, D3DRTYPE_SURFACE, D3DFMT_A32B32G32R32F))) {
-            rtFmt = D3DFMT_A32B32G32R32F;
-        } else if (SUCCEEDED(d3d->CheckDeviceFormat(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, adapterFmt,
-                                                    D3DUSAGE_RENDERTARGET, D3DRTYPE_SURFACE, D3DFMT_A16B16G16R16F))) {
-            rtFmt = D3DFMT_A16B16G16R16F;
+        auto tryRt = [&](D3DFORMAT f) -> bool {
+            return SUCCEEDED(d3d->CheckDeviceFormat(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, adapterFmt,
+                                                    D3DUSAGE_RENDERTARGET, D3DRTYPE_SURFACE, f));
+        };
+        if (rtPref == RT_AUTO) {
+            if (tryRt(D3DFMT_A32B32G32R32F)) {
+                rtFmt = D3DFMT_A32B32G32R32F;
+                rec("rt_probe", "A32B32G32R32F", S_OK, "");
+            } else if (tryRt(D3DFMT_A16B16G16R16F)) {
+                rtFmt = D3DFMT_A16B16G16R16F;
+                rec("rt_probe", "A16B16G16R16F", S_OK, "");
+            } else if (tryRt(D3DFMT_A8R8G8B8)) {
+                rtFmt = D3DFMT_A8R8G8B8;
+                rec("rt_probe", "A8R8G8B8", S_OK, "");
+            } else {
+                rtUnsupported = true;
+                rec("rt_probe", "auto", (HRESULT)D3DERR_NOTAVAILABLE, "no supported DX9 RT format");
+                return false;
+            }
         } else {
-            rtFmt = D3DFMT_A8R8G8B8;
+            D3DFORMAT wanted = D3DFMT_A32B32G32R32F;
+            const char* wantedName = "A32B32G32R32F";
+            if (rtPref == RT_F16) { wanted = D3DFMT_A16B16G16R16F; wantedName = "A16B16G16R16F"; }
+            else if (rtPref == RT_B8) { wanted = D3DFMT_A8R8G8B8; wantedName = "A8R8G8B8"; }
+
+            if (!tryRt(wanted)) {
+                rtUnsupported = true;
+                rec("rt_select", wantedName, (HRESULT)D3DERR_NOTAVAILABLE, "explicit RT format rejected (no silent fallback)");
+                return false;
+            }
+            rtFmt = wanted;
+            rec("rt_select", wantedName, S_OK, "");
         }
         return true;
     }
@@ -378,6 +551,9 @@ static bool Dx9RenderAndReadback(IDirect3DDevice9* dev, Dx9VerifyPipe& pipe,
                                  bool srgbSample, UINT maxMipLevel,
                                  int w, int h, bool doReadback,
                                  std::vector<float>* outRgba) {
+    IDirect3DPixelShader9* activePs = is3D ? pipe.ps3d : pipe.ps2d;
+    if (!pipe.vs || !activePs) return false;
+
     IDirect3DSurface9* rtSurf = nullptr;
     if (FAILED(dev->CreateRenderTarget((UINT)w, (UINT)h, pipe.rtFmt,
                                        D3DMULTISAMPLE_NONE, 0, FALSE, &rtSurf, nullptr))) {
@@ -414,7 +590,7 @@ static bool Dx9RenderAndReadback(IDirect3DDevice9* dev, Dx9VerifyPipe& pipe,
     dev->SetPixelShaderConstantF(0, c0, 1);
     dev->SetVertexDeclaration(pipe.decl);
     dev->SetVertexShader(pipe.vs);
-    dev->SetPixelShader(pipe.ps);
+    dev->SetPixelShader(activePs);
 
     const Dx9QuadVert quad[4] = {
         { -1.0f,  1.0f, 0.0f, 0.0f },
@@ -503,7 +679,11 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
         OutputDebugStringA((s + "\n").c_str());
     };
 
+    ShaderDiagLog diag;
     auto failExit = [&](const char* reason) {
+        for (const auto& dl : diag.FormatAllLines()) {
+            emitLine(dl);
+        }
         emitLine(std::string("# error=") + reason);
         emitLine("SUMMARY pass=0 fail=0 skipped=1 limited=0 uploads=0 exit=2");
         HANDLE hf = CreateFileA(out_path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -512,6 +692,7 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
             for (const auto& l : lines) fullText += l + "\r\n";
             DWORD written = 0;
             WriteFile(hf, fullText.data(), (DWORD)fullText.size(), &written, nullptr);
+            FlushFileBuffers(hf);
             CloseHandle(hf);
         }
         if (summary_out) *summary_out = VerifySummary{ 0, 0, 1, 1, 0, 0, 2, {} };
@@ -519,14 +700,23 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
     };
 
     PFN_Direct3DCreate9 pCreate9 = LoadD3D9Create();
-    if (!pCreate9) return failExit("d3d9_dll_missing");
+    if (!pCreate9) {
+        diag.Record("dx9", "d3d9_load", "d3d9.dll", (uint32_t)HRESULT_FROM_WIN32(GetLastError()), "none", "LoadLibrary(d3d9.dll) failed");
+        return failExit("d3d9_dll_missing");
+    }
     IDirect3D9* d3d = pCreate9(D3D_SDK_VERSION);
-    if (!d3d) return failExit("Direct3DCreate9_failed");
+    if (!d3d) {
+        diag.Record("dx9", "d3d9_create", "D3D_SDK_VERSION", (uint32_t)E_FAIL, "none", "Direct3DCreate9 returned null");
+        return failExit("Direct3DCreate9_failed");
+    }
 
     HWND dummy = CreateHiddenDx9Window();
     IDirect3DDevice9* dev = nullptr;
     D3DDISPLAYMODE dm{};
-    if (!dummy || !CreateDx9DeviceOnHwnd(d3d, dummy, 64, 64, false, &dev, &dm)) {
+    HRESULT devHr = S_OK;
+    if (!dummy || !CreateDx9DeviceOnHwnd(d3d, dummy, 64, 64, false, &dev, &dm, &devHr)) {
+        diag.Record("dx9", "create_device", "HAL", (uint32_t)devHr, "none",
+                    !dummy ? "CreateWindowA failed" : "IDirect3D9::CreateDevice failed");
         if (dummy) DestroyWindow(dummy);
         d3d->Release();
         return failExit("d3d9_create_device_failed");
@@ -539,11 +729,11 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
     }
 
     Dx9VerifyPipe pipe;
-    if (!pipe.Init(d3d, dev, dm.Format)) {
+    if (!pipe.Init(d3d, dev, dm.Format, opt.rt_pref, &diag)) {
         dev->Release();
         DestroyWindow(dummy);
         d3d->Release();
-        return failExit("d3d9_shader_init_failed");
+        return failExit(pipe.rtUnsupported ? "rt_format_unsupported" : "d3d9_shader_init_failed");
     }
 
     uint32_t contentHash = 2166136261u;
@@ -590,7 +780,7 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
                 if (df >= 0 && df < DIAG_COUNT) perFmt[df].fail++;
             }
         }
-        if (r.known_limitation) limitedCount++;
+        if (r.known_limitation || r.forced) limitedCount++;
     };
 
     auto computeRangeAndDelta = [](const float* rgba, int w, int h, unsigned chans, const RefImage& ref,
@@ -662,11 +852,15 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
         }
 
         bool is3D = (vc.depth > 1);
-        if (!CheckDx9TexFormat(d3d, dm.Format, d3dFmt, is3D)) {
+        bool capOk = CheckDx9TexFormat(d3d, dm.Format, d3dFmt, is3D);
+        if (!capOk && !opt.force_bc) {
             row.skipped = true;
             row.reason = is3D ? "dx9_volume_bcn_unsupported" : "format_unsupported";
             recordRow(row, !is3D);
             continue;
+        }
+        if (!capOk) {
+            row.forced = true;
         }
 
         double t0 = Dx9NowMs();
@@ -674,15 +868,46 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
         float worstDelta = 0.0f;
         float globalRawMin = 1e30f;
         float globalRawMax = -1e30f;
-        std::string extraNote;
+        std::string extraNote = row.forced ? "forced_cap_bypass" : "";
         std::string extraReason;
+        bool dumpedThisRow = false;
+        auto appendNote = [&](const std::string& tok) {
+            if (tok.empty()) return;
+            if (!extraNote.empty()) extraNote += ",";
+            extraNote += tok;
+        };
+        auto maybeDumpRowPng = [&](const float* gpuPtr, const RefImage& refImg, int dw, int dh,
+                                   bool gpuSigned, bool refSigned) {
+            if (!opt.dump_png || dumpedThisRow || !gpuPtr) return;
+            CreateDirectoryA("BCnBench_Dumps", nullptr);
+            std::string prefix = WriteFailPngPair(
+                "dx9", VariantArchTag(), row.case_name,
+                gpuPtr, refImg.rgba.data(), dw, dh, gpuSigned, refSigned);
+            if (!prefix.empty()) {
+                dumpedThisRow = true;
+                appendNote(std::string("dump=") + prefix);
+            }
+        };
 
         if (is3D) {
+            if (!pipe.ps3d) {
+                row.skipped = true;
+                row.reason = "dx9_ps3d_unavailable";
+                recordRow(row, false);
+                continue;
+            }
             IDirect3DVolumeTexture9* vtex = nullptr;
             if (FAILED(dev->CreateVolumeTexture((UINT)vc.w, (UINT)vc.h, (UINT)vc.depth, 1, 0,
                                                 d3dFmt, D3DPOOL_MANAGED, &vtex, nullptr))) {
-                row.skipped = true;
-                row.reason = "dx9_create_voltex_failed";
+                if (row.forced) {
+                    row.reason = "dx9_create_voltex_failed";
+                    row.note = extraNote;
+                    row.max_delta = 1.0f;
+                    row.ms = (int)(Dx9NowMs() - t0);
+                } else {
+                    row.skipped = true;
+                    row.reason = "dx9_create_voltex_failed";
+                }
                 recordRow(row, false);
                 continue;
             }
@@ -729,9 +954,13 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
                         RefImage ref;
                         DecodeReference(vc.fmt, volBlocks.data() + (size_t)z * sliceBytes, sliceBytes,
                                         vc.w, vc.h, tightPitch, &ref);
-                        worstDelta = std::max(worstDelta,
-                            computeRangeAndDelta(gpuRgba.data(), vc.w, vc.h, Dx9CaseChannels(vc.fmt),
-                                                 ref, &globalRawMin, &globalRawMax));
+                        float sliceDelta = computeRangeAndDelta(
+                            gpuRgba.data(), vc.w, vc.h, Dx9CaseChannels(vc.fmt),
+                            ref, &globalRawMin, &globalRawMax);
+                        worstDelta = std::max(worstDelta, sliceDelta);
+                        if (sliceDelta > row.limit) {
+                            maybeDumpRowPng(gpuRgba.data(), ref, vc.w, vc.h, false, ref.snorm);
+                        }
                     }
                 }
             }
@@ -776,9 +1005,13 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
                         RefImage ref;
                         DecodeReference(vc.fmt, blocks.data(), blocks.size(), mw, mh, tightPitch, &ref);
                         if (vc.srgb) LinearizeSrgb(&ref);
-                        worstDelta = std::max(worstDelta,
-                            computeRangeAndDelta(gpuRgba.data(), mw, mh, Dx9CaseChannels(vc.fmt),
-                                                 ref, &globalRawMin, &globalRawMax));
+                        float mipDelta = computeRangeAndDelta(
+                            gpuRgba.data(), mw, mh, Dx9CaseChannels(vc.fmt),
+                            ref, &globalRawMin, &globalRawMax);
+                        worstDelta = std::max(worstDelta, mipDelta);
+                        if (mipDelta > row.limit) {
+                            maybeDumpRowPng(gpuRgba.data(), ref, mw, mh, false, ref.snorm);
+                        }
                     }
                 } else if (!opt.quick) {
                     // For mipmapped textures, also sample each level cleanly via single-level upload or MAXMIPLEVEL
@@ -791,9 +1024,13 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
                     }
                     RefImage ref;
                     DecodeReference(vc.fmt, blocks.data(), blocks.size(), mw, mh, tightPitch, &ref);
-                    worstDelta = std::max(worstDelta,
-                        computeRangeAndDelta(gpuRgba.data(), mw, mh, Dx9CaseChannels(vc.fmt),
-                                             ref, &globalRawMin, &globalRawMax));
+                    float mipDelta = computeRangeAndDelta(
+                        gpuRgba.data(), mw, mh, Dx9CaseChannels(vc.fmt),
+                        ref, &globalRawMin, &globalRawMax);
+                    worstDelta = std::max(worstDelta, mipDelta);
+                    if (mipDelta > row.limit) {
+                        maybeDumpRowPng(gpuRgba.data(), ref, mw, mh, false, ref.snorm);
+                    }
                 }
             }
             if (vc.mips > 1 && opt.quick && extraReason.empty()) {
@@ -860,8 +1097,16 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
                 }
                 r.max_delta = (uOk && sOk) ? dS : 1.0f;
                 if (!uOk || !sOk) r.reason = "readback_failed";
-                char nbuf[96];
-                std::snprintf(nbuf, sizeof(nbuf), "unorm_delta=%.4f,srgb_delta=%.4f", dU, dS);
+                std::string dumpNote;
+                if (opt.dump_png && uOk && sOk && r.max_delta > r.limit && !gpuS.empty()) {
+                    CreateDirectoryA("BCnBench_Dumps", nullptr);
+                    std::string prefix = WriteFailPngPair(
+                        "dx9", VariantArchTag(), r.case_name,
+                        gpuS.data(), linRef.rgba.data(), 64, 64, false, false);
+                    if (!prefix.empty()) dumpNote = std::string(",dump=") + prefix;
+                }
+                char nbuf[256];
+                std::snprintf(nbuf, sizeof(nbuf), "unorm_delta=%.4f,srgb_delta=%.4f%s", dU, dS, dumpNote.c_str());
                 r.note = nbuf;
                 tex->Release();
             } else {
@@ -898,6 +1143,7 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
             std::vector<uint8_t> bigRgba = MakeTestImageRGBA(1024, 1024);
             std::vector<uint8_t> bigBlocks = EncodeImageBCn(MODE_BC3, bigRgba, 1024, 1024);
             IDirect3DTexture9* bigTex = nullptr;
+            std::string dumpNote;
             if (SUCCEEDED(dev->CreateTexture(1024, 1024, 1, 0, D3DFMT_DXT5, D3DPOOL_MANAGED, &bigTex, nullptr)) &&
                 UploadDx9Tex2DMip(bigTex, 0, bigBlocks.data(), 256 * 16, 256)) {
                 totalUploads++;
@@ -908,6 +1154,13 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
                     float mn = 1e30f, mx = -1e30f;
                     r.max_delta = computeRangeAndDelta(gpuRgba.data(), 1024, 1024, ChannelsRGBA(), ref, &mn, &mx);
                     if (mn <= mx) { r.raw_min = mn; r.raw_max = mx; }
+                    if (opt.dump_png && r.max_delta > r.limit) {
+                        CreateDirectoryA("BCnBench_Dumps", nullptr);
+                        std::string prefix = WriteFailPngPair(
+                            "dx9", VariantArchTag(), r.case_name,
+                            gpuRgba.data(), ref.rgba.data(), 1024, 1024, false, false);
+                        if (!prefix.empty()) dumpNote = std::string(",dump=") + prefix;
+                    }
                 } else {
                     r.reason = "readback_failed"; r.max_delta = 1.0f;
                 }
@@ -915,8 +1168,8 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
             } else {
                 r.reason = "create_failed"; r.max_delta = 1.0f;
             }
-            char nbuf[64];
-            std::snprintf(nbuf, sizeof(nbuf), "created=%d,released=%d", created, released);
+            char nbuf[256];
+            std::snprintf(nbuf, sizeof(nbuf), "created=%d,released=%d%s", created, released, dumpNote.c_str());
             r.note = nbuf;
             r.ms = (int)(Dx9NowMs() - t0);
             recordRow(r, false);
@@ -948,6 +1201,13 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
                     float mn = 1e30f, mx = -1e30f;
                     r.max_delta = computeRangeAndDelta(gpuRgba.data(), 64, 64, ChannelsRGB(), ref, &mn, &mx);
                     if (mn <= mx) { r.raw_min = mn; r.raw_max = mx; }
+                    if (opt.dump_png && r.max_delta > r.limit) {
+                        CreateDirectoryA("BCnBench_Dumps", nullptr);
+                        std::string prefix = WriteFailPngPair(
+                            "dx9", VariantArchTag(), r.case_name,
+                            gpuRgba.data(), ref.rgba.data(), 64, 64, false, false);
+                        if (!prefix.empty()) r.note = std::string("dump=") + prefix;
+                    }
                 } else {
                     r.reason = "readback_failed"; r.max_delta = 1.0f;
                 }
@@ -1000,15 +1260,22 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
 
     char hdr[512];
     std::snprintf(hdr, sizeof(hdr),
-        "%s 1.0.0 api=dx9 arch=%s adapter=%s mode=%s%s content=fnv1a:%08x uploads=%d",
+        "%s 1.0.0 api=dx9 arch=%s adapter=%s mode=%s rt=%s%s%s%s content=fnv1a:%08x uploads=%d",
         VariantAppTitle(),
         VariantArchTag(),
         adapterName.c_str(),
         opt.quick ? "quick" : "full",
+        RtPrefName(opt.rt_pref),
         opt.legacy ? " legacy=1" : "",
+        opt.force_bc ? " force_bc=1" : "",
+        opt.dump_png ? " dump_png=1" : "",
         (unsigned)contentHash,
         totalUploads);
     OutputDebugStringA((std::string(hdr) + "\n").c_str());
+
+    for (const auto& dl : diag.FormatAllLines()) {
+        emitLine(dl);
+    }
 
     std::string sumLine = FormatSummary(passCount, failCount, skippedCount, limitedCount,
                                         totalUploads, requiredSkippedCount);
@@ -1123,12 +1390,18 @@ struct Dx9BenchImpl {
 };
 
 bool Dx9BenchContext::Init(HWND renderHwnd, int w, int h, TexPreset preset, int resolution,
-                           const ApiCapabilities& caps, std::string* errOut) {
+                           const ApiCapabilities& caps, std::string* errOut, ShaderDiagLog* diagOut) {
     Shutdown();
+    ShaderDiagLog localDiag;
+    ShaderDiagLog* diag = diagOut ? diagOut : &localDiag;
+    diag->Clear();
+
     PFN_Direct3DCreate9 pCreate9 = LoadD3D9Create();
     PFN_D3DCompile9 pCompile = LoadD3DCompile9();
     if (!pCreate9 || !pCompile) {
-        if (errOut) *errOut = "d3d9.dll or d3dcompiler_47.dll unavailable";
+        diag->Record("dx9", "loader", "d3d9/d3dcompiler", (uint32_t)E_FAIL, "none",
+                     !pCreate9 ? "d3d9.dll unavailable" : "d3dcompiler_47.dll unavailable");
+        if (errOut) *errOut = diag->BuildErrorSummary();
         return false;
     }
 
@@ -1137,8 +1410,11 @@ bool Dx9BenchContext::Init(HWND renderHwnd, int w, int h, TexPreset preset, int 
     m->width = std::max(1, w);
     m->height = std::max(1, h);
     m->d3d = pCreate9(D3D_SDK_VERSION);
-    if (!m->d3d || !CreateDx9DeviceOnHwnd(m->d3d, renderHwnd, (UINT)m->width, (UINT)m->height, true, &m->dev)) {
-        if (errOut) *errOut = "Failed to create Direct3D 9 swapchain device on viewport";
+    HRESULT devHr = S_OK;
+    if (!m->d3d || !CreateDx9DeviceOnHwnd(m->d3d, renderHwnd, (UINT)m->width, (UINT)m->height, true, &m->dev, nullptr, &devHr)) {
+        diag->Record("dx9", "bench_create_device", "HAL", (uint32_t)(m->d3d ? devHr : E_FAIL), "none",
+                     "Failed to create Direct3D 9 swapchain device on viewport");
+        if (errOut) *errOut = diag->BuildErrorSummary();
         impl = m;
         Shutdown();
         return false;
@@ -1146,25 +1422,44 @@ bool Dx9BenchContext::Init(HWND renderHwnd, int w, int h, TexPreset preset, int 
 
     D3DCAPS9 devCaps{};
     m->dev->GetDeviceCaps(&devCaps);
-    const char* vsTarget = (D3DSHADER_VERSION_MAJOR(devCaps.VertexShaderVersion) >= 3) ? "vs_3_0" : "vs_2_0";
-    const char* psTarget = (D3DSHADER_VERSION_MAJOR(devCaps.PixelShaderVersion) >= 3) ? "ps_3_0" : "ps_2_0";
+    int vsMaj = D3DSHADER_VERSION_MAJOR(devCaps.VertexShaderVersion);
+    int vsMin = D3DSHADER_VERSION_MINOR(devCaps.VertexShaderVersion);
+    int psMaj = D3DSHADER_VERSION_MAJOR(devCaps.PixelShaderVersion);
+    int psMin = D3DSHADER_VERSION_MINOR(devCaps.PixelShaderVersion);
+    char capsBuf[64];
+    std::snprintf(capsBuf, sizeof(capsBuf), "vs=%d.%d,ps=%d.%d", vsMaj, vsMin, psMaj, psMin);
+    std::string capsStr(capsBuf);
+
+    const char* vsTarget = (vsMaj >= 3) ? "vs_3_0" : "vs_2_0";
+    const char* psTarget = (psMaj >= 3) ? "ps_3_0" : "ps_2_0";
 
     ID3DBlob* vsBlob = nullptr;
     ID3DBlob* psBlob = nullptr;
-    if (FAILED(pCompile(kDx9CubeHlsl, std::strlen(kDx9CubeHlsl), nullptr, nullptr, nullptr,
-                        "VSMain", vsTarget, 0, 0, &vsBlob, nullptr)) ||
-        FAILED(pCompile(kDx9CubeHlsl, std::strlen(kDx9CubeHlsl), nullptr, nullptr, nullptr,
-                        "PSMain", psTarget, 0, 0, &psBlob, nullptr))) {
+    ID3DBlob* errBlob = nullptr;
+
+    HRESULT hrVsC = pCompile(kDx9CubeHlsl, std::strlen(kDx9CubeHlsl), nullptr, nullptr, nullptr,
+                             "VSMain", vsTarget, 0, 0, &vsBlob, &errBlob);
+    diag->Record("dx9", "bench_compile_vs", vsTarget, (uint32_t)hrVsC, capsStr, Dx9BlobMsg(errBlob));
+    if (errBlob) { errBlob->Release(); errBlob = nullptr; }
+
+    HRESULT hrPsC = pCompile(kDx9CubeHlsl, std::strlen(kDx9CubeHlsl), nullptr, nullptr, nullptr,
+                             "PSMain", psTarget, 0, 0, &psBlob, &errBlob);
+    diag->Record("dx9", "bench_compile_ps", psTarget, (uint32_t)hrPsC, capsStr, Dx9BlobMsg(errBlob));
+    if (errBlob) { errBlob->Release(); errBlob = nullptr; }
+
+    if (FAILED(hrVsC) || !vsBlob || FAILED(hrPsC) || !psBlob) {
         if (vsBlob) vsBlob->Release();
         if (psBlob) psBlob->Release();
-        if (errOut) *errOut = "Failed to compile Direct3D 9 benchmark shaders";
+        if (errOut) *errOut = diag->BuildErrorSummary();
         impl = m;
         Shutdown();
         return false;
     }
 
-    m->dev->CreateVertexShader(reinterpret_cast<const DWORD*>(vsBlob->GetBufferPointer()), &m->vs);
-    m->dev->CreatePixelShader(reinterpret_cast<const DWORD*>(psBlob->GetBufferPointer()), &m->ps);
+    HRESULT hrVs = m->dev->CreateVertexShader(reinterpret_cast<const DWORD*>(vsBlob->GetBufferPointer()), &m->vs);
+    diag->Record("dx9", "bench_create_vs", vsTarget, (uint32_t)hrVs, capsStr, FAILED(hrVs) ? "CreateVertexShader failed" : "");
+    HRESULT hrPs = m->dev->CreatePixelShader(reinterpret_cast<const DWORD*>(psBlob->GetBufferPointer()), &m->ps);
+    diag->Record("dx9", "bench_create_ps", psTarget, (uint32_t)hrPs, capsStr, FAILED(hrPs) ? "CreatePixelShader failed" : "");
     vsBlob->Release();
     psBlob->Release();
 
@@ -1175,7 +1470,15 @@ bool Dx9BenchContext::Init(HWND renderHwnd, int w, int h, TexPreset preset, int 
         { 0, 36, D3DDECLTYPE_FLOAT2, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 0 },
         D3DDECL_END()
     };
-    m->dev->CreateVertexDeclaration(elems, &m->decl);
+    HRESULT hrDecl = m->dev->CreateVertexDeclaration(elems, &m->decl);
+    diag->Record("dx9", "bench_create_vdecl", "cube", (uint32_t)hrDecl, capsStr, FAILED(hrDecl) ? "CreateVertexDeclaration failed" : "");
+
+    if (FAILED(hrVs) || !m->vs || FAILED(hrPs) || !m->ps || FAILED(hrDecl) || !m->decl) {
+        if (errOut) *errOut = diag->BuildErrorSummary();
+        impl = m;
+        Shutdown();
+        return false;
+    }
 
     const Dx9CubeVert verts[] = {
         {-1,-1,-1,  0,0,-1, 1,0,0, 0,1}, {-1, 1,-1,  0,0,-1, 1,0,0, 0,0}, { 1, 1,-1,  0,0,-1, 1,0,0, 1,0}, { 1,-1,-1,  0,0,-1, 1,0,0, 1,1},
@@ -1190,23 +1493,38 @@ bool Dx9BenchContext::Init(HWND renderHwnd, int w, int h, TexPreset preset, int 
         12,13,14, 12,14,15, 16,17,18, 16,18,19, 20,21,22, 20,22,23
     };
 
-    if (SUCCEEDED(m->dev->CreateVertexBuffer(sizeof(verts), 0, 0, D3DPOOL_MANAGED, &m->vb, nullptr))) {
+    HRESULT hrVb = m->dev->CreateVertexBuffer(sizeof(verts), 0, 0, D3DPOOL_MANAGED, &m->vb, nullptr);
+    diag->Record("dx9", "bench_create_vb", "cube", (uint32_t)hrVb, capsStr, FAILED(hrVb) ? "CreateVertexBuffer failed" : "");
+    if (SUCCEEDED(hrVb) && m->vb) {
         void* p = nullptr;
         if (SUCCEEDED(m->vb->Lock(0, sizeof(verts), &p, 0))) {
             std::memcpy(p, verts, sizeof(verts));
             m->vb->Unlock();
         }
     }
-    if (SUCCEEDED(m->dev->CreateIndexBuffer(sizeof(inds), 0, D3DFMT_INDEX16, D3DPOOL_MANAGED, &m->ib, nullptr))) {
+    HRESULT hrIb = m->dev->CreateIndexBuffer(sizeof(inds), 0, D3DFMT_INDEX16, D3DPOOL_MANAGED, &m->ib, nullptr);
+    diag->Record("dx9", "bench_create_ib", "cube", (uint32_t)hrIb, capsStr, FAILED(hrIb) ? "CreateIndexBuffer failed" : "");
+    if (SUCCEEDED(hrIb) && m->ib) {
         void* p = nullptr;
         if (SUCCEEDED(m->ib->Lock(0, sizeof(inds), &p, 0))) {
             std::memcpy(p, inds, sizeof(inds));
             m->ib->Unlock();
         }
     }
+    if (FAILED(hrVb) || !m->vb || FAILED(hrIb) || !m->ib) {
+        if (errOut) *errOut = diag->BuildErrorSummary();
+        impl = m;
+        Shutdown();
+        return false;
+    }
 
     impl = m;
-    return BuildTextures(preset, resolution, caps);
+    if (!BuildTextures(preset, resolution, caps)) {
+        if (errOut) *errOut = "Failed to build Direct3D 9 baseline RGBA8 texture";
+        Shutdown();
+        return false;
+    }
+    return true;
 }
 
 bool Dx9BenchContext::BuildTextures(TexPreset preset, int resolution, const ApiCapabilities& caps) {

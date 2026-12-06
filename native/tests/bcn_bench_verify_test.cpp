@@ -126,6 +126,11 @@ int main() {
         std::string rep12 = bcn::VariantReportFilename(bcn::API_DX12);
         assert(rep9 != rep11 && rep11 != rep12 && rep9 != rep12);
 
+        std::string cap9  = bcn::VariantCapsFilename(bcn::API_DX9);
+        std::string cap11 = bcn::VariantCapsFilename(bcn::API_DX11);
+        std::string cap12 = bcn::VariantCapsFilename(bcn::API_DX12);
+        assert(cap9 != cap11 && cap11 != cap12 && cap9 != cap12);
+
         std::string wt9  = bcn::VariantWindowTitle(bcn::API_DX9);
         std::string wt11 = bcn::VariantWindowTitle(bcn::API_DX11);
         std::string wt12 = bcn::VariantWindowTitle(bcn::API_DX12);

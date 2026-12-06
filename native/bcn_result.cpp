@@ -26,6 +26,9 @@ std::string FormatResult(const ResultRow& row) {
             pos += std::snprintf(buf + pos, sizeof(buf) - (size_t)pos,
                 " known_limitation=first_layer_only");
         }
+        if (row.forced) {
+            pos += std::snprintf(buf + pos, sizeof(buf) - (size_t)pos, " forced=1");
+        }
         if (!row.note.empty()) {
             pos += std::snprintf(buf + pos, sizeof(buf) - (size_t)pos,
                 " note=%s", row.note.c_str());
@@ -48,6 +51,9 @@ std::string FormatResult(const ResultRow& row) {
     if (row.known_limitation) {
         pos += std::snprintf(buf + pos, sizeof(buf) - (size_t)pos,
             " known_limitation=first_layer_only");
+    }
+    if (row.forced) {
+        pos += std::snprintf(buf + pos, sizeof(buf) - (size_t)pos, " forced=1");
     }
     if (!row.note.empty()) {
         pos += std::snprintf(buf + pos, sizeof(buf) - (size_t)pos,

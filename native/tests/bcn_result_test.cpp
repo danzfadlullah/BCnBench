@@ -78,6 +78,26 @@ int main() {
         assert(bcn::ExitCode(2, 0) == 1);
         assert(bcn::ExitCode(0, 1) == 2);
     }
+    {
+        bcn::ResultRow r{};
+        r.case_name = "BC7_UNORM";
+        r.fmt = "BC7_UNORM";
+        r.vke = "BC7_UNORM_BLOCK";
+        r.mode = "shader";
+        r.w = 256; r.h = 256;
+        r.forced = true;
+        r.max_delta = 0.25f;
+        r.limit = 0.0235f;
+        r.reason = "forced_mismatch";
+        std::string s = bcn::FormatResult(r);
+        assert(s.find("ok=0") != std::string::npos);
+        assert(s.find("forced=1") != std::string::npos);
+        // Even with limited > 0, forced failure strictly yields exit=1, and limited alone keeps exit=0
+        std::string sumFail = bcn::FormatSummary(5, 1, 0, 2, 10, 0);
+        assert(sumFail == "SUMMARY pass=5 fail=1 skipped=0 limited=2 uploads=10 exit=1");
+        std::string sumPassLim = bcn::FormatSummary(5, 0, 0, 2, 10, 0);
+        assert(sumPassLim == "SUMMARY pass=5 fail=0 skipped=0 limited=2 uploads=10 exit=0");
+    }
     std::printf("PASS: bcn_result_test\n");
     return 0;
 }

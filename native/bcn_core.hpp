@@ -559,6 +559,8 @@ struct ReportInfo {
     double liveFps = 0.0;
     bool benchDone = false;
     double benchFps[MODE_INTERACTIVE_COUNT] = {};
+    std::string diagError;
+    std::vector<std::string> diagLines;
 };
 
 inline bool WriteBenchmarkReport(const char* filePath, const ReportInfo& info) {
@@ -584,6 +586,15 @@ inline bool WriteBenchmarkReport(const char* filePath, const ReportInfo& info) {
             if (info.benchFps[i] > 0.0) {
                 f << kModeNames[i] << " : " << info.benchFps[i] << " FPS\n";
             }
+        }
+    }
+    if (!info.diagError.empty() || !info.diagLines.empty()) {
+        f << "\n--- Shader & Device Diagnostics ---\n";
+        if (!info.diagError.empty()) {
+            f << "Init Error  : " << info.diagError << "\n";
+        }
+        for (const auto& dl : info.diagLines) {
+            f << dl << "\n";
         }
     }
     f.close();

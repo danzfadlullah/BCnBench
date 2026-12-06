@@ -32,12 +32,32 @@ inline const char* ApiDisplayName(GraphicsApi api) {
     }
 }
 
+enum RenderTargetPref {
+    RT_AUTO = 0,
+    RT_F32  = 1,
+    RT_F16  = 2,
+    RT_B8   = 3
+};
+
+inline const char* RtPrefName(RenderTargetPref p) {
+    switch (p) {
+        case RT_F32:  return "f32";
+        case RT_F16:  return "f16";
+        case RT_B8:   return "b8";
+        case RT_AUTO:
+        default:      return "auto";
+    }
+}
+
 struct Options {
     GraphicsApi api = API_DX11;
+    RenderTargetPref rt_pref = RT_AUTO;
     bool quick = false;
     bool full = false;
     bool legacy = false;
     bool verify = false;
+    bool force_bc = false;
+    bool dump_png = false;
     std::string formats;
     const char* error = nullptr;
 };
@@ -65,6 +85,24 @@ inline Options ParseOptions(int argc, char** argv) {
             opt.verify = true;
         } else if (std::strcmp(arg, "--legacy") == 0) {
             opt.legacy = true;
+        } else if (std::strcmp(arg, "--force-bc") == 0) {
+            opt.force_bc = true;
+        } else if (std::strcmp(arg, "--dump-png") == 0) {
+            opt.dump_png = true;
+        } else if (std::strncmp(arg, "--rt=", 5) == 0) {
+            const char* val = arg + 5;
+            if (EqualsIgnoreCaseAscii(val, "auto")) {
+                opt.rt_pref = RT_AUTO;
+            } else if (EqualsIgnoreCaseAscii(val, "f32")) {
+                opt.rt_pref = RT_F32;
+            } else if (EqualsIgnoreCaseAscii(val, "f16")) {
+                opt.rt_pref = RT_F16;
+            } else if (EqualsIgnoreCaseAscii(val, "b8")) {
+                opt.rt_pref = RT_B8;
+            } else {
+                opt.error = "Invalid --rt= value (use auto, f32, f16, or b8)";
+                return opt;
+            }
         } else if (std::strncmp(arg, "--formats=", 10) == 0) {
             const char* val = arg + 10;
             if (val[0] == '\0') {

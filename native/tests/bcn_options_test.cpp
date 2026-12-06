@@ -93,6 +93,28 @@ int main() {
         bcn::Options o = bcn::ParseOptions(2, argv);
         assert(o.error != nullptr);
     }
+    {
+        bcn::Options def{};
+        assert(!def.force_bc);
+        assert(!def.dump_png);
+        assert(def.rt_pref == bcn::RT_AUTO);
+        assert(std::strcmp(bcn::RtPrefName(def.rt_pref), "auto") == 0);
+        char arg0[] = "BCnBench";
+        char arg1[] = "--force-bc";
+        char arg2[] = "--rt=f16";
+        char arg3[] = "--dump-png";
+        char* argv[] = { arg0, arg1, arg2, arg3 };
+        bcn::Options o = bcn::ParseOptions(4, argv);
+        assert(o.error == nullptr && o.force_bc && o.dump_png && o.rt_pref == bcn::RT_F16);
+        assert(std::strcmp(bcn::RtPrefName(o.rt_pref), "f16") == 0);
+    }
+    {
+        char arg0[] = "BCnBench";
+        char arg1[] = "--rt=invalid";
+        char* argv[] = { arg0, arg1 };
+        bcn::Options o = bcn::ParseOptions(2, argv);
+        assert(o.error != nullptr);
+    }
     std::printf("PASS: bcn_options_test\n");
     return 0;
 }

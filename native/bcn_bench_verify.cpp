@@ -8,6 +8,8 @@
 #include "bcn_bench_verify.hpp"
 #include "bcn_bc6h.hpp"
 #include "bcn_core.hpp"
+#include "bcn_diag.hpp"
+#include "bcn_png.hpp"
 #include "bcn_result.hpp"
 
 #include <algorithm>
@@ -141,50 +143,83 @@ struct VerifyPipeline {
         if (vs) vs->Release();
     }
 
-    bool Init(ID3D11Device* dev) {
+    bool Init(ID3D11Device* dev, ShaderDiagLog* diag, const std::string& capsStr) {
         typedef HRESULT(WINAPI* PFN_D3DCompile)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*,
             ID3DInclude*, LPCSTR, LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
+        auto blobMsg = [](ID3DBlob* b) -> std::string {
+            if (!b || !b->GetBufferPointer() || b->GetBufferSize() == 0) return "";
+            return std::string(static_cast<const char*>(b->GetBufferPointer()), b->GetBufferSize());
+        };
+        auto rec = [&](const char* stage, const char* target, HRESULT hr, const std::string& msg) {
+            if (diag) diag->Record("dx11", stage, target, (uint32_t)hr, capsStr, msg);
+        };
+
         HMODULE hComp = LoadLibraryA("d3dcompiler_47.dll");
         if (!hComp) hComp = LoadLibraryA("d3dcompiler_43.dll");
-        if (!hComp) return false;
+        if (!hComp) {
+            rec("d3dcompiler_load", "d3dcompiler_47", HRESULT_FROM_WIN32(GetLastError()), "d3dcompiler dll missing");
+            return false;
+        }
         auto pCompile = (PFN_D3DCompile)GetProcAddress(hComp, "D3DCompile");
-        if (!pCompile) return false;
+        if (!pCompile) {
+            rec("d3dcompiler_load", "D3DCompile", (HRESULT)E_FAIL, "GetProcAddress(D3DCompile) failed");
+            return false;
+        }
 
         const char* src = PsSource();
         ID3DBlob* vsBlob = nullptr;
         ID3DBlob* psBlob = nullptr;
-        if (FAILED(pCompile(src, std::strlen(src), nullptr, nullptr, nullptr,
-                            "VSMain", "vs_4_0", 0, 0, &vsBlob, nullptr))) {
+        ID3DBlob* errBlob = nullptr;
+        HRESULT hrVsComp = pCompile(src, std::strlen(src), nullptr, nullptr, nullptr,
+                                    "VSMain", "vs_4_0", 0, 0, &vsBlob, &errBlob);
+        rec("compile_vs", "vs_4_0", hrVsComp, blobMsg(errBlob));
+        if (errBlob) { errBlob->Release(); errBlob = nullptr; }
+        if (FAILED(hrVsComp) || !vsBlob) {
+            if (vsBlob) vsBlob->Release();
             return false;
         }
-        if (FAILED(pCompile(src, std::strlen(src), nullptr, nullptr, nullptr,
-                            "PSMain", "ps_4_0", 0, 0, &psBlob, nullptr))) {
+
+        HRESULT hrPsComp = pCompile(src, std::strlen(src), nullptr, nullptr, nullptr,
+                                    "PSMain", "ps_4_0", 0, 0, &psBlob, &errBlob);
+        rec("compile_ps", "ps_4_0", hrPsComp, blobMsg(errBlob));
+        if (errBlob) { errBlob->Release(); errBlob = nullptr; }
+        if (FAILED(hrPsComp) || !psBlob) {
             vsBlob->Release();
+            if (psBlob) psBlob->Release();
             return false;
         }
+
         HRESULT hr1 = dev->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &vs);
+        rec("create_vs", "vs_4_0", hr1, FAILED(hr1) ? "CreateVertexShader failed" : "");
         HRESULT hr2 = dev->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, &ps);
+        rec("create_ps", "ps_4_0", hr2, FAILED(hr2) ? "CreatePixelShader failed" : "");
         vsBlob->Release();
         psBlob->Release();
-        if (FAILED(hr1) || FAILED(hr2)) return false;
+        if (FAILED(hr1) || FAILED(hr2) || !vs || !ps) return false;
 
         D3D11_BUFFER_DESC cbd{};
         cbd.ByteWidth = sizeof(VerifyCBData);
         cbd.Usage = D3D11_USAGE_DEFAULT;
         cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-        if (FAILED(dev->CreateBuffer(&cbd, nullptr, &cb))) return false;
+        HRESULT hrCb = dev->CreateBuffer(&cbd, nullptr, &cb);
+        rec("create_cb", "b0", hrCb, FAILED(hrCb) ? "CreateBuffer failed" : "");
+        if (FAILED(hrCb)) return false;
 
         D3D11_SAMPLER_DESC sd{};
         sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
         sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
         sd.MaxLOD = D3D11_FLOAT32_MAX;
-        if (FAILED(dev->CreateSamplerState(&sd, &samp))) return false;
+        HRESULT hrSamp = dev->CreateSamplerState(&sd, &samp);
+        rec("create_sampler", "s0", hrSamp, FAILED(hrSamp) ? "CreateSamplerState failed" : "");
+        if (FAILED(hrSamp)) return false;
 
         D3D11_RASTERIZER_DESC rd{};
         rd.FillMode = D3D11_FILL_SOLID;
         rd.CullMode = D3D11_CULL_NONE;
         rd.DepthClipEnable = TRUE;
-        if (FAILED(dev->CreateRasterizerState(&rd, &rs))) return false;
+        HRESULT hrRs = dev->CreateRasterizerState(&rd, &rs);
+        rec("create_rs", "solid", hrRs, FAILED(hrRs) ? "CreateRasterizerState failed" : "");
+        if (FAILED(hrRs)) return false;
 
         return true;
     }
@@ -277,6 +312,12 @@ static bool RenderAndReadbackFloat(ID3D11Device* dev, ID3D11DeviceContext* ctx,
             for (int y = 0; y < h; y++) {
                 const float* row = reinterpret_cast<const float*>(srcBase + (size_t)y * mapped.RowPitch);
                 std::memcpy(outRgba->data() + (size_t)y * (size_t)w * 4, row, (size_t)w * 4 * sizeof(float));
+            }
+        } else if (rtFmt == DXGI_FORMAT_R8G8B8A8_UNORM) {
+            for (int y = 0; y < h; y++) {
+                const uint8_t* row = srcBase + (size_t)y * mapped.RowPitch;
+                float* dst = outRgba->data() + (size_t)y * (size_t)w * 4;
+                for (int x = 0; x < w * 4; x++) dst[x] = row[x] / 255.0f;
             }
         } else {
             // R16G16B16A16_FLOAT decode IEEE half -> float
@@ -374,17 +415,68 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
         dxgiDev->Release();
     }
 
-    VerifyPipeline pipe;
-    if (!pipe.Init(dev)) {
+    D3D_FEATURE_LEVEL devFl = dev->GetFeatureLevel();
+    char flCaps[48];
+    std::snprintf(flCaps, sizeof(flCaps), "fl=0x%x", (unsigned)devFl);
+
+    ShaderDiagLog diag;
+    auto failExit = [&](const char* reason) -> int {
+        for (const auto& dl : diag.FormatAllLines()) emitLine(dl);
+        emitLine(std::string("# error=") + reason);
         emitLine("SUMMARY pass=0 fail=0 skipped=1 limited=0 uploads=0 exit=2");
-        FILE* f = std::fopen(out_path, "wb");
-        if (f) {
-            for (const auto& l : lines) std::fprintf(f, "%s\n", l.c_str());
-            std::fflush(f);
-            std::fclose(f);
+        HANDLE hf = CreateFileA(out_path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hf != INVALID_HANDLE_VALUE) {
+            std::string fullText;
+            for (const auto& l : lines) fullText += l + "\r\n";
+            DWORD written = 0;
+            WriteFile(hf, fullText.data(), (DWORD)fullText.size(), &written, nullptr);
+            FlushFileBuffers(hf);
+            CloseHandle(hf);
         }
-        if (summary_out) *summary_out = { 0, 0, 1, 1, 0, 0, 2 };
+        if (summary_out) *summary_out = VerifySummary{ 0, 0, 1, 1, 0, 0, 2, {} };
         return 2;
+    };
+
+    auto dx11RtSupported = [&](DXGI_FORMAT f) -> bool {
+        UINT s = 0;
+        return SUCCEEDED(dev->CheckFormatSupport(f, &s)) && (s & D3D11_FORMAT_SUPPORT_RENDER_TARGET) != 0;
+    };
+    DXGI_FORMAT selectedRtFmt = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    DXGI_FORMAT selectedBc6RtFmt = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    if (opt.rt_pref == RT_AUTO) {
+        if (dx11RtSupported(DXGI_FORMAT_R32G32B32A32_FLOAT)) {
+            selectedRtFmt = DXGI_FORMAT_R32G32B32A32_FLOAT;
+            diag.Record("dx11", "rt_probe", "R32G32B32A32_FLOAT", S_OK, flCaps, "");
+        } else if (dx11RtSupported(DXGI_FORMAT_R16G16B16A16_FLOAT)) {
+            selectedRtFmt = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            diag.Record("dx11", "rt_probe", "R16G16B16A16_FLOAT", S_OK, flCaps, "");
+        } else if (dx11RtSupported(DXGI_FORMAT_R8G8B8A8_UNORM)) {
+            selectedRtFmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+            diag.Record("dx11", "rt_probe", "R8G8B8A8_UNORM", S_OK, flCaps, "");
+        } else {
+            diag.Record("dx11", "rt_probe", "auto", (HRESULT)E_FAIL, flCaps, "no supported DX11 RT format");
+            return failExit("rt_format_unsupported");
+        }
+        selectedBc6RtFmt = dx11RtSupported(DXGI_FORMAT_R16G16B16A16_FLOAT)
+            ? DXGI_FORMAT_R16G16B16A16_FLOAT : selectedRtFmt;
+    } else {
+        const char* rtName = "R32G32B32A32_FLOAT";
+        DXGI_FORMAT wanted = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        if (opt.rt_pref == RT_F16) { wanted = DXGI_FORMAT_R16G16B16A16_FLOAT; rtName = "R16G16B16A16_FLOAT"; }
+        else if (opt.rt_pref == RT_B8) { wanted = DXGI_FORMAT_R8G8B8A8_UNORM; rtName = "R8G8B8A8_UNORM"; }
+        if (!dx11RtSupported(wanted)) {
+            diag.Record("dx11", "rt_select", rtName, (HRESULT)DXGI_ERROR_UNSUPPORTED, flCaps,
+                        "explicit RT format rejected (no silent fallback)");
+            return failExit("rt_format_unsupported");
+        }
+        diag.Record("dx11", "rt_select", rtName, S_OK, flCaps, "");
+        selectedRtFmt = wanted;
+        selectedBc6RtFmt = wanted;
+    }
+
+    VerifyPipeline pipe;
+    if (!pipe.Init(dev, &diag, flCaps)) {
+        return failExit("d3d11_shader_init_failed");
     }
 
     uint32_t contentHash = 2166136261u;
@@ -432,7 +524,7 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
                 if (df >= 0 && df < DIAG_COUNT) perFmt[df].fail++;
             }
         }
-        if (r.known_limitation) limitedCount++;
+        if (r.known_limitation || r.forced) limitedCount++;
     };
 
     const auto& cases = VerificationCases(opt);
@@ -466,18 +558,22 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
 
         double t0 = VNowMs();
         DXGI_FORMAT dxFmt = MapDxgiFormat(vc.fmt, vc.srgb);
+        bool is3D = (vc.depth > 1);
 
         UINT sup = 0;
-        if (FAILED(dev->CheckFormatSupport(dxFmt, &sup)) ||
-            (sup & D3D11_FORMAT_SUPPORT_TEXTURE2D) == 0 ||
-            (sup & D3D11_FORMAT_SUPPORT_SHADER_SAMPLE) == 0) {
+        UINT reqDim = is3D ? D3D11_FORMAT_SUPPORT_TEXTURE3D : D3D11_FORMAT_SUPPORT_TEXTURE2D;
+        bool capOk = SUCCEEDED(dev->CheckFormatSupport(dxFmt, &sup)) &&
+                     (sup & reqDim) != 0 &&
+                     (sup & D3D11_FORMAT_SUPPORT_SHADER_SAMPLE) != 0;
+        if (!capOk && !opt.force_bc) {
             row.skipped = true;
             row.reason = "format_unsupported";
             recordRow(row, true);
             continue;
         }
-
-        bool is3D = (vc.depth > 1);
+        if (!capOk) {
+            row.forced = true;
+        }
         ID3D11Texture2D* tex2d = nullptr;
         ID3D11Texture3D* tex3d = nullptr;
 
@@ -520,8 +616,26 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
         float worstDelta = 0.0f;
         float globalRawMin = 1e30f;
         float globalRawMax = -1e30f;
-        std::string extraNote;
+        std::string extraNote = row.forced ? "forced_cap_bypass" : "";
         std::string extraReason;
+        bool dumpedThisRow = false;
+        auto appendNote = [&](const std::string& tok) {
+            if (tok.empty()) return;
+            if (!extraNote.empty()) extraNote += ",";
+            extraNote += tok;
+        };
+        auto maybeDumpRowPng = [&](const float* gpuPtr, const RefImage& refImg, int dw, int dh,
+                                   bool gpuSigned, bool refSigned) {
+            if (!opt.dump_png || dumpedThisRow || !gpuPtr) return;
+            CreateDirectoryA("BCnBench_Dumps", nullptr);
+            std::string prefix = WriteFailPngPair(
+                ApiTag(opt.api), VariantArchTag(), row.case_name,
+                gpuPtr, refImg.rgba.data(), dw, dh, gpuSigned, refSigned);
+            if (!prefix.empty()) {
+                dumpedThisRow = true;
+                appendNote(std::string("dump=") + prefix);
+            }
+        };
 
         if (is3D) {
             int bx = std::max(1, (vc.w + 3) / 4);
@@ -552,7 +666,7 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
                     float sliceW = ((float)z + 0.5f) / (float)vc.depth;
                     std::vector<float> gpuRgba;
                     if (!RenderAndReadbackFloat(dev, ctx, pipe, srv, 2u, 0u, sliceW,
-                                                vc.w, vc.h, DXGI_FORMAT_R32G32B32A32_FLOAT,
+                                                vc.w, vc.h, selectedRtFmt,
                                                 !opt.quick, &gpuRgba)) {
                         extraReason = "readback_failed";
                         worstDelta = 1.0f;
@@ -568,7 +682,11 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
                         globalRawMin = std::min(globalRawMin, rmn);
                         globalRawMax = std::max(globalRawMax, rmx);
                         Delta d = ComputeDelta(gpuRgba.data(), vc.w, vc.h, vc.w * 4, ref, chans, SNORM_NONE);
-                        worstDelta = std::max(worstDelta, MaxDeltaAcrossChannels(d, chans));
+                        float sliceDelta = MaxDeltaAcrossChannels(d, chans);
+                        worstDelta = std::max(worstDelta, sliceDelta);
+                        if (sliceDelta > row.limit) {
+                            maybeDumpRowPng(gpuRgba.data(), ref, vc.w, vc.h, false, ref.snorm);
+                        }
                     }
                 }
                 srv->Release();
@@ -599,7 +717,7 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
                         uploadPtr = uploadBuf.data();
                         char pbuf[64];
                         std::snprintf(pbuf, sizeof(pbuf), "srcpitch=%d", uploadPitch);
-                        extraNote = pbuf;
+                        appendNote(pbuf);
                     }
 
                     contentHash = Fnv1aUpdate(contentHash, tightBlocks.data(), tightBlocks.size());
@@ -632,7 +750,7 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
                     std::vector<float> gpuRgba;
                     UINT smode = (vc.layers > 1) ? 1u : 0u;
                     if (!RenderAndReadbackFloat(dev, ctx, pipe, srv, smode, 0u, 0.0f,
-                                                mw, mh, DXGI_FORMAT_R32G32B32A32_FLOAT,
+                                                mw, mh, selectedRtFmt,
                                                 !opt.quick, &gpuRgba)) {
                         extraReason = "readback_failed";
                         worstDelta = 1.0f;
@@ -657,20 +775,27 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
                         if (vc.fmt == FMT_BC4S || vc.fmt == FMT_BC5S) {
                             if (rmn >= -1e-4f && rmx <= 1.0f + 1e-4f) {
                                 snMode = SNORM_REMAP_2U_MINUS_1;
-                                extraNote = "snorm_path=remap";
+                                appendNote("snorm_path=remap");
                             } else if (rmn >= -1.0f - 1e-4f && rmx <= 1.0f + 1e-4f && rmn < -1e-4f) {
                                 snMode = SNORM_NONE;
-                                extraNote = "snorm_path=native";
+                                appendNote("snorm_path=native");
                             } else {
                                 extraReason = "snorm_range";
-                                extraNote = "snorm_path=invalid";
+                                appendNote("snorm_path=invalid");
                                 worstDelta = 9.9f;
                             }
                         }
 
                         if (extraReason.empty()) {
                             Delta d = ComputeDelta(gpuRgba.data(), mw, mh, mw * 4, ref, chans, snMode);
-                            worstDelta = std::max(worstDelta, MaxDeltaAcrossChannels(d, chans));
+                            float mipDelta = MaxDeltaAcrossChannels(d, chans);
+                            worstDelta = std::max(worstDelta, mipDelta);
+                            if (mipDelta > row.limit) {
+                                maybeDumpRowPng(gpuRgba.data(), ref, mw, mh,
+                                                ref.snorm && snMode == SNORM_NONE, ref.snorm);
+                            }
+                        } else if (extraReason == "snorm_range") {
+                            maybeDumpRowPng(gpuRgba.data(), ref, mw, mh, ref.snorm, ref.snorm);
                         }
                     }
                 }
@@ -725,13 +850,18 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
             double t0 = VNowMs();
             DXGI_FORMAT dxFmt = MapDxgiFormat(fmt, false);
             UINT sup = 0;
-            if (FAILED(dev->CheckFormatSupport(dxFmt, &sup)) ||
-                (sup & D3D11_FORMAT_SUPPORT_TEXTURE2D) == 0 ||
-                (sup & D3D11_FORMAT_SUPPORT_SHADER_SAMPLE) == 0) {
+            bool bc6Cap = SUCCEEDED(dev->CheckFormatSupport(dxFmt, &sup)) &&
+                          (sup & D3D11_FORMAT_SUPPORT_TEXTURE2D) != 0 &&
+                          (sup & D3D11_FORMAT_SUPPORT_SHADER_SAMPLE) != 0;
+            if (!bc6Cap && !opt.force_bc) {
                 r.skipped = true;
                 r.reason = "format_unsupported";
                 recordRow(r, true);
                 return;
+            }
+            if (!bc6Cap) {
+                r.forced = true;
+                r.note = "block_average,forced_cap_bypass";
             }
 
             auto blk = MakeConstantBc6hBlock(val, isSigned);
@@ -762,12 +892,19 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
             std::vector<float> gpuRgba;
             if (SUCCEEDED(dev->CreateShaderResourceView(tex, &srvd, &srv))) {
                 if (RenderAndReadbackFloat(dev, ctx, pipe, srv, 0u, 0u, 0.0f,
-                                           64, 64, DXGI_FORMAT_R16G16B16A16_FLOAT, true, &gpuRgba)) {
+                                           64, 64, selectedBc6RtFmt, true, &gpuRgba)) {
                     RefImage ref;
                     DecodeReference(fmt, blocks.data(), blocks.size(), 64, 64, bw * 16, &ref);
                     ComputeRawRange(gpuRgba.data(), 64, 64, ChannelsRGB(), &r.raw_min, &r.raw_max);
                     Delta d = ComputeDelta(gpuRgba.data(), 64, 64, 64 * 4, ref, ChannelsRGB(), SNORM_NONE);
                     r.max_delta = MaxDeltaAcrossChannels(d, ChannelsRGB());
+                    if (opt.dump_png && r.max_delta > r.limit) {
+                        CreateDirectoryA("BCnBench_Dumps", nullptr);
+                        std::string prefix = WriteFailPngPair(
+                            ApiTag(opt.api), VariantArchTag(), r.case_name,
+                            gpuRgba.data(), ref.rgba.data(), 64, 64, false, false);
+                        if (!prefix.empty()) r.note += std::string(",dump=") + prefix;
+                    }
                 } else {
                     r.reason = "readback_failed"; r.max_delta = 1.0f;
                 }
@@ -817,16 +954,24 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
 
                 ID3D11ShaderResourceView* srvU = nullptr;
                 ID3D11ShaderResourceView* srvS = nullptr;
+                std::string dumpNote;
                 if (SUCCEEDED(dev->CreateShaderResourceView(tex, &sdU, &srvU))) {
                     std::vector<float> gpuRgba;
                     if (RenderAndReadbackFloat(dev, ctx, pipe, srvU, 0u, 0u, 0.0f,
-                                               64, 64, DXGI_FORMAT_R32G32B32A32_FLOAT, true, &gpuRgba)) {
+                                               64, 64, selectedRtFmt, true, &gpuRgba)) {
                         RefImage ref;
                         DecodeReference(FMT_BC1, blocks.data(), blocks.size(), 64, 64, 16 * 8, &ref);
                         ComputeRawRange(gpuRgba.data(), 64, 64, ChannelsRGB(), &r.raw_min, &r.raw_max);
                         Delta d = ComputeDelta(gpuRgba.data(), 64, 64, 64 * 4, ref, ChannelsRGB(), SNORM_NONE);
                         r.max_delta = MaxDeltaAcrossChannels(d, ChannelsRGB());
                         unormOk = (r.max_delta <= r.limit);
+                        if (!unormOk && opt.dump_png) {
+                            CreateDirectoryA("BCnBench_Dumps", nullptr);
+                            std::string prefix = WriteFailPngPair(
+                                ApiTag(opt.api), VariantArchTag(), r.case_name,
+                                gpuRgba.data(), ref.rgba.data(), 64, 64, false, false);
+                            if (!prefix.empty()) dumpNote = std::string(",dump=") + prefix;
+                        }
                     }
                     srvU->Release();
                 }
@@ -835,15 +980,19 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
                     srvS->Release();
                 }
                 tex->Release();
-            }
-            if (!unormOk) {
+                if (!unormOk) {
+                    r.reason = "srv_unorm_err";
+                    r.max_delta = std::max(r.max_delta, 1.0f);
+                }
+                char nbuf[256];
+                std::snprintf(nbuf, sizeof(nbuf), "srv_unorm=%s,srv_srgb=%s%s",
+                              unormOk ? "ok" : "err", srgbOk ? "ok" : "err", dumpNote.c_str());
+                r.note = nbuf;
+            } else {
                 r.reason = "srv_unorm_err";
-                r.max_delta = std::max(r.max_delta, 1.0f);
+                r.max_delta = 1.0f;
+                r.note = "srv_unorm=err,srv_srgb=err";
             }
-            char nbuf[64];
-            std::snprintf(nbuf, sizeof(nbuf), "srv_unorm=%s,srv_srgb=%s",
-                          unormOk ? "ok" : "err", srgbOk ? "ok" : "err");
-            r.note = nbuf;
             r.ms = (int)(VNowMs() - t0);
             recordRow(r, false);
         }
@@ -864,7 +1013,9 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
             DecodeReference(FMT_BC1, blocks.data(), blocks.size(), 64, 64, 16 * 8, &linRef);
             LinearizeSrgb(&linRef);
 
-            auto sampleOnce = [&](DXGI_FORMAT fmt, float* deltaOut, float* rmn, float* rmx) -> bool {
+            std::vector<float> lastGpuSrgb;
+            auto sampleOnce = [&](DXGI_FORMAT fmt, float* deltaOut, float* rmn, float* rmx,
+                                  std::vector<float>* outImg) -> bool {
                 D3D11_TEXTURE2D_DESC td{};
                 td.Width = 64; td.Height = 64; td.MipLevels = 1; td.ArraySize = 1;
                 td.Format = fmt; td.SampleDesc.Count = 1;
@@ -880,10 +1031,11 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
                 if (SUCCEEDED(dev->CreateShaderResourceView(tex, &sd, &srv))) {
                     std::vector<float> gpuRgba;
                     if (RenderAndReadbackFloat(dev, ctx, pipe, srv, 0u, 0u, 0.0f,
-                                               64, 64, DXGI_FORMAT_R32G32B32A32_FLOAT, true, &gpuRgba)) {
+                                               64, 64, selectedRtFmt, true, &gpuRgba)) {
                         ComputeRawRange(gpuRgba.data(), 64, 64, ChannelsRGB(), rmn, rmx);
                         Delta d = ComputeDelta(gpuRgba.data(), 64, 64, 64 * 4, linRef, ChannelsRGB(), SNORM_NONE);
                         *deltaOut = MaxDeltaAcrossChannels(d, ChannelsRGB());
+                        if (outImg) *outImg = std::move(gpuRgba);
                         ok = true;
                     }
                     srv->Release();
@@ -893,12 +1045,20 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
             };
 
             float dUnorm = 1.0f, dSrgb = 1.0f, mn = 0.0f, mx = 0.0f;
-            bool uOk = sampleOnce(DXGI_FORMAT_BC1_UNORM, &dUnorm, &mn, &mx);
-            bool sOk = sampleOnce(DXGI_FORMAT_BC1_UNORM_SRGB, &dSrgb, &r.raw_min, &r.raw_max);
+            bool uOk = sampleOnce(DXGI_FORMAT_BC1_UNORM, &dUnorm, &mn, &mx, nullptr);
+            bool sOk = sampleOnce(DXGI_FORMAT_BC1_UNORM_SRGB, &dSrgb, &r.raw_min, &r.raw_max, &lastGpuSrgb);
             r.max_delta = (uOk && sOk) ? dSrgb : 1.0f;
             if (!uOk || !sOk) r.reason = "readback_failed";
-            char nbuf[96];
-            std::snprintf(nbuf, sizeof(nbuf), "unorm_delta=%.4f,srgb_delta=%.4f", dUnorm, dSrgb);
+            std::string dumpNote;
+            if (opt.dump_png && uOk && sOk && r.max_delta > r.limit && !lastGpuSrgb.empty()) {
+                CreateDirectoryA("BCnBench_Dumps", nullptr);
+                std::string prefix = WriteFailPngPair(
+                    ApiTag(opt.api), VariantArchTag(), r.case_name,
+                    lastGpuSrgb.data(), linRef.rgba.data(), 64, 64, false, false);
+                if (!prefix.empty()) dumpNote = std::string(",dump=") + prefix;
+            }
+            char nbuf[256];
+            std::snprintf(nbuf, sizeof(nbuf), "unorm_delta=%.4f,srgb_delta=%.4f%s", dUnorm, dSrgb, dumpNote.c_str());
             r.note = nbuf;
             r.ms = (int)(VNowMs() - t0);
             recordRow(r, false);
@@ -938,6 +1098,7 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
             btd.Format = DXGI_FORMAT_BC7_UNORM; btd.SampleDesc.Count = 1;
             btd.Usage = D3D11_USAGE_DEFAULT; btd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
             ID3D11Texture2D* bigTex = nullptr;
+            std::string dumpNote;
             if (SUCCEEDED(dev->CreateTexture2D(&btd, nullptr, &bigTex))) {
                 ctx->UpdateSubresource(bigTex, 0, nullptr, bigBlocks.data(), (UINT)(256 * 16), 0);
                 totalUploads++;
@@ -949,12 +1110,19 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
                 if (SUCCEEDED(dev->CreateShaderResourceView(bigTex, &sd, &srv))) {
                     std::vector<float> gpuRgba;
                     if (RenderAndReadbackFloat(dev, ctx, pipe, srv, 0u, 0u, 0.0f,
-                                               1024, 1024, DXGI_FORMAT_R32G32B32A32_FLOAT, true, &gpuRgba)) {
+                                               1024, 1024, selectedRtFmt, true, &gpuRgba)) {
                         RefImage ref;
                         DecodeReference(FMT_BC7, bigBlocks.data(), bigBlocks.size(), 1024, 1024, 256 * 16, &ref);
                         ComputeRawRange(gpuRgba.data(), 1024, 1024, ChannelsRGBA(), &r.raw_min, &r.raw_max);
                         Delta d = ComputeDelta(gpuRgba.data(), 1024, 1024, 1024 * 4, ref, ChannelsRGBA(), SNORM_NONE);
                         r.max_delta = MaxDeltaAcrossChannels(d, ChannelsRGBA());
+                        if (opt.dump_png && r.max_delta > r.limit) {
+                            CreateDirectoryA("BCnBench_Dumps", nullptr);
+                            std::string prefix = WriteFailPngPair(
+                                ApiTag(opt.api), VariantArchTag(), r.case_name,
+                                gpuRgba.data(), ref.rgba.data(), 1024, 1024, false, false);
+                            if (!prefix.empty()) dumpNote = std::string(",dump=") + prefix;
+                        }
                     } else {
                         r.reason = "readback_failed"; r.max_delta = 1.0f;
                     }
@@ -966,8 +1134,8 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
             } else {
                 r.reason = "create_failed"; r.max_delta = 1.0f;
             }
-            char nbuf[64];
-            std::snprintf(nbuf, sizeof(nbuf), "created=%d,released=%d", created, released);
+            char nbuf[256];
+            std::snprintf(nbuf, sizeof(nbuf), "created=%d,released=%d%s", created, released, dumpNote.c_str());
             r.note = nbuf;
             r.ms = (int)(VNowMs() - t0);
             recordRow(r, false);
@@ -1004,12 +1172,19 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
                 if (SUCCEEDED(dev->CreateShaderResourceView(texB, &sd, &srv))) {
                     std::vector<float> gpuRgba;
                     if (RenderAndReadbackFloat(dev, ctx, pipe, srv, 0u, 0u, 0.0f,
-                                               64, 64, DXGI_FORMAT_R32G32B32A32_FLOAT, true, &gpuRgba)) {
+                                               64, 64, selectedRtFmt, true, &gpuRgba)) {
                         RefImage ref;
                         DecodeReference(FMT_BC1, blocks.data(), blocks.size(), 64, 64, 16 * 8, &ref);
                         ComputeRawRange(gpuRgba.data(), 64, 64, ChannelsRGB(), &r.raw_min, &r.raw_max);
                         Delta d = ComputeDelta(gpuRgba.data(), 64, 64, 64 * 4, ref, ChannelsRGB(), SNORM_NONE);
                         r.max_delta = MaxDeltaAcrossChannels(d, ChannelsRGB());
+                        if (opt.dump_png && r.max_delta > r.limit) {
+                            CreateDirectoryA("BCnBench_Dumps", nullptr);
+                            std::string prefix = WriteFailPngPair(
+                                ApiTag(opt.api), VariantArchTag(), r.case_name,
+                                gpuRgba.data(), ref.rgba.data(), 64, 64, false, false);
+                            if (!prefix.empty()) r.note = std::string("dump=") + prefix;
+                        }
                     } else {
                         r.reason = "readback_failed"; r.max_delta = 1.0f;
                     }
@@ -1079,16 +1254,23 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
     const char* archStr = VariantArchTag();
     char hdr[512];
     std::snprintf(hdr, sizeof(hdr),
-        "%s 1.0.0 api=%s arch=%s adapter=%s mode=%s%s content=fnv1a:%08x uploads=%d",
+        "%s 1.0.0 api=%s arch=%s adapter=%s mode=%s rt=%s%s%s%s content=fnv1a:%08x uploads=%d",
         VariantAppTitle(),
         ApiTag(opt.api),
         archStr,
         adapterName.c_str(),
         opt.quick ? "quick" : "full",
+        RtPrefName(opt.rt_pref),
         opt.legacy ? " legacy=1" : "",
+        opt.force_bc ? " force_bc=1" : "",
+        opt.dump_png ? " dump_png=1" : "",
         (unsigned)contentHash,
         totalUploads);
     OutputDebugStringA((std::string(hdr) + "\n").c_str());
+
+    for (const auto& dl : diag.FormatAllLines()) {
+        emitLine(dl);
+    }
 
     std::string sumLine = FormatSummary(passCount, failCount, skippedCount, limitedCount,
                                         totalUploads, requiredSkippedCount);

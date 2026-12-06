@@ -24,6 +24,8 @@ jobs:
           g++ -std=c++17 -O2 -Wall -Wextra -Werror native/tests/bcn_snorm_test.cpp native/bcn_verify.cpp -o /tmp/t5 && /tmp/t5
           g++ -std=c++17 -O2 -Wall -Wextra -Werror native/tests/bcn_bc6h_test.cpp native/bcn_bc6h.cpp native/bcn_verify.cpp -o /tmp/t6 && /tmp/t6
           g++ -std=c++17 -O2 -Wall -Wextra -Werror native/tests/bcn_bench_verify_test.cpp -o /tmp/t7 && /tmp/t7
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror native/tests/bcn_diag_test.cpp -o /tmp/t8 && /tmp/t8
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror native/tests/bcn_png_test.cpp -o /tmp/t9 && /tmp/t9
 
   build-windows:
     name: Windows (x64 & x32 Direct3D 9/11/12)

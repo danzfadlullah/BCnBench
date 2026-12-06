@@ -64,6 +64,24 @@ inline const char* VariantReportFilename(GraphicsApi api = API_DX11) {
 #endif
 }
 
+inline const char* VariantCapsFilename(GraphicsApi api = API_DX11) {
+#if defined(_WIN64) || defined(__x86_64__)
+    switch (api) {
+        case API_DX9:  return "BCnBench_DX9_x64_Caps.txt";
+        case API_DX12: return "BCnBench_DX12_x64_Caps.txt";
+        case API_DX11:
+        default:       return "BCnBench_DX11_x64_Caps.txt";
+    }
+#else
+    switch (api) {
+        case API_DX9:  return "BCnBench_DX9_x32_Caps.txt";
+        case API_DX12: return "BCnBench_DX12_x32_Caps.txt";
+        case API_DX11:
+        default:       return "BCnBench_DX11_x32_Caps.txt";
+    }
+#endif
+}
+
 inline const char* VariantWindowTitle(GraphicsApi api = API_DX11) {
 #if defined(_WIN64) || defined(__x86_64__)
     switch (api) {
@@ -121,6 +139,9 @@ struct ApiCapabilities {
     unsigned long long vramMB = 0;
     bool fmtSupported[DIAG_COUNT]{};
     bool fmtApiInapplicable[DIAG_COUNT]{};
+    unsigned int fmtMask[DIAG_COUNT]{};
+    std::string fmtCapsLabel[DIAG_COUNT];
+    std::string capsClipboardReport;
 };
 
 struct FormatDiagStats {

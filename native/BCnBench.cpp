@@ -16,6 +16,7 @@
 
 #include "bcn_bench_verify.hpp"
 #include "bcn_core.hpp"
+#include "bcn_diag.hpp"
 #include "bcn_dx9.hpp"
 #include "bcn_dx12.hpp"
 #include "bcn_options.hpp"
@@ -94,9 +95,13 @@ struct Dx11FrameCB {
     float lightDirMode[4];
 };
 
-static bool CheckDxgiSupport(ID3D11Device* dev, DXGI_FORMAT fmt) {
+static bool CheckDxgiSupport(ID3D11Device* dev, DXGI_FORMAT fmt, UINT* outSup = nullptr) {
     UINT sup = 0;
-    if (FAILED(dev->CheckFormatSupport(fmt, &sup))) return false;
+    if (FAILED(dev->CheckFormatSupport(fmt, &sup))) {
+        if (outSup) *outSup = 0;
+        return false;
+    }
+    if (outSup) *outSup = sup;
     return (sup & D3D11_FORMAT_SUPPORT_TEXTURE2D) && (sup & D3D11_FORMAT_SUPPORT_SHADER_SAMPLE);
 }
 
@@ -124,6 +129,7 @@ static void ProbeCapabilitiesDx11(bcn::ApiCapabilities* out) {
         out->available = false;
         out->unavailableReason = "D3D11CreateDevice failed (ensure DXVK or DirectX 11 is available)";
         out->apiDetail = "Direct3D 11 unavailable";
+        out->capsClipboardReport = "Direct3D 11 unavailable (D3D11CreateDevice failed)\r\n";
         return;
     }
 
@@ -150,13 +156,76 @@ static void ProbeCapabilitiesDx11(bcn::ApiCapabilities* out) {
     std::snprintf(det, sizeof(det), "Direct3D 11 (FL %s, VRAM %llu MB)", FeatureLevelStr11(fl), out->vramMB);
     out->apiDetail = det;
 
-    out->fmtSupported[bcn::DIAG_BC1]  = CheckDxgiSupport(dev, DXGI_FORMAT_BC1_UNORM);
-    out->fmtSupported[bcn::DIAG_BC2]  = CheckDxgiSupport(dev, DXGI_FORMAT_BC2_UNORM);
-    out->fmtSupported[bcn::DIAG_BC3]  = CheckDxgiSupport(dev, DXGI_FORMAT_BC3_UNORM);
-    out->fmtSupported[bcn::DIAG_BC4]  = CheckDxgiSupport(dev, DXGI_FORMAT_BC4_UNORM);
-    out->fmtSupported[bcn::DIAG_BC5]  = CheckDxgiSupport(dev, DXGI_FORMAT_BC5_UNORM);
-    out->fmtSupported[bcn::DIAG_BC6H] = CheckDxgiSupport(dev, DXGI_FORMAT_BC6H_UF16);
-    out->fmtSupported[bcn::DIAG_BC7]  = CheckDxgiSupport(dev, DXGI_FORMAT_BC7_UNORM);
+    auto setFam = [&](bcn::DiagFamily df, DXGI_FORMAT fmt) {
+        UINT sup = 0;
+        out->fmtSupported[df] = CheckDxgiSupport(dev, fmt, &sup);
+        out->fmtMask[df] = (unsigned int)sup;
+        char lbl[24];
+        std::snprintf(lbl, sizeof(lbl), "0x%08X", (unsigned)sup);
+        out->fmtCapsLabel[df] = lbl;
+    };
+    setFam(bcn::DIAG_BC1,  DXGI_FORMAT_BC1_UNORM);
+    setFam(bcn::DIAG_BC2,  DXGI_FORMAT_BC2_UNORM);
+    setFam(bcn::DIAG_BC3,  DXGI_FORMAT_BC3_UNORM);
+    setFam(bcn::DIAG_BC4,  DXGI_FORMAT_BC4_UNORM);
+    setFam(bcn::DIAG_BC5,  DXGI_FORMAT_BC5_UNORM);
+    setFam(bcn::DIAG_BC6H, DXGI_FORMAT_BC6H_UF16);
+    setFam(bcn::DIAG_BC7,  DXGI_FORMAT_BC7_UNORM);
+
+    auto rtSup = [&](DXGI_FORMAT rtf) -> bool {
+        UINT sup = 0;
+        CheckDxgiSupport(dev, rtf, &sup);
+        return (sup & D3D11_FORMAT_SUPPORT_RENDER_TARGET) != 0;
+    };
+
+    std::string rep;
+    char hdrBuf[512];
+    std::snprintf(hdrBuf, sizeof(hdrBuf),
+        "=== %s Hardware Capability Dump ===\r\n"
+        "API        : %s\r\n"
+        "Adapter    : %s\r\n"
+        "Vendor/Dev : 0x%04X / 0x%04X\r\n"
+        "VRAM       : %llu MB\r\n"
+        "RT Support : R32G32B32A32F=%s | R16G16B16A16F=%s | R8G8B8A8=%s\r\n\r\n"
+        "DXGI Format    | SupportMask | Flags\r\n"
+        "---------------+-------------+-------------------------------\r\n",
+        bcn::VariantAppTitle(), det, out->gpuName.c_str(), out->vendorId, out->deviceId, out->vramMB,
+        rtSup(DXGI_FORMAT_R32G32B32A32_FLOAT) ? "YES" : "NO",
+        rtSup(DXGI_FORMAT_R16G16B16A16_FLOAT) ? "YES" : "NO",
+        rtSup(DXGI_FORMAT_R8G8B8A8_UNORM) ? "YES" : "NO");
+    rep += hdrBuf;
+
+    struct Fmt14 { const char* name; DXGI_FORMAT fmt; };
+    const Fmt14 k14[14] = {
+        { "BC1_UNORM",  DXGI_FORMAT_BC1_UNORM },
+        { "BC1_SRGB",   DXGI_FORMAT_BC1_UNORM_SRGB },
+        { "BC2_UNORM",  DXGI_FORMAT_BC2_UNORM },
+        { "BC2_SRGB",   DXGI_FORMAT_BC2_UNORM_SRGB },
+        { "BC3_UNORM",  DXGI_FORMAT_BC3_UNORM },
+        { "BC3_SRGB",   DXGI_FORMAT_BC3_UNORM_SRGB },
+        { "BC4_UNORM",  DXGI_FORMAT_BC4_UNORM },
+        { "BC4_SNORM",  DXGI_FORMAT_BC4_SNORM },
+        { "BC5_UNORM",  DXGI_FORMAT_BC5_UNORM },
+        { "BC5_SNORM",  DXGI_FORMAT_BC5_SNORM },
+        { "BC6H_UF16",  DXGI_FORMAT_BC6H_UF16 },
+        { "BC6H_SF16",  DXGI_FORMAT_BC6H_SF16 },
+        { "BC7_UNORM",  DXGI_FORMAT_BC7_UNORM },
+        { "BC7_SRGB",   DXGI_FORMAT_BC7_UNORM_SRGB },
+    };
+    for (const auto& f : k14) {
+        UINT s = 0;
+        bool ok = CheckDxgiSupport(dev, f.fmt, &s);
+        char lineBuf[256];
+        std::snprintf(lineBuf, sizeof(lineBuf),
+            "%-14s | 0x%08X  | TEX2D=%d TEX3D=%d SAMPLE=%d SUP=%d\r\n",
+            f.name, (unsigned)s,
+            (s & D3D11_FORMAT_SUPPORT_TEXTURE2D) ? 1 : 0,
+            (s & D3D11_FORMAT_SUPPORT_TEXTURE3D) ? 1 : 0,
+            (s & D3D11_FORMAT_SUPPORT_SHADER_SAMPLE) ? 1 : 0,
+            ok ? 1 : 0);
+        rep += lineBuf;
+    }
+    out->capsClipboardReport = rep;
     out->available = true;
 
     ctx->Release();
@@ -231,8 +300,12 @@ struct Dx11BenchContext {
     }
 
     bool Init(HWND renderHwnd, int w, int h, bcn::TexPreset preset, int resolution,
-              const bcn::ApiCapabilities& caps, std::string* errOut) {
+              const bcn::ApiCapabilities& caps, std::string* errOut, bcn::ShaderDiagLog* diagOut = nullptr) {
         Shutdown();
+        bcn::ShaderDiagLog localDiag;
+        bcn::ShaderDiagLog* diag = diagOut ? diagOut : &localDiag;
+        diag->Clear();
+
         width = std::max(1, w);
         height = std::max(1, h);
 
@@ -248,13 +321,24 @@ struct Dx11BenchContext {
 
         D3D_FEATURE_LEVEL reqLevels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0 };
         D3D_FEATURE_LEVEL fl{};
-        if (FAILED(D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
-            reqLevels, 3, D3D11_SDK_VERSION, &scd, &sc, &dev, &fl, &ctx))) {
-            if (errOut) *errOut = "Failed to initialize Direct3D 11 swapchain on viewport";
+        HRESULT hrDev = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
+            reqLevels, 3, D3D11_SDK_VERSION, &scd, &sc, &dev, &fl, &ctx);
+        if (FAILED(hrDev) || !dev || !ctx || !sc) {
+            diag->Record("dx11", "bench_create_device_sc", "HAL", (uint32_t)hrDev, "none",
+                         "Failed to initialize Direct3D 11 swapchain on viewport");
+            if (errOut) *errOut = diag->BuildErrorSummary();
             Shutdown();
             return false;
         }
+        std::string capsStr = std::string("fl=") + FeatureLevelStr11(fl);
         CreateTargets((UINT)width, (UINT)height);
+        if (!rtv || !dsv) {
+            diag->Record("dx11", "bench_create_targets", "RTV/DSV", (uint32_t)E_FAIL, capsStr,
+                         "Failed to create swapchain RTV/DSV");
+            if (errOut) *errOut = diag->BuildErrorSummary();
+            Shutdown();
+            return false;
+        }
 
         typedef HRESULT(WINAPI* PFN_D3DCompile)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*,
             ID3DInclude*, LPCSTR, LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
@@ -262,35 +346,58 @@ struct Dx11BenchContext {
         if (!hComp) hComp = LoadLibraryA("d3dcompiler_43.dll");
         PFN_D3DCompile pCompile = hComp ? reinterpret_cast<PFN_D3DCompile>(GetProcAddress(hComp, "D3DCompile")) : nullptr;
         if (!pCompile) {
-            if (errOut) *errOut = "d3dcompiler_47.dll not found";
+            diag->Record("dx11", "d3dcompiler_load", "D3DCompile", (uint32_t)E_FAIL, capsStr, "d3dcompiler_47.dll not found");
+            if (errOut) *errOut = diag->BuildErrorSummary();
             Shutdown();
             return false;
         }
+
+        auto blobMsg = [](ID3DBlob* b) -> std::string {
+            if (!b || !b->GetBufferPointer() || b->GetBufferSize() == 0) return "";
+            return std::string(static_cast<const char*>(b->GetBufferPointer()), b->GetBufferSize());
+        };
 
         ID3DBlob* vsBlob = nullptr;
         ID3DBlob* psBlob = nullptr;
-        if (FAILED(pCompile(kDx11HlslSource, std::strlen(kDx11HlslSource), nullptr, nullptr, nullptr,
-                            "VSMain", "vs_4_0", 0, 0, &vsBlob, nullptr)) ||
-            FAILED(pCompile(kDx11HlslSource, std::strlen(kDx11HlslSource), nullptr, nullptr, nullptr,
-                            "PSMain", "ps_4_0", 0, 0, &psBlob, nullptr))) {
+        ID3DBlob* errBlob = nullptr;
+        HRESULT hrVsC = pCompile(kDx11HlslSource, std::strlen(kDx11HlslSource), nullptr, nullptr, nullptr,
+                                 "VSMain", "vs_4_0", 0, 0, &vsBlob, &errBlob);
+        diag->Record("dx11", "bench_compile_vs", "vs_4_0", (uint32_t)hrVsC, capsStr, blobMsg(errBlob));
+        if (errBlob) { errBlob->Release(); errBlob = nullptr; }
+
+        HRESULT hrPsC = pCompile(kDx11HlslSource, std::strlen(kDx11HlslSource), nullptr, nullptr, nullptr,
+                                 "PSMain", "ps_4_0", 0, 0, &psBlob, &errBlob);
+        diag->Record("dx11", "bench_compile_ps", "ps_4_0", (uint32_t)hrPsC, capsStr, blobMsg(errBlob));
+        if (errBlob) { errBlob->Release(); errBlob = nullptr; }
+
+        if (FAILED(hrVsC) || !vsBlob || FAILED(hrPsC) || !psBlob) {
             if (vsBlob) vsBlob->Release();
             if (psBlob) psBlob->Release();
-            if (errOut) *errOut = "Failed to compile D3D11 shaders";
+            if (errOut) *errOut = diag->BuildErrorSummary();
             Shutdown();
             return false;
         }
 
-        dev->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &vs);
-        dev->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, &ps);
+        HRESULT hrVs = dev->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &vs);
+        diag->Record("dx11", "bench_create_vs", "vs_4_0", (uint32_t)hrVs, capsStr, FAILED(hrVs) ? "CreateVertexShader failed" : "");
+        HRESULT hrPs = dev->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, &ps);
+        diag->Record("dx11", "bench_create_ps", "ps_4_0", (uint32_t)hrPs, capsStr, FAILED(hrPs) ? "CreatePixelShader failed" : "");
         D3D11_INPUT_ELEMENT_DESC ied[] = {
             { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0,  D3D11_INPUT_PER_VERTEX_DATA, 0 },
             { "NORMAL",   0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0 },
             { "TANGENT",  0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 24, D3D11_INPUT_PER_VERTEX_DATA, 0 },
             { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,    0, 36, D3D11_INPUT_PER_VERTEX_DATA, 0 },
         };
-        dev->CreateInputLayout(ied, 4, vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), &il);
+        HRESULT hrIl = dev->CreateInputLayout(ied, 4, vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), &il);
+        diag->Record("dx11", "bench_create_il", "cube", (uint32_t)hrIl, capsStr, FAILED(hrIl) ? "CreateInputLayout failed" : "");
         vsBlob->Release();
         psBlob->Release();
+
+        if (FAILED(hrVs) || !vs || FAILED(hrPs) || !ps || FAILED(hrIl) || !il) {
+            if (errOut) *errOut = diag->BuildErrorSummary();
+            Shutdown();
+            return false;
+        }
 
         const Dx11Vertex verts[] = {
             {-1,-1,-1,  0,0,-1, 1,0,0, 0,1}, {-1, 1,-1,  0,0,-1, 1,0,0, 0,0}, { 1, 1,-1,  0,0,-1, 1,0,0, 1,0}, { 1,-1,-1,  0,0,-1, 1,0,0, 1,1},
@@ -306,23 +413,37 @@ struct Dx11BenchContext {
         };
         D3D11_BUFFER_DESC vbd{ sizeof(verts), D3D11_USAGE_IMMUTABLE, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0 };
         D3D11_SUBRESOURCE_DATA vsd{ verts, 0, 0 };
-        dev->CreateBuffer(&vbd, &vsd, &vb);
+        HRESULT hrVb = dev->CreateBuffer(&vbd, &vsd, &vb);
 
         D3D11_BUFFER_DESC ibd{ sizeof(inds), D3D11_USAGE_IMMUTABLE, D3D11_BIND_INDEX_BUFFER, 0, 0, 0 };
         D3D11_SUBRESOURCE_DATA isd{ inds, 0, 0 };
-        dev->CreateBuffer(&ibd, &isd, &ib);
+        HRESULT hrIb = dev->CreateBuffer(&ibd, &isd, &ib);
 
         D3D11_BUFFER_DESC cbd{ sizeof(Dx11FrameCB), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
-        dev->CreateBuffer(&cbd, nullptr, &cb);
+        HRESULT hrCb = dev->CreateBuffer(&cbd, nullptr, &cb);
 
         D3D11_SAMPLER_DESC smd{};
         smd.Filter = D3D11_FILTER_ANISOTROPIC;
         smd.MaxAnisotropy = 8;
         smd.AddressU = smd.AddressV = smd.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
         smd.MaxLOD = D3D11_FLOAT32_MAX;
-        dev->CreateSamplerState(&smd, &samp);
+        HRESULT hrSm = dev->CreateSamplerState(&smd, &samp);
 
-        return BuildTextures(preset, resolution, caps);
+        if (FAILED(hrVb) || FAILED(hrIb) || FAILED(hrCb) || FAILED(hrSm) || !vb || !ib || !cb || !samp) {
+            diag->Record("dx11", "bench_create_buffers", "VB/IB/CB/Samp",
+                         (uint32_t)(FAILED(hrVb) ? hrVb : (FAILED(hrIb) ? hrIb : (FAILED(hrCb) ? hrCb : hrSm))),
+                         capsStr, "Failed to create benchmark buffer/sampler state");
+            if (errOut) *errOut = diag->BuildErrorSummary();
+            Shutdown();
+            return false;
+        }
+
+        if (!BuildTextures(preset, resolution, caps)) {
+            if (errOut) *errOut = "Failed to build Direct3D 11 baseline RGBA8 texture";
+            Shutdown();
+            return false;
+        }
+        return true;
     }
 
     bool BuildTextures(bcn::TexPreset preset, int resolution, const bcn::ApiCapabilities& caps) {
@@ -450,14 +571,18 @@ enum ControlIds {
     ID_BTN_BC7       = 105,
     ID_BTN_RERUN     = 106,
     ID_BTN_SAVE      = 107,
-    ID_LAUNCH_RUN    = 201,
-    ID_LAUNCH_SAVE   = 202,
-    ID_COMBO_RES     = 203,
-    ID_COMBO_API     = 204,
-    ID_LAUNCH_VERIFY = 206
+    ID_LAUNCH_RUN       = 201,
+    ID_LAUNCH_SAVE      = 202,
+    ID_COMBO_RES        = 203,
+    ID_COMBO_API        = 204,
+    ID_LAUNCH_VERIFY    = 206,
+    ID_LAUNCH_COPY_CAPS = 207,
+    ID_CHK_FORCE_BC     = 208,
+    ID_COMBO_RT         = 209,
+    ID_CHK_DUMP_PNG     = 210
 };
 
-static constexpr int kSidebarW = 292;
+static constexpr int kSidebarW = 304;
 static constexpr int kToolbarH = 64;
 
 // Map combo index <-> GraphicsApi (order: DX11, DX9, DX12)
@@ -491,8 +616,12 @@ struct AppState {
     std::vector<HWND> launcherCtrls;
     HWND comboApi = nullptr;
     HWND comboRes = nullptr;
+    HWND comboRt = nullptr;
+    HWND chkForceBc = nullptr;
+    HWND chkDumpPng = nullptr;
     HWND btnLaunchVerify = nullptr;
     HWND btnLaunchRun = nullptr;
+    HWND btnLaunchCopyCaps = nullptr;
     HWND btnLaunchSave = nullptr;
 
     std::vector<HWND> benchCtrls;
@@ -524,6 +653,8 @@ struct AppState {
     bool benchDone = false;
 
     bool verifyRunning = false;
+    std::string lastBenchDiagErr;
+    std::vector<std::string> lastBenchDiagLines;
     std::string statusText = "Ready - click Run Verification or Run 3D Benchmark.";
 };
 
@@ -546,11 +677,15 @@ static void EnsureApiProbed(bcn::GraphicsApi api) {
 static void SyncLauncherButtons() {
     const bcn::ApiCapabilities& c = gApp.caps[gApp.activeApi];
     BOOL canRun = (c.available && !gApp.verifyRunning) ? TRUE : FALSE;
-    if (gApp.btnLaunchVerify) EnableWindow(gApp.btnLaunchVerify, canRun);
-    if (gApp.btnLaunchRun)    EnableWindow(gApp.btnLaunchRun, canRun);
-    if (gApp.btnLaunchSave)   EnableWindow(gApp.btnLaunchSave, gApp.verifyRunning ? FALSE : TRUE);
-    if (gApp.comboApi)        EnableWindow(gApp.comboApi, gApp.verifyRunning ? FALSE : TRUE);
-    if (gApp.comboRes)        EnableWindow(gApp.comboRes, gApp.verifyRunning ? FALSE : TRUE);
+    if (gApp.btnLaunchVerify)   EnableWindow(gApp.btnLaunchVerify, canRun);
+    if (gApp.btnLaunchRun)      EnableWindow(gApp.btnLaunchRun, canRun);
+    if (gApp.btnLaunchCopyCaps) EnableWindow(gApp.btnLaunchCopyCaps, gApp.verifyRunning ? FALSE : TRUE);
+    if (gApp.btnLaunchSave)     EnableWindow(gApp.btnLaunchSave, gApp.verifyRunning ? FALSE : TRUE);
+    if (gApp.comboApi)          EnableWindow(gApp.comboApi, gApp.verifyRunning ? FALSE : TRUE);
+    if (gApp.comboRes)          EnableWindow(gApp.comboRes, gApp.verifyRunning ? FALSE : TRUE);
+    if (gApp.comboRt)           EnableWindow(gApp.comboRt, gApp.verifyRunning ? FALSE : TRUE);
+    if (gApp.chkForceBc)        EnableWindow(gApp.chkForceBc, gApp.verifyRunning ? FALSE : TRUE);
+    if (gApp.chkDumpPng)        EnableWindow(gApp.chkDumpPng, gApp.verifyRunning ? FALSE : TRUE);
 }
 
 static bool BenchHasMode(bcn::TexMode m) {
@@ -617,6 +752,8 @@ static void SaveReport() {
     rep.liveFps = gApp.currentFps;
     rep.benchDone = gApp.benchDone;
     for (int i = 0; i < bcn::MODE_INTERACTIVE_COUNT; i++) rep.benchFps[i] = gApp.benchFps[i];
+    rep.diagError = gApp.lastBenchDiagErr;
+    rep.diagLines = gApp.lastBenchDiagLines;
 
     const char* repFile = bcn::VariantReportFilename(gApp.activeApi);
     bool ok = bcn::WriteBenchmarkReport(repFile, rep);
@@ -624,6 +761,52 @@ static void SaveReport() {
     std::snprintf(status, sizeof(status), ok
         ? "Saved probe report to %s"
         : "Failed to write %s", repFile);
+    gApp.statusText = status;
+    InvalidateRect(gApp.hwnd, nullptr, FALSE);
+}
+
+static void CopyCapsToClipboardAndFile() {
+    EnsureApiProbed(gApp.activeApi);
+    const bcn::ApiCapabilities& c = gApp.caps[gApp.activeApi];
+    std::string text = c.capsClipboardReport;
+    if (text.empty()) {
+        text = std::string(bcn::ApiDisplayName(gApp.activeApi)) + ": no capability report available\r\n";
+    }
+
+    const char* capsFile = bcn::VariantCapsFilename(gApp.activeApi);
+    bool fileOk = false;
+    FILE* f = std::fopen(capsFile, "wb");
+    if (f) {
+        fileOk = (std::fwrite(text.data(), 1, text.size(), f) == text.size());
+        std::fclose(f);
+    }
+
+    bool clipOk = false;
+    if (OpenClipboard(gApp.hwnd)) {
+        EmptyClipboard();
+        HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, text.size() + 1);
+        if (hMem) {
+            void* dst = GlobalLock(hMem);
+            if (dst) {
+                std::memcpy(dst, text.c_str(), text.size() + 1);
+                GlobalUnlock(hMem);
+                if (SetClipboardData(CF_TEXT, hMem) != nullptr) {
+                    clipOk = true;
+                } else {
+                    GlobalFree(hMem);
+                }
+            } else {
+                GlobalFree(hMem);
+            }
+        }
+        CloseClipboard();
+    }
+
+    char status[256];
+    std::snprintf(status, sizeof(status), "Caps: %s | File: %s (%s)",
+        clipOk ? "copied to clipboard" : "clipboard unavailable",
+        capsFile,
+        fileOk ? "written" : "write failed");
     gApp.statusText = status;
     InvalidateRect(gApp.hwnd, nullptr, FALSE);
 }
@@ -669,6 +852,13 @@ static void RunVerificationFromLauncher() {
     opt.full = true;
     opt.verify = true;
     opt.api = api;
+    int rtIdx = gApp.comboRt ? (int)SendMessageA(gApp.comboRt, CB_GETCURSEL, 0, 0) : 0;
+    if (rtIdx == 1) opt.rt_pref = bcn::RT_F32;
+    else if (rtIdx == 2) opt.rt_pref = bcn::RT_F16;
+    else if (rtIdx == 3) opt.rt_pref = bcn::RT_B8;
+    else opt.rt_pref = bcn::RT_AUTO;
+    opt.force_bc = (gApp.chkForceBc && SendMessageA(gApp.chkForceBc, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    opt.dump_png = (gApp.chkDumpPng && SendMessageA(gApp.chkDumpPng, BM_GETCHECK, 0, 0) == BST_CHECKED);
     bcn::VerifySummary summary{};
     const char* outPath = bcn::VariantResultFilename(api);
     int code = 2;
@@ -737,17 +927,18 @@ static void StartBenchmarkFromLauncher() {
         0, kToolbarH, cw, ch, gApp.hwnd, nullptr, gApp.hInst, nullptr);
 
     std::string err;
+    bcn::ShaderDiagLog benchDiag;
     bool initOk = false;
     if (gApp.renderHwnd) {
         if (api == bcn::API_DX9) {
             initOk = gApp.dx9Bench.Init(gApp.renderHwnd, cw, ch, gApp.selectedPreset,
-                                        gApp.selectedResolution, gApp.caps[api], &err);
+                                        gApp.selectedResolution, gApp.caps[api], &err, &benchDiag);
         } else if (api == bcn::API_DX12) {
             initOk = gApp.dx12Bench.Init(gApp.renderHwnd, cw, ch, gApp.selectedPreset,
-                                         gApp.selectedResolution, gApp.caps[api], &err);
+                                         gApp.selectedResolution, gApp.caps[api], &err, &benchDiag);
         } else {
             initOk = gApp.dx11Bench.Init(gApp.renderHwnd, cw, ch, gApp.selectedPreset,
-                                         gApp.selectedResolution, gApp.caps[api], &err);
+                                         gApp.selectedResolution, gApp.caps[api], &err, &benchDiag);
         }
     } else {
         err = "Failed to create child viewport HWND";
@@ -755,11 +946,18 @@ static void StartBenchmarkFromLauncher() {
 
     if (!initOk) {
         ShutdownActiveBench();
+        gApp.lastBenchDiagErr = err;
+        gApp.lastBenchDiagLines = benchDiag.FormatAllLines();
+        SaveReport();
+        std::string msg = std::string("3D Benchmark init failed:\n") + err +
+                          "\n\nDiagnostics written to: " + bcn::VariantReportFilename(api);
         gApp.statusText = std::string("3D Benchmark init failed: ") + err;
         InvalidateRect(gApp.hwnd, nullptr, FALSE);
-        MessageBoxA(gApp.hwnd, gApp.statusText.c_str(), bcn::VariantWindowTitle(api), MB_OK | MB_ICONERROR);
+        MessageBoxA(gApp.hwnd, msg.c_str(), bcn::VariantWindowTitle(api), MB_OK | MB_ICONERROR);
         return;
     }
+    gApp.lastBenchDiagErr.clear();
+    gApp.lastBenchDiagLines.clear();
 
     for (int i = 0; i < bcn::MODE_INTERACTIVE_COUNT; i++) {
         gApp.benchFps[i] = 0.0;
@@ -874,7 +1072,7 @@ static void PaintSceneOffscreen(HDC hdc, int cw, int ch) {
 
     SelectObject(hdc, gApp.uiBoldFont);
     SetTextColor(hdc, RGB(71, 85, 105));
-    RECT gpuHdr{ 18, 106, kSidebarW - 18, 124 };
+    RECT gpuHdr{ 18, 100, kSidebarW - 18, 118 };
     DrawTextA(hdc, "Detected GPU", -1, &gpuHdr, DT_LEFT | DT_SINGLELINE);
 
     SelectObject(hdc, gApp.uiFont);
@@ -890,13 +1088,16 @@ static void PaintSceneOffscreen(HDC hdc, int cw, int ch) {
             bcn::ApiDisplayName(gApp.activeApi),
             c.unavailableReason.c_str());
     }
-    RECT gpuBody{ 18, 126, kSidebarW - 18, 194 };
+    RECT gpuBody{ 18, 120, kSidebarW - 18, 182 };
     DrawTextA(hdc, gpuBlock, -1, &gpuBody, DT_LEFT | DT_WORDBREAK);
 
     SelectObject(hdc, gApp.uiBoldFont);
     SetTextColor(hdc, RGB(71, 85, 105));
-    RECT resLbl{ 18, 198, kSidebarW - 18, 216 };
+    RECT resLbl{ 18, 186, kSidebarW - 18, 204 };
     DrawTextA(hdc, "Texture Resolution", -1, &resLbl, DT_LEFT | DT_SINGLELINE);
+
+    RECT rtLbl{ 18, 238, kSidebarW - 18, 256 };
+    DrawTextA(hdc, "Render Target", -1, &rtLbl, DT_LEFT | DT_SINGLELINE);
 
     // (comboRes positioned at y=218..244, buttons at y=262..392)
 
@@ -907,10 +1108,10 @@ static void PaintSceneOffscreen(HDC hdc, int cw, int ch) {
     RECT outR{ 18, ch - 30, kSidebarW - 14, ch - 10 };
     DrawTextA(hdc, outNote, -1, &outR, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-    // --- Right Main Panel: Clean White BC1-BC7 Diagnostic Table ---
-    int tblX = kSidebarW + 24;
+    // --- Right Main Panel: Clean White BC1-BC7 6-Column Diagnostic Table ---
+    int tblX = kSidebarW + 22;
     int tblY = 20;
-    int tblW = std::max(460, cw - tblX - 24);
+    int tblW = std::max(560, cw - tblX - 22);
     int hdrH = 38;
     int rowH = 50;
     int tblH = hdrH + rowH * bcn::DIAG_COUNT;
@@ -918,12 +1119,13 @@ static void PaintSceneOffscreen(HDC hdc, int cw, int ch) {
     DrawSolidBorderRect(hdc, tblX, tblY, tblW, tblH, RGB(255, 255, 255), RGB(203, 213, 225));
     DrawSolidBorderRect(hdc, tblX, tblY, tblW, hdrH, RGB(241, 245, 249), RGB(203, 213, 225));
 
-    int cFmtX  = tblX + 16;
-    int cStatX = tblX + (int)(tblW * 0.16);
-    int cDelX  = tblX + (int)(tblW * 0.38);
-    int cLimX  = tblX + (int)(tblW * 0.56);
-    int cBarX  = tblX + (int)(tblW * 0.74);
-    int cBarW  = tblX + tblW - 16 - cBarX;
+    int cFmtX  = tblX + 14;
+    int cStatX = tblX + (int)(tblW * 0.12);
+    int cCapsX = tblX + (int)(tblW * 0.28);
+    int cDelX  = tblX + (int)(tblW * 0.48);
+    int cLimX  = tblX + (int)(tblW * 0.64);
+    int cBarX  = tblX + (int)(tblW * 0.80);
+    int cBarW  = tblX + tblW - 14 - cBarX;
 
     SelectObject(hdc, gApp.uiBoldFont);
     SetTextColor(hdc, RGB(51, 65, 85));
@@ -931,10 +1133,11 @@ static void PaintSceneOffscreen(HDC hdc, int cw, int ch) {
         RECT hr{ x, tblY, x + w, tblY + hdrH };
         DrawTextA(hdc, txt, -1, &hr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     };
-    drawHdrCol(cFmtX,  90,  "Format");
-    drawHdrCol(cStatX, 115, "Status");
-    drawHdrCol(cDelX,  110, "Max Delta");
-    drawHdrCol(cLimX,  110, "ASTC Limit");
+    drawHdrCol(cFmtX,  80,  "Format");
+    drawHdrCol(cStatX, 100, "Status");
+    drawHdrCol(cCapsX, 120, "Caps");
+    drawHdrCol(cDelX,  95,  "Max Delta");
+    drawHdrCol(cLimX,  95,  "ASTC Limit");
     drawHdrCol(cBarX,  cBarW, "Progress");
 
     struct RowSpec {
@@ -969,7 +1172,7 @@ static void PaintSceneOffscreen(HDC hdc, int cw, int ch) {
 
         SelectObject(hdc, gApp.uiBoldFont);
         SetTextColor(hdc, RGB(15, 23, 42));
-        RECT fr{ cFmtX, ry, cStatX - 8, ry + rowH };
+        RECT fr{ cFmtX, ry, cStatX - 6, ry + rowH };
         DrawTextA(hdc, sp.label, -1, &fr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
         const char* statusLabel = "READY";
@@ -1023,21 +1226,26 @@ static void PaintSceneOffscreen(HDC hdc, int cw, int ch) {
 
         SelectObject(hdc, gApp.uiBoldFont);
         SetTextColor(hdc, statusCol);
-        RECT sr{ cStatX, ry, cDelX - 8, ry + rowH };
+        RECT sr{ cStatX, ry, cCapsX - 6, ry + rowH };
         DrawTextA(hdc, statusLabel, -1, &sr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
         SelectObject(hdc, gApp.monoFont);
+        SetTextColor(hdc, sp.apiInapplicable ? RGB(100, 116, 139) : RGB(51, 65, 85));
+        const char* capsLbl = c.fmtCapsLabel[sp.fam].empty() ? "--" : c.fmtCapsLabel[sp.fam].c_str();
+        RECT cr{ cCapsX, ry, cDelX - 6, ry + rowH };
+        DrawTextA(hdc, capsLbl, -1, &cr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
         SetTextColor(hdc, RGB(15, 23, 42));
-        RECT dr{ cDelX, ry, cLimX - 8, ry + rowH };
+        RECT dr{ cDelX, ry, cLimX - 6, ry + rowH };
         DrawTextA(hdc, deltaStr, -1, &dr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
         SetTextColor(hdc, RGB(100, 116, 139));
-        RECT lr{ cLimX, ry, cBarX - 10, ry + rowH };
+        RECT lr{ cLimX, ry, cBarX - 8, ry + rowH };
         DrawTextA(hdc, limitStr, -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
         int barH = 10;
         int barTop = ry + (rowH - barH) / 2;
-        int trackW = std::max(48, cBarW);
+        int trackW = std::max(40, cBarW);
         RECT trackR{ cBarX, barTop, cBarX + trackW, barTop + barH };
         HBRUSH trackBr = CreateSolidBrush(RGB(226, 232, 240));
         FillRect(hdc, &trackR, trackBr);
@@ -1055,9 +1263,11 @@ static void PaintSceneOffscreen(HDC hdc, int cw, int ch) {
 
     SelectObject(hdc, gApp.monoFont);
     SetTextColor(hdc, RGB(100, 116, 139));
-    RECT legR{ tblX, tblY + tblH + 10, tblX + tblW, tblY + tblH + 28 };
-    DrawTextA(hdc, "*ASTC limits: BC1 non-4px edge 0.03 | BC4/5 UNORM 0.02 | BC4/5 SNORM 0.04",
-              -1, &legR, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+    RECT legR{ tblX, tblY + tblH + 10, tblX + tblW, tblY + tblH + 30 };
+    const char* legTxt = (gApp.activeApi == bcn::API_DX9)
+        ? "DX9 Caps: 0x01=TEX2D 0x02=VOLTEX 0x04=SRGBREAD | *ASTC: BC1 edge 0.03, BC4/5 U 0.02 S 0.04"
+        : "Caps: D3D11/12 FORMAT_SUPPORT bitmask | *ASTC: BC1 edge 0.03, BC4/5 UNORM 0.02 SNORM 0.04";
+    DrawTextA(hdc, legTxt, -1, &legR, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     SelectObject(hdc, gApp.uiFont);
     bool errStatus = !c.available || (hasVerify && vs.fail > 0);
@@ -1088,14 +1298,20 @@ static void PaintWindow(HWND hWnd) {
 }
 
 static void LayoutLauncherControls(int ch) {
-    int yBtn1 = (ch < 460) ? 250 : 262;
-    int yBtn2 = yBtn1 + 44;
-    int yBtn3 = yBtn2 + 44;
-    if (gApp.comboApi)        MoveWindow(gApp.comboApi,        18, 68,  kSidebarW - 36, 160, TRUE);
-    if (gApp.comboRes)        MoveWindow(gApp.comboRes,        18, 218, kSidebarW - 36, 160, TRUE);
-    if (gApp.btnLaunchVerify) MoveWindow(gApp.btnLaunchVerify, 18, yBtn1, kSidebarW - 36, 36, TRUE);
-    if (gApp.btnLaunchRun)    MoveWindow(gApp.btnLaunchRun,    18, yBtn2, kSidebarW - 36, 36, TRUE);
-    if (gApp.btnLaunchSave)   MoveWindow(gApp.btnLaunchSave,   18, yBtn3, kSidebarW - 36, 34, TRUE);
+    int yChkForce = (ch < 540) ? 286 : 292;
+    int yBtn1 = yChkForce + 52;
+    int yBtn2 = yBtn1 + 42;
+    int yBtn3 = yBtn2 + 42;
+    int halfW = (kSidebarW - 36 - 8) / 2;
+    if (gApp.comboApi)          MoveWindow(gApp.comboApi,          18, 68,        kSidebarW - 36, 160, TRUE);
+    if (gApp.comboRes)          MoveWindow(gApp.comboRes,          18, 206,       kSidebarW - 36, 160, TRUE);
+    if (gApp.comboRt)           MoveWindow(gApp.comboRt,           18, 258,       kSidebarW - 36, 160, TRUE);
+    if (gApp.chkForceBc)        MoveWindow(gApp.chkForceBc,        18, yChkForce,      kSidebarW - 36, 20,  TRUE);
+    if (gApp.chkDumpPng)        MoveWindow(gApp.chkDumpPng,        18, yChkForce + 24, kSidebarW - 36, 20,  TRUE);
+    if (gApp.btnLaunchVerify)   MoveWindow(gApp.btnLaunchVerify,   18, yBtn1,          kSidebarW - 36, 36,  TRUE);
+    if (gApp.btnLaunchRun)      MoveWindow(gApp.btnLaunchRun,      18, yBtn2,     kSidebarW - 36, 36,  TRUE);
+    if (gApp.btnLaunchCopyCaps) MoveWindow(gApp.btnLaunchCopyCaps, 18, yBtn3,     halfW,          32,  TRUE);
+    if (gApp.btnLaunchSave)     MoveWindow(gApp.btnLaunchSave,     18 + halfW + 8, yBtn3, halfW,   32,  TRUE);
 }
 
 static void CreateUIControls(HWND hWnd, HINSTANCE hInst) {
@@ -1130,30 +1346,57 @@ static void CreateUIControls(HWND hWnd, HINSTANCE hInst) {
 
     gApp.comboRes = CreateWindowA("COMBOBOX", "",
         WS_CHILD | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
-        18, 218, kSidebarW - 36, 160, hWnd, (HMENU)(intptr_t)ID_COMBO_RES, hInst, nullptr);
+        18, 206, kSidebarW - 36, 160, hWnd, (HMENU)(intptr_t)ID_COMBO_RES, hInst, nullptr);
     SendMessageA(gApp.comboRes, CB_ADDSTRING, 0, (LPARAM)"256 x 256 px");
     SendMessageA(gApp.comboRes, CB_ADDSTRING, 0, (LPARAM)"512 x 512 px");
     SendMessageA(gApp.comboRes, CB_ADDSTRING, 0, (LPARAM)"1024 x 1024 px");
     SendMessageA(gApp.comboRes, CB_SETCURSEL, 0, 0);
     SendMessageA(gApp.comboRes, WM_SETFONT, (WPARAM)gApp.uiFont, TRUE);
 
+    gApp.comboRt = CreateWindowA("COMBOBOX", "",
+        WS_CHILD | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+        18, 258, kSidebarW - 36, 160, hWnd, (HMENU)(intptr_t)ID_COMBO_RT, hInst, nullptr);
+    SendMessageA(gApp.comboRt, CB_ADDSTRING, 0, (LPARAM)"Auto (f32 > f16 > b8)");
+    SendMessageA(gApp.comboRt, CB_ADDSTRING, 0, (LPARAM)"f32 (R32G32B32A32_FLOAT)");
+    SendMessageA(gApp.comboRt, CB_ADDSTRING, 0, (LPARAM)"f16 (R16G16B16A16_FLOAT)");
+    SendMessageA(gApp.comboRt, CB_ADDSTRING, 0, (LPARAM)"b8 (R8G8B8A8_UNORM)");
+    SendMessageA(gApp.comboRt, CB_SETCURSEL, 0, 0);
+    SendMessageA(gApp.comboRt, WM_SETFONT, (WPARAM)gApp.uiFont, TRUE);
+
+    gApp.chkForceBc = CreateWindowA("BUTTON", "Force BC (bypass caps)",
+        WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX,
+        18, 292, kSidebarW - 36, 20, hWnd, (HMENU)(intptr_t)ID_CHK_FORCE_BC, hInst, nullptr);
+    SendMessageA(gApp.chkForceBc, WM_SETFONT, (WPARAM)gApp.uiFont, TRUE);
+
+    gApp.chkDumpPng = CreateWindowA("BUTTON", "Dump PNG on fail",
+        WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX,
+        18, 316, kSidebarW - 36, 20, hWnd, (HMENU)(intptr_t)ID_CHK_DUMP_PNG, hInst, nullptr);
+    SendMessageA(gApp.chkDumpPng, WM_SETFONT, (WPARAM)gApp.uiFont, TRUE);
+
     gApp.btnLaunchVerify = CreateWindowA("BUTTON", "Run Verification",
         WS_CHILD | WS_TABSTOP | BS_DEFPUSHBUTTON,
-        18, 262, kSidebarW - 36, 36, hWnd, (HMENU)(intptr_t)ID_LAUNCH_VERIFY, hInst, nullptr);
+        18, 344, kSidebarW - 36, 36, hWnd, (HMENU)(intptr_t)ID_LAUNCH_VERIFY, hInst, nullptr);
     SendMessageA(gApp.btnLaunchVerify, WM_SETFONT, (WPARAM)gApp.uiBoldFont, TRUE);
 
     gApp.btnLaunchRun = CreateWindowA("BUTTON", "Run 3D Benchmark",
         WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
-        18, 306, kSidebarW - 36, 36, hWnd, (HMENU)(intptr_t)ID_LAUNCH_RUN, hInst, nullptr);
+        18, 386, kSidebarW - 36, 36, hWnd, (HMENU)(intptr_t)ID_LAUNCH_RUN, hInst, nullptr);
     SendMessageA(gApp.btnLaunchRun, WM_SETFONT, (WPARAM)gApp.uiFont, TRUE);
+
+    int halfW = (kSidebarW - 36 - 8) / 2;
+    gApp.btnLaunchCopyCaps = CreateWindowA("BUTTON", "Copy Caps",
+        WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
+        18, 428, halfW, 32, hWnd, (HMENU)(intptr_t)ID_LAUNCH_COPY_CAPS, hInst, nullptr);
+    SendMessageA(gApp.btnLaunchCopyCaps, WM_SETFONT, (WPARAM)gApp.uiFont, TRUE);
 
     gApp.btnLaunchSave = CreateWindowA("BUTTON", "Save Report",
         WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
-        18, 350, kSidebarW - 36, 34, hWnd, (HMENU)(intptr_t)ID_LAUNCH_SAVE, hInst, nullptr);
+        18 + halfW + 8, 428, halfW, 32, hWnd, (HMENU)(intptr_t)ID_LAUNCH_SAVE, hInst, nullptr);
     SendMessageA(gApp.btnLaunchSave, WM_SETFONT, (WPARAM)gApp.uiFont, TRUE);
 
     gApp.launcherCtrls = {
-        gApp.comboApi, gApp.comboRes, gApp.btnLaunchVerify, gApp.btnLaunchRun, gApp.btnLaunchSave
+        gApp.comboApi, gApp.comboRes, gApp.comboRt, gApp.chkForceBc, gApp.chkDumpPng,
+        gApp.btnLaunchVerify, gApp.btnLaunchRun, gApp.btnLaunchCopyCaps, gApp.btnLaunchSave
     };
 
     // Benchmark Top Toolbar Controls
@@ -1198,8 +1441,8 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_GETMINMAXINFO: {
             auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
-            mmi->ptMinTrackSize.x = 840;
-            mmi->ptMinTrackSize.y = 500;
+            mmi->ptMinTrackSize.x = 920;
+            mmi->ptMinTrackSize.y = 550;
             return 0;
         }
         case WM_CTLCOLORSTATIC: {
@@ -1218,6 +1461,8 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
                 StartBenchmarkFromLauncher();
             } else if (id == ID_LAUNCH_VERIFY) {
                 RunVerificationFromLauncher();
+            } else if (id == ID_LAUNCH_COPY_CAPS) {
+                CopyCapsToClipboardAndFile();
             } else if (id == ID_LAUNCH_SAVE || id == ID_BTN_SAVE) {
                 SaveReport();
             } else if (id == ID_BTN_BACK) {
@@ -1336,7 +1581,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
 
     gApp.hwnd = CreateWindowA(wc.lpszClassName, bcn::VariantWindowTitle(gApp.activeApi),
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-        CW_USEDEFAULT, CW_USEDEFAULT, 960, 560, nullptr, nullptr, hInst, nullptr);
+        CW_USEDEFAULT, CW_USEDEFAULT, 1060, 600, nullptr, nullptr, hInst, nullptr);
 
     CreateUIControls(gApp.hwnd, hInst);
     SwitchSelectedApi(gApp.activeApi);

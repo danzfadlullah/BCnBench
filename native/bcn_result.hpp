@@ -18,6 +18,7 @@ struct ResultRow {
     int layers = 1;
     bool skipped = false;
     bool known_limitation = false;
+    bool forced = false;
     float raw_min = 0.0f;
     float raw_max = 0.0f;
     float max_delta = 0.0f;
