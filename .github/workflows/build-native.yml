@@ -26,7 +26,7 @@ jobs:
           g++ -std=c++17 -O2 -Wall -Wextra -Werror native/tests/bcn_bench_verify_test.cpp -o /tmp/t7 && /tmp/t7
 
   build-windows:
-    name: Windows (x64 & x32 Direct3D 11)
+    name: Windows (x64 & x32 Direct3D 9/11/12)
     needs: host-tests
     runs-on: ubuntu-latest
     steps:

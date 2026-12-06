@@ -1,4 +1,4 @@
-// BCnBenchLinux.cpp — Launcher-First Native Linux X11 + OpenGL/GLX BC1–BC7 GPU Benchmark
+// BCnBenchLinux.cpp — Concept B Split Diagnostic Console Linux X11 + OpenGL/GLX BC1–BC7 Benchmark
 // Build: g++ -O2 -std=c++17 native/linux/BCnBenchLinux.cpp -o public/BCnBench_linux_x64 -lX11 -lGL -ldl -lpthread
 
 #include <X11/Xlib.h>
@@ -45,6 +45,10 @@ struct UiRect {
     }
 };
 
+static constexpr int kSidebarW = 280;
+static constexpr const char* kLinuxAppTitle = "BCn Bench Linux x64";
+static constexpr const char* kLinuxReportFile = "BCnBench_Linux_Report.txt";
+
 struct LinuxAppState {
     Display* dpy = nullptr;
     int screen = 0;
@@ -53,8 +57,8 @@ struct LinuxAppState {
     GLXContext glCtx = nullptr;
     GC gc = nullptr;
     Atom wmDelete = 0;
-    int winW = 980;
-    int winH = 640;
+    int winW = 960;
+    int winH = 560;
 
     PFNGLCOMPRESSEDTEXIMAGE2DPROC_LOCAL pCompressedTexImage2D = nullptr;
 
@@ -71,11 +75,10 @@ struct LinuxAppState {
     GLuint glTexIds[bcn::MODE_INTERACTIVE_COUNT] = {};
     size_t vramBytes[bcn::MODE_INTERACTIVE_COUNT] = {};
 
-    // Launcher options
+    // Launcher options (simplified Concept B: single Resolution control)
     AppViewState viewState = STATE_LAUNCHER;
     bcn::TexPreset selectedPreset = bcn::PRESET_MASONRY;
     int selectedResIdx = 0; // 0=256, 1=512, 2=1024
-    int selectedScope = 0;  // 0=All, 1..5=mode
     bcn::TexMode activeMode = bcn::MODE_BC7;
 
     // Benchmark runtime
@@ -88,12 +91,10 @@ struct LinuxAppState {
     double benchStepStart = 0.0;
     double benchFps[bcn::MODE_INTERACTIVE_COUNT] = {};
     bool benchDone = false;
-    std::string statusMsg = "Idle — 3D renderer will not start until you click Run Benchmark.";
+    std::string statusMsg = "Ready — OpenGL 3D benchmark stays idle until started.";
 
     // Clickable hitboxes
     UiRect btnRes[3]{};
-    UiRect btnPreset[3]{};
-    UiRect btnScope[6]{};
     UiRect btnLaunchRun{};
     UiRect btnLaunchSave{};
 
@@ -122,9 +123,14 @@ static unsigned long HexColor(unsigned int rgb) {
     return col.pixel;
 }
 
-static void DrawBox(int x, int y, int w, int h, unsigned int fillRgb, unsigned int borderRgb) {
-    XSetForeground(gApp.dpy, gApp.gc, HexColor(fillRgb));
+static void FillRectRgb(int x, int y, int w, int h, unsigned int rgb) {
+    if (w <= 0 || h <= 0) return;
+    XSetForeground(gApp.dpy, gApp.gc, HexColor(rgb));
     XFillRectangle(gApp.dpy, gApp.mainWin, gApp.gc, x, y, (unsigned)w, (unsigned)h);
+}
+
+static void DrawBox(int x, int y, int w, int h, unsigned int fillRgb, unsigned int borderRgb) {
+    FillRectRgb(x, y, w, h, fillRgb);
     XSetForeground(gApp.dpy, gApp.gc, HexColor(borderRgb));
     XDrawRectangle(gApp.dpy, gApp.mainWin, gApp.gc, x, y, (unsigned)w, (unsigned)h);
 }
@@ -134,10 +140,10 @@ static void DrawLabel(int x, int y, const std::string& text, unsigned int rgb) {
     XDrawString(gApp.dpy, gApp.mainWin, gApp.gc, x, y, text.c_str(), (int)text.size());
 }
 
-static void DrawButton(const UiRect& r, const std::string& label, bool primary, bool active) {
-    unsigned int fill = primary ? 0xF59E0B : (active ? 0x0284C7 : 0x1E293B);
-    unsigned int border = primary ? 0xFBBF24 : (active ? 0x38BDF8 : 0x334155);
-    unsigned int fg = (primary || active) ? 0x090D16 : 0xE2E8F0;
+static void DrawButton(const UiRect& r, const std::string& label, int style /*0=outline,1=primary amber,2=active*/) {
+    unsigned int fill = (style == 1) ? 0xF59E0B : (style == 2 ? 0x1E293B : 0x111621);
+    unsigned int border = (style == 1) ? 0xFBBF24 : (style == 2 ? 0x38BDF8 : 0x334155);
+    unsigned int fg = (style == 1) ? 0x090D16 : 0xE2E8F0;
     DrawBox(r.x, r.y, r.w, r.h, fill, border);
     int tx = r.x + std::max(8, (r.w - (int)label.size() * 6) / 2);
     int ty = r.y + r.h / 2 + 4;
@@ -218,83 +224,113 @@ static void SaveReport() {
     rep.benchDone = gApp.benchDone;
     for (int i = 0; i < bcn::MODE_INTERACTIVE_COUNT; i++) rep.benchFps[i] = gApp.benchFps[i];
 
-    if (bcn::WriteBenchmarkReport("BCnBench_Report.txt", rep)) {
-        gApp.statusMsg = "Saved report to BCnBench_Report.txt";
+    if (bcn::WriteBenchmarkReport(kLinuxReportFile, rep)) {
+        gApp.statusMsg = std::string("Saved probe report to ") + kLinuxReportFile;
     } else {
-        gApp.statusMsg = "Failed to write BCnBench_Report.txt";
+        gApp.statusMsg = std::string("Failed to write ") + kLinuxReportFile;
     }
 }
 
 static void DrawLauncherUI() {
-    XSetForeground(gApp.dpy, gApp.gc, HexColor(0x0B0E14));
-    XFillRectangle(gApp.dpy, gApp.mainWin, gApp.gc, 0, 0, (unsigned)gApp.winW, (unsigned)gApp.winH);
+    int cw = std::max(720, gApp.winW);
+    int ch = std::max(480, gApp.winH);
 
-    DrawLabel(28, 38, "BCn Bench  (Linux x64 OpenGL/GLX Launcher)", 0xF1F5F9);
-    DrawLabel(28, 58, "Verify GPU BC1-BC7 extension support and configure test parameters before launching 3D rendering.", 0x94A3B8);
+    // Two-column Concept B Split Diagnostic Console
+    FillRectRgb(0, 0, kSidebarW, ch, 0x111621);
+    FillRectRgb(kSidebarW, 0, cw - kSidebarW, ch, 0x0B0E14);
+    XSetForeground(gApp.dpy, gApp.gc, HexColor(0x222938));
+    XDrawLine(gApp.dpy, gApp.mainWin, gApp.gc, kSidebarW, 0, kSidebarW, ch);
 
-    int cardW = std::max(400, (gApp.winW - 84) / 2);
-    int leftX = 28;
-    int rightX = leftX + cardW + 28;
+    // Left Sidebar: Variant identity, Detected GPU, single Resolution control, actions
+    DrawLabel(20, 34, kLinuxAppTitle, 0xF1F5F9);
+    DrawLabel(20, 68, "Detected GPU", 0x94A3B8);
+    DrawLabel(20, 92, "Vendor  : " + gApp.gpuVendor.substr(0, 28), 0xE2E8F0);
+    DrawLabel(20, 112, "Device  : " + gApp.gpuRenderer.substr(0, 28), 0xE2E8F0);
+    DrawLabel(20, 132, "OpenGL  : " + gApp.glVersion.substr(0, 28), 0xCBD5E1);
+    DrawLabel(20, 152, std::string("Upload  : ") + (gApp.pCompressedTexImage2D ? "glCompressedTexImage2D" : "MISSING"),
+              gApp.pCompressedTexImage2D ? 0x10B981 : 0xEF4444);
 
-    // Card 1: Detected GPU
-    DrawBox(leftX, 82, cardW, 175, 0x131822, 0x2A3447);
-    DrawLabel(leftX + 16, 106, "DETECTED OPENGL GPU", 0xF59E0B);
-    DrawLabel(leftX + 16, 134, "Vendor   : " + gApp.gpuVendor.substr(0, 44), 0xE2E8F0);
-    DrawLabel(leftX + 16, 158, "Renderer : " + gApp.gpuRenderer.substr(0, 44), 0xE2E8F0);
-    DrawLabel(leftX + 16, 182, "GL Ver   : " + gApp.glVersion.substr(0, 44), 0xE2E8F0);
-    DrawLabel(leftX + 16, 206, std::string("Upload   : ") + (gApp.pCompressedTexImage2D ? "glCompressedTexImage2D READY" : "MISSING"), 0x94A3B8);
+    DrawLabel(20, 192, "Resolution", 0x94A3B8);
+    const char* resLabels[3] = { "256", "512", "1024" };
+    int btnW = (kSidebarW - 40 - 12) / 3;
+    for (int i = 0; i < 3; i++) {
+        gApp.btnRes[i] = { 20 + i * (btnW + 6), 204, btnW, 30 };
+        DrawButton(gApp.btnRes[i], resLabels[i], gApp.selectedResIdx == i ? 2 : 0);
+    }
 
-    // Card 2: BC1-BC7 Matrix
-    DrawBox(rightX, 82, cardW, 175, 0x131822, 0x2A3447);
-    DrawLabel(rightX + 16, 106, "OPENGL BC1-BC7 EXTENSION SUPPORT", 0xF59E0B);
-    struct Row { const char* name; bool ok; };
-    Row rows[6] = {
-        { "BC1 (S3TC DXT1)", gApp.supS3tc },
-        { "BC3 (S3TC DXT5)", gApp.supS3tc },
-        { "BC4 (RGTC1)",     gApp.supRgtc },
-        { "BC5 (RGTC2)",     gApp.supRgtc },
-        { "BC6H (BPTC HDR)", gApp.supBptc },
-        { "BC7 (BPTC RGBA)", gApp.supBptc }
+    gApp.btnLaunchRun  = { 20, 254, kSidebarW - 40, 40 };
+    gApp.btnLaunchSave = { 20, 306, kSidebarW - 40, 38 };
+    DrawButton(gApp.btnLaunchRun,  "Run 3D Benchmark", 1);
+    DrawButton(gApp.btnLaunchSave, "Save Probe Report", 0);
+
+    DrawLabel(20, ch - 20, std::string("Output: ") + kLinuxReportFile, 0x64748B);
+
+    // Right Main Panel: BC1-BC7 OpenGL Diagnostic Table
+    int tblX = kSidebarW + 28;
+    int tblY = 24;
+    int tblW = std::max(380, cw - tblX - 28);
+    int hdrH = 38;
+    int rowH = 48;
+    int tblH = hdrH + rowH * 7;
+
+    DrawBox(tblX, tblY, tblW, tblH, 0x0D1119, 0x222938);
+    DrawBox(tblX, tblY, tblW, hdrH, 0x131822, 0x222938);
+
+    int cFmtX = tblX + 16;
+    int cExtX = tblX + (int)(tblW * 0.16);
+    int cSupX = tblX + (int)(tblW * 0.60);
+    int cBarX = tblX + (int)(tblW * 0.78);
+    int cBarW = tblX + tblW - 16 - cBarX;
+
+    DrawLabel(cFmtX, tblY + 24, "Format", 0xCBD5E1);
+    DrawLabel(cExtX, tblY + 24, "GL Extension", 0xCBD5E1);
+    DrawLabel(cSupX, tblY + 24, "Support", 0xCBD5E1);
+    DrawLabel(cBarX, tblY + 24, "Status", 0xCBD5E1);
+
+    struct FmtRow {
+        const char* fmt;
+        const char* ext;
+        bool ok;
+        int benchIdx;
     };
-    for (int i = 0; i < 6; i++) {
-        int ry = 132 + i * 20;
-        DrawLabel(rightX + 16, ry, rows[i].name, 0xCBD5E1);
-        DrawLabel(rightX + cardW - 104, ry, rows[i].ok ? "SUPPORTED" : "UNAVAILABLE", rows[i].ok ? 0x34D399 : 0xF87171);
+    const FmtRow rows[7] = {
+        { "BC1",  "EXT_texture_compression_s3tc", gApp.supS3tc, bcn::MODE_BC1 },
+        { "BC2",  "EXT_texture_compression_s3tc", gApp.supS3tc, -1 },
+        { "BC3",  "EXT_texture_compression_s3tc", gApp.supS3tc, bcn::MODE_BC3 },
+        { "BC4",  "ARB_texture_compression_rgtc", gApp.supRgtc, -1 },
+        { "BC5",  "ARB_texture_compression_rgtc", gApp.supRgtc, bcn::MODE_BC5 },
+        { "BC6H", "ARB_texture_compression_bptc", gApp.supBptc, -1 },
+        { "BC7",  "ARB_texture_compression_bptc", gApp.supBptc, bcn::MODE_BC7 }
+    };
+
+    for (int i = 0; i < 7; i++) {
+        int ry = tblY + hdrH + i * rowH;
+        if (i > 0) {
+            XSetForeground(gApp.dpy, gApp.gc, HexColor(0x1C2331));
+            XDrawLine(gApp.dpy, gApp.mainWin, gApp.gc, tblX + 1, ry, tblX + tblW - 1, ry);
+        }
+
+        DrawLabel(cFmtX, ry + 29, rows[i].fmt, 0xF1F5F9);
+        DrawLabel(cExtX, ry + 29, rows[i].ext, 0x94A3B8);
+
+        if (gApp.benchDone && rows[i].benchIdx >= 0 && gApp.benchFps[rows[i].benchIdx] > 0.0) {
+            char fpsBuf[32];
+            std::snprintf(fpsBuf, sizeof(fpsBuf), "%.1f FPS", gApp.benchFps[rows[i].benchIdx]);
+            DrawLabel(cSupX, ry + 29, fpsBuf, 0x10B981);
+        } else {
+            DrawLabel(cSupX, ry + 29, rows[i].ok ? "SUPPORTED" : "UNAVAILABLE", rows[i].ok ? 0x10B981 : 0xEF4444);
+        }
+
+        int trackW = std::max(40, cBarW);
+        int barY = ry + (rowH - 10) / 2;
+        FillRectRgb(cBarX, barY, trackW, 10, 0x1A2232);
+        int fillW = rows[i].ok ? trackW : (int)(trackW * 0.2f);
+        FillRectRgb(cBarX, barY, fillW, 10, rows[i].ok ? 0x10B981 : 0x991B1B);
     }
 
-    // Card 3: Benchmark Options
-    DrawBox(leftX, 276, gApp.winW - 56, 244, 0x131822, 0x2A3447);
-    DrawLabel(leftX + 16, 300, "BENCHMARK TEST OPTIONS", 0xF59E0B);
-
-    DrawLabel(leftX + 16, 326, "Texture Resolution:", 0x94A3B8);
-    const char* resLabels[3] = { "256 x 256", "512 x 512", "1024 x 1024" };
-    for (int i = 0; i < 3; i++) {
-        gApp.btnRes[i] = { leftX + 150 + i * 114, 309, 104, 26 };
-        DrawButton(gApp.btnRes[i], resLabels[i], false, gApp.selectedResIdx == i);
-    }
-
-    DrawLabel(leftX + 16, 366, "Material Preset:", 0x94A3B8);
-    const char* preLabels[3] = { "Stone Masonry", "Armored Alloy", "Runic Gradient" };
-    for (int i = 0; i < 3; i++) {
-        gApp.btnPreset[i] = { leftX + 150 + i * 150, 349, 140, 26 };
-        DrawButton(gApp.btnPreset[i], preLabels[i], false, gApp.selectedPreset == i);
-    }
-
-    DrawLabel(leftX + 16, 406, "Target Scope:", 0x94A3B8);
-    const char* scopeLabels[6] = { "All Formats", "RGBA8", "BC1", "BC3", "BC5", "BC7" };
-    for (int i = 0; i < 6; i++) {
-        int bw = (i == 0) ? 104 : 66;
-        int bx = leftX + 150 + (i == 0 ? 0 : 112 + (i - 1) * 74);
-        gApp.btnScope[i] = { bx, 389, bw, 26 };
-        DrawButton(gApp.btnScope[i], scopeLabels[i], false, gApp.selectedScope == i);
-    }
-
-    gApp.btnLaunchRun = { leftX + 16, 444, 210, 44 };
-    gApp.btnLaunchSave = { leftX + 242, 444, 210, 44 };
-    DrawButton(gApp.btnLaunchRun, "Run Benchmark", true, false);
-    DrawButton(gApp.btnLaunchSave, "Save Probe Report (.txt)", false, false);
-
-    DrawLabel(leftX, 552, gApp.statusMsg, 0x94A3B8);
+    DrawLabel(tblX, tblY + tblH + 22,
+        "S3TC = BC1-3  |  RGTC = BC4-5  |  BPTC = BC6H/BC7", 0x64748B);
+    DrawLabel(tblX, ch - 20, gApp.statusMsg, 0xCBD5E1);
     XFlush(gApp.dpy);
 }
 
@@ -302,17 +338,17 @@ static void DrawBenchmarkHud() {
     DrawBox(0, 0, gApp.winW, 64, 0x0F131C, 0x1E293B);
 
     gApp.btnBack = { 8, 8, 96, 26 };
-    DrawButton(gApp.btnBack, "< Launcher", false, false);
+    DrawButton(gApp.btnBack, "< Console", 0);
 
     const char* mLabels[5] = { "1: RGBA8", "2: BC1", "3: BC3", "4: BC5", "5: BC7" };
     for (int i = 0; i < 5; i++) {
         gApp.btnMode[i] = { 112 + i * 82, 8, 76, 26 };
-        DrawButton(gApp.btnMode[i], mLabels[i], false, gApp.activeMode == i);
+        DrawButton(gApp.btnMode[i], mLabels[i], gApp.activeMode == i ? 2 : 0);
     }
     gApp.btnRerun = { 530, 8, 110, 26 };
     gApp.btnSave  = { 648, 8, 108, 26 };
-    DrawButton(gApp.btnRerun, "Re-Run Sweep", true, false);
-    DrawButton(gApp.btnSave, "Save Report", false, false);
+    DrawButton(gApp.btnRerun, "Re-Run Sweep", 1);
+    DrawButton(gApp.btnSave, "Save Report", 0);
 
     int sz = bcn::kResolutions[gApp.selectedResIdx];
     char hud[512];
@@ -330,7 +366,7 @@ static void DrawBenchmarkHud() {
 }
 
 static void StartBenchmarkFromLauncher() {
-    gApp.statusMsg = "Encoding BCn textures...";
+    gApp.statusMsg = "Encoding BCn textures for 3D benchmark...";
     DrawLauncherUI();
 
     XMapWindow(gApp.dpy, gApp.glWin);
@@ -342,21 +378,12 @@ static void StartBenchmarkFromLauncher() {
     gApp.benchRunning = true;
     for (int i = 0; i < bcn::MODE_INTERACTIVE_COUNT; i++) gApp.benchFps[i] = 0.0;
 
-    if (gApp.selectedScope == 0) {
-        gApp.benchStep = 0;
-        gApp.activeMode = bcn::MODE_RAW;
-    } else {
-        bcn::TexMode target = (bcn::TexMode)(gApp.selectedScope - 1);
-        if (!gApp.glTexIds[target]) target = bcn::MODE_RAW;
-        gApp.benchStep = (int)target;
-        gApp.activeMode = target;
-    }
-
+    gApp.benchStep = 0;
+    gApp.activeMode = bcn::MODE_RAW;
     gApp.benchFrames = 0;
     gApp.benchStepStart = NowMs();
     gApp.currentFps = 0.0;
     gApp.lastFrameMs = 0.0;
-    gApp.statusMsg = "Ready — 3D renderer will not start until you click Run Benchmark.";
     DrawBenchmarkHud();
 }
 
@@ -365,6 +392,16 @@ static void ReturnToLauncher() {
     XUnmapWindow(gApp.dpy, gApp.glWin);
     ReleaseBenchmarkTextures();
     gApp.viewState = STATE_LAUNCHER;
+    if (gApp.benchDone) {
+        int sz = bcn::kResolutions[gApp.selectedResIdx];
+        char sbuf[256];
+        std::snprintf(sbuf, sizeof(sbuf),
+            "Last 3D Bench (%dx%d): RGBA8 %.1f | BC1 %.1f | BC3 %.1f | BC5 %.1f | BC7 %.1f FPS",
+            sz, sz, gApp.benchFps[0], gApp.benchFps[1], gApp.benchFps[2], gApp.benchFps[3], gApp.benchFps[4]);
+        gApp.statusMsg = sbuf;
+    } else {
+        gApp.statusMsg = "Ready — OpenGL 3D benchmark stays idle until started.";
+    }
     DrawLauncherUI();
 }
 
@@ -433,15 +470,15 @@ static void RenderGLFrame(float dt) {
 
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--help") {
-        std::cout << "BCn Bench (Linux x64 OpenGL/GLX)\n"
+        std::cout << kLinuxAppTitle << " (OpenGL/GLX)\n"
                   << "Usage: " << argv[0] << " [--help]\n"
-                  << "Starts in Launcher mode (GPU probe + options) until Run Benchmark is clicked.\n";
+                  << "Starts in Concept B Split Diagnostic Console until Run 3D Benchmark is clicked.\n";
         return 0;
     }
 
     gApp.dpy = XOpenDisplay(nullptr);
     if (!gApp.dpy) {
-        std::cerr << "BCn Bench: Unable to open X11 DISPLAY. Launch inside an X11/Wayland-Xwayland desktop session.\n";
+        std::cerr << kLinuxAppTitle << ": Unable to open X11 DISPLAY. Launch inside an X11/Wayland-Xwayland desktop session.\n";
         return 1;
     }
     gApp.screen = DefaultScreen(gApp.dpy);
@@ -449,7 +486,7 @@ int main(int argc, char** argv) {
     int attribs[] = { GLX_RGBA, GLX_DEPTH_SIZE, 24, GLX_DOUBLEBUFFER, None };
     XVisualInfo* vi = glXChooseVisual(gApp.dpy, gApp.screen, attribs);
     if (!vi) {
-        std::cerr << "BCn Bench: No suitable GLX visual found.\n";
+        std::cerr << kLinuxAppTitle << ": No suitable GLX visual found.\n";
         XCloseDisplay(gApp.dpy);
         return 1;
     }
@@ -461,7 +498,7 @@ int main(int argc, char** argv) {
 
     gApp.mainWin = XCreateWindow(gApp.dpy, root, 0, 0, (unsigned)gApp.winW, (unsigned)gApp.winH, 0,
         vi->depth, InputOutput, vi->visual, CWColormap | CWEventMask, &swa);
-    XStoreName(gApp.dpy, gApp.mainWin, "BCn Bench - Linux OpenGL Launcher & Benchmark");
+    XStoreName(gApp.dpy, gApp.mainWin, kLinuxAppTitle);
     gApp.wmDelete = XInternAtom(gApp.dpy, "WM_DELETE_WINDOW", False);
     XSetWMProtocols(gApp.dpy, gApp.mainWin, &gApp.wmDelete, 1);
 
@@ -474,11 +511,11 @@ int main(int argc, char** argv) {
     gApp.glCtx = glXCreateContext(gApp.dpy, vi, nullptr, GL_TRUE);
     XFree(vi);
     if (!gApp.glCtx) {
-        std::cerr << "BCn Bench: Failed to create GLX context.\n";
+        std::cerr << kLinuxAppTitle << ": Failed to create GLX context.\n";
         return 1;
     }
 
-    // Probe OpenGL renderer & BCn extensions immediately for Launcher UI (no 3D loop started!)
+    // Probe OpenGL renderer & BCn extensions immediately for Launcher Console
     glXMakeCurrent(gApp.dpy, gApp.glWin, gApp.glCtx);
     const char* vStr = (const char*)glGetString(GL_VENDOR);
     const char* rStr = (const char*)glGetString(GL_RENDERER);
@@ -514,7 +551,6 @@ int main(int argc, char** argv) {
 
     while (running) {
         if (gApp.viewState == STATE_LAUNCHER) {
-            // Block cleanly on XNextEvent so 0% 3D rendering happens before Run Benchmark
             XEvent ev{};
             XNextEvent(gApp.dpy, &ev);
             if (ev.type == ClientMessage && (Atom)ev.xclient.data.l[0] == gApp.wmDelete) {
@@ -534,10 +570,6 @@ int main(int argc, char** argv) {
                 int mx = ev.xbutton.x, my = ev.xbutton.y;
                 for (int i = 0; i < 3; i++) {
                     if (gApp.btnRes[i].contains(mx, my)) { gApp.selectedResIdx = i; DrawLauncherUI(); }
-                    if (gApp.btnPreset[i].contains(mx, my)) { gApp.selectedPreset = (bcn::TexPreset)i; DrawLauncherUI(); }
-                }
-                for (int i = 0; i < 6; i++) {
-                    if (gApp.btnScope[i].contains(mx, my)) { gApp.selectedScope = i; DrawLauncherUI(); }
                 }
                 if (gApp.btnLaunchRun.contains(mx, my)) StartBenchmarkFromLauncher();
                 else if (gApp.btnLaunchSave.contains(mx, my)) { SaveReport(); DrawLauncherUI(); }
@@ -602,26 +634,20 @@ int main(int argc, char** argv) {
             gApp.benchFrames++;
             if (now - gApp.benchStepStart >= 1200.0 && gApp.benchFrames >= 10) {
                 gApp.benchFps[gApp.benchStep] = (double)gApp.benchFrames * 1000.0 / (now - gApp.benchStepStart);
-                if (gApp.selectedScope != 0) {
+                gApp.benchStep++;
+                while (gApp.benchStep < bcn::MODE_INTERACTIVE_COUNT && !gApp.glTexIds[gApp.benchStep]) {
+                    gApp.benchFps[gApp.benchStep] = 0.0;
+                    gApp.benchStep++;
+                }
+                if (gApp.benchStep >= bcn::MODE_INTERACTIVE_COUNT) {
                     gApp.benchRunning = false;
                     gApp.benchDone = true;
                     DrawBenchmarkHud();
                 } else {
-                    gApp.benchStep++;
-                    while (gApp.benchStep < bcn::MODE_INTERACTIVE_COUNT && !gApp.glTexIds[gApp.benchStep]) {
-                        gApp.benchFps[gApp.benchStep] = 0.0;
-                        gApp.benchStep++;
-                    }
-                    if (gApp.benchStep >= bcn::MODE_INTERACTIVE_COUNT) {
-                        gApp.benchRunning = false;
-                        gApp.benchDone = true;
-                        DrawBenchmarkHud();
-                    } else {
-                        gApp.activeMode = (bcn::TexMode)gApp.benchStep;
-                        gApp.benchFrames = 0;
-                        gApp.benchStepStart = now;
-                        DrawBenchmarkHud();
-                    }
+                    gApp.activeMode = (bcn::TexMode)gApp.benchStep;
+                    gApp.benchFrames = 0;
+                    gApp.benchStepStart = now;
+                    DrawBenchmarkHud();
                 }
             }
         }

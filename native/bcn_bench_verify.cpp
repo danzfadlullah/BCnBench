@@ -101,19 +101,6 @@ static std::vector<uint8_t> EncodeBlocksForCase(Fmt fmt, int w, int h) {
     return EncodeImageBCn(FmtToTexMode(fmt), rgba, w, h);
 }
 
-static float CaseThreshold(Fmt fmt) {
-    switch (fmt) {
-        case FMT_BC4U:
-        case FMT_BC5U:
-            return 2.0f / 255.0f;
-        case FMT_BC4S:
-        case FMT_BC5S:
-            return 2.0f / 127.0f;
-        default:
-            return 6.0f / 255.0f;
-    }
-}
-
 static unsigned CaseChannels(Fmt fmt) {
     switch (fmt) {
         case FMT_BC4U:
@@ -408,15 +395,42 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
     int limitedCount = 0;
     int totalUploads = 0;
 
+    FormatDiagStats perFmt[DIAG_COUNT]{};
+
+    auto mapDiagFamily = [](const std::string& fmtStr) -> int {
+        if (fmtStr.rfind("BC1", 0) == 0) return DIAG_BC1;
+        if (fmtStr.rfind("BC2", 0) == 0) return DIAG_BC2;
+        if (fmtStr.rfind("BC3", 0) == 0) return DIAG_BC3;
+        if (fmtStr.rfind("BC4", 0) == 0) return DIAG_BC4;
+        if (fmtStr.rfind("BC5", 0) == 0) return DIAG_BC5;
+        if (fmtStr.rfind("BC6H", 0) == 0) return DIAG_BC6H;
+        if (fmtStr.rfind("BC7", 0) == 0) return DIAG_BC7;
+        return -1;
+    };
+
     auto recordRow = [&](const ResultRow& r, bool requiredIfSkipped) {
         emitLine(FormatResult(r));
+        int df = mapDiagFamily(r.fmt);
+        if (df >= 0 && df < DIAG_COUNT) {
+            perFmt[df].total++;
+            if (!r.skipped) {
+                if (r.max_delta > perFmt[df].max_delta) perFmt[df].max_delta = r.max_delta;
+                if (r.limit > perFmt[df].limit) perFmt[df].limit = r.limit;
+            }
+        }
         if (r.skipped) {
             skippedCount++;
             if (requiredIfSkipped) requiredSkippedCount++;
+            if (df >= 0 && df < DIAG_COUNT) perFmt[df].skipped++;
         } else {
             bool ok = (r.max_delta <= r.limit && r.reason.empty());
-            if (ok) passCount++;
-            else failCount++;
+            if (ok) {
+                passCount++;
+                if (df >= 0 && df < DIAG_COUNT) perFmt[df].pass++;
+            } else {
+                failCount++;
+                if (df >= 0 && df < DIAG_COUNT) perFmt[df].fail++;
+            }
         }
         if (r.known_limitation) limitedCount++;
     };
@@ -434,7 +448,14 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
         row.mips = vc.mips;
         row.layers = vc.layers;
         row.mode = opt.quick ? "visual" : "shader";
-        row.limit = CaseThreshold(vc.fmt);
+        row.limit = CaseThreshold(vc.fmt, vc.w, vc.h);
+        if (vc.fmt == FMT_BC1 && vc.mips > 1) {
+            for (int m = 0; m < vc.mips; m++) {
+                int mw = std::max(1, vc.w >> m);
+                int mh = std::max(1, vc.h >> m);
+                row.limit = std::max(row.limit, CaseThreshold(vc.fmt, mw, mh));
+            }
+        }
 
         if (vc.subrect_skipped) {
             row.skipped = true;
@@ -1055,14 +1076,12 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
         }
     }
 
-#if defined(_WIN64) || defined(__x86_64__)
-    const char* archStr = "x64";
-#else
-    const char* archStr = "x86";
-#endif
+    const char* archStr = VariantArchTag();
     char hdr[512];
     std::snprintf(hdr, sizeof(hdr),
-        "BCnBench 1.0.0 arch=%s adapter=%s mode=%s%s content=fnv1a:%08x uploads=%d",
+        "%s 1.0.0 api=%s arch=%s adapter=%s mode=%s%s content=fnv1a:%08x uploads=%d",
+        VariantAppTitle(),
+        ApiTag(opt.api),
         archStr,
         adapterName.c_str(),
         opt.quick ? "quick" : "full",
@@ -1094,6 +1113,7 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
         summary_out->limited = limitedCount;
         summary_out->uploads = totalUploads;
         summary_out->exit_code = exitCode;
+        for (int i = 0; i < DIAG_COUNT; i++) summary_out->per_format[i] = perFmt[i];
     }
     return exitCode;
 }

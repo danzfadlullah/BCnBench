@@ -11,6 +11,8 @@ release/
 *.log
 BCnBench_Report.txt
 BCnBench_RESULT.txt
+BCnBench_*_Report.txt
+BCnBench_*_RESULT.txt
 
 # Environment files
 .env*

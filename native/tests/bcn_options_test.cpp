@@ -64,6 +64,35 @@ int main() {
         assert(bcn::FormatEnabled(o, "BC1"));
         assert(!bcn::FormatEnabled(o, "BC3"));
     }
+    {
+        char arg0[] = "BCnBench";
+        char arg1[] = "--api=dx9";
+        char* argv[] = { arg0, arg1 };
+        bcn::Options o = bcn::ParseOptions(2, argv);
+        assert(o.error == nullptr && o.api == bcn::API_DX9 && !o.verify);
+    }
+    {
+        char arg0[] = "BCnBench";
+        char arg1[] = "--api=DX12";
+        char arg2[] = "--full";
+        char* argv[] = { arg0, arg1, arg2 };
+        bcn::Options o = bcn::ParseOptions(3, argv);
+        assert(o.error == nullptr && o.api == bcn::API_DX12 && o.full && o.verify);
+    }
+    {
+        char arg0[] = "BCnBench";
+        char arg1[] = "--api=vulkan";
+        char* argv[] = { arg0, arg1 };
+        bcn::Options o = bcn::ParseOptions(2, argv);
+        assert(o.error != nullptr);
+    }
+    {
+        char arg0[] = "BCnBench";
+        char arg1[] = "--api=";
+        char* argv[] = { arg0, arg1 };
+        bcn::Options o = bcn::ParseOptions(2, argv);
+        assert(o.error != nullptr);
+    }
     std::printf("PASS: bcn_options_test\n");
     return 0;
 }

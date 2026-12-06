@@ -1,26 +1,35 @@
 # BCn Bench
 
-**BCn Bench** is a standalone native GPU texture compression launcher, quantitative D3D11 verification suite, and benchmark tool for testing **BC1, BC2, BC3, BC4, BC5, BC6H, and BC7** rendering on **Windows** (`x64` & `x32` Direct3D 11, including Winlator / DXVK / DXVM / WineD3D) and **Linux** (`x64` OpenGL / GLX).
+**BCn Bench** is a standalone native GPU texture compression launcher, quantitative verification suite, and 3D benchmark tool for testing **BC1, BC2, BC3, BC4, BC5, BC6H, and BC7** rendering on **Windows** (`x64` & `x32` unified **Direct3D 9 / Direct3D 11 / Direct3D 12**, including older Windows, Wine, Winlator / DXVK / VKD3D / WineD3D) and **Linux** (`x64` OpenGL / GLX).
 
-Both desktop targets start in a **Launcher UI** (idle at 0% 3D load) displaying the detected GPU adapter, `BC1`–`BC7` hardware support status, and configurable test options before you click **Run Benchmark** or **Run Verification**.
+Both desktop targets open in a **Concept B Split Diagnostic Console** (idle at 0% 3D load). The Windows Launcher uses **Classic Light Win32 system controls**, `MemDC` double-buffering, and a **deferred child-HWND 3D viewport** so the Launcher renders cleanly on older Windows and Wine with zero dropdown/button or swapchain conflicts.
 
 ---
 
 ## Features
 
-- **Launcher-First Desktop Experience**
-  - Probes the GPU immediately on startup and stays idle until you click **Run Benchmark** or **Run Verification**.
-  - Displays **Detected GPU** (adapter name, VRAM, D3D feature level or OpenGL version) and **BC1–BC7 Hardware Support Matrix** (`SUPPORTED` / `UNAVAILABLE`).
-  - Lets you choose **Texture Resolution** (`256×256`, `512×512`, `1024×1024`), **Material Preset** (`Stone Masonry`, `Armored Alloy`, `Runic Gradient`), and **Target Format Scope** (`All Formats` or a single BCn format) prior to running.
-- **Quantitative D3D11 Readback Verification (`BCnBench_x64.exe` & `BCnBench_x32.exe`)**
-  - Click **Run Verification** in the Launcher UI or pass CLI flags (`--full`, `--quick`, `--formats=...`, `--legacy`).
-  - Encodes BCn blocks once, uploads those exact bytes through D3D11, renders 1:1 into a floating-point render target, reads pixels back via staging textures, and compares against a CPU reference decode (`bcdec`) of the exact uploaded block buffer.
-  - Verifies 8-bit UNORM & sRGB (`BC1`, `BC2`, `BC3`, `BC7`), signed/unsigned `BC4`/`BC5`, `BC6H_UF16`/`BC6H_SF16` HDR constant blocks, mip chains, non-power-of-two/boundary dimensions, texture arrays, 3D slices, padded row pitch, typeless dual views, texture lifecycle, `CopySubresourceRegion`, and 14-format `CheckFormatSupport` capabilities.
+- **Unified Direct3D 9 / 11 / 12 Single Executable (`BCnBench_x64.exe` & `BCnBench_x32.exe`)**
+  - Switch between **Direct3D 11**, **Direct3D 9**, and **Direct3D 12** live using the **Graphics API** dropdown in the Launcher or pass `--api=dx9|dx11|dx12` on the command line.
+  - Dynamically loads `d3d9.dll` and `d3d12.dll` at runtime so executables still launch cleanly on legacy Windows or Wine containers where DX12 isn't installed.
+  - Swapchains are deferred until **Run 3D Benchmark** is clicked and torn down completely when returning to `< Console`.
+- **Distinct Per-API & Per-Arch Output Filenames (No Overwriting)**
+  - **64-bit Windows (`BCnBench_x64.exe`)**:
+    - Direct3D 9: `BCnBench_DX9_x64_RESULT.txt` / `BCnBench_DX9_x64_Report.txt`
+    - Direct3D 11: `BCnBench_DX11_x64_RESULT.txt` / `BCnBench_DX11_x64_Report.txt`
+    - Direct3D 12: `BCnBench_DX12_x64_RESULT.txt` / `BCnBench_DX12_x64_Report.txt`
+  - **32-bit Windows (`BCnBench_x32.exe`)**:
+    - Direct3D 9: `BCnBench_DX9_x32_RESULT.txt` / `BCnBench_DX9_x32_Report.txt`
+    - Direct3D 11: `BCnBench_DX11_x32_RESULT.txt` / `BCnBench_DX11_x32_Report.txt`
+    - Direct3D 12: `BCnBench_DX12_x32_RESULT.txt` / `BCnBench_DX12_x32_Report.txt`
+  - **Linux x64 (`BCnBench_linux_x64`)**: `BCnBench_Linux_Report.txt`.
+- **Quantitative Readback Verification Across DX9, DX11, and DX12**
+  - Click **Run Verification** in the Launcher UI or pass CLI flags (`--full`, `--quick`, `--formats=...`, `--legacy`, `--api=dx9|dx11|dx12`).
+  - Encodes BCn blocks once, uploads those exact bytes through D3D9/D3D11/D3D12, renders 1:1 into a render target, reads pixels back, and compares against a CPU reference decode (`bcdec`) of the exact uploaded block buffer.
+  - ASTC-aware verification thresholds: `BC4/BC5 UNORM` (`0.02`), `BC4/BC5 SNORM` (`0.04`), and all odd non-4px-aligned `BC1` edge sizes (`0.03`).
 - **Native Linux OpenGL / GLX (`BCnBench_linux_x64`)**
   - Uses standard X11 + OpenGL/GLX (`libX11`, `libGL`) with zero heavy toolkit dependencies.
-  - Probes `S3TC` (`BC1`/`BC3`), `RGTC` (`BC4`/`BC5`), and `BPTC` (`BC6H`/`BC7`) extensions and uploads compressed textures via `glCompressedTexImage2D`.
 - **GitHub Actions (Windows & Linux Only)**
-  - Automated CI runs the C++ host unit test suite and builds **Windows (`x64` + `x32`)** and **Linux (`x64`)** binaries on push via `.github/workflows/build-native.yml`. Browser/Node builds (`dist/`, `node_modules/`) are excluded from GitHub.
+  - Automated CI runs the C++ host unit test suite and builds **Windows (`x64` + `x32` DX9/DX11/DX12)** and **Linux (`x64`)** binaries on push via `.github/workflows/build-native.yml`.
 
 ---
 
@@ -44,27 +53,11 @@ Run C++ host unit tests (`-Wall -Wextra -Werror`):
 npm run test:native
 ```
 
-Compile **Linux x64** natively:
+Compile **Linux x64**, **Windows x64**, and **Windows x32**:
 
 ```bash
-mkdir -p public
-g++ -O2 -std=c++17 native/linux/BCnBenchLinux.cpp -o public/BCnBench_linux_x64 \
-  -lX11 -lGL -ldl -lpthread
+npm run build:native
 ```
-
-Cross-compile **Windows x64** and **Windows x32**:
-
-```bash
-# Windows 64-bit (x64)
-x86_64-w64-mingw32-g++ -O2 -std=c++17 native/*.cpp -o public/BCnBench_x64.exe \
-  -static -static-libgcc -static-libstdc++ -mwindows -ld3d11 -ldxgi -lgdi32 -luser32
-
-# Windows 32-bit (x32 / x86)
-i686-w64-mingw32-g++ -O2 -std=c++17 native/*.cpp -o public/BCnBench_x32.exe \
-  -static -static-libgcc -static-libstdc++ -mwindows -ld3d11 -ldxgi -lgdi32 -luser32
-```
-
-*(If Node/npm is available locally, you can also run `npm run build:native`, `npm run build:exe`, or `npm run build:linux`.)*
 
 ### 2. Windows Native (MinGW-w64 / MSYS2 or MSVC)
 
@@ -85,47 +78,35 @@ i686-w64-mingw32-g++ -O2 -std=c++17 native/*.cpp -o public/BCnBench_x32.exe \
 
 ## Verification Suite (Device Runs & CLI)
 
-Install r6 (or newer) of your Winlator / DXVM / DXVK wrapper and run the Windows verification executable directly:
-
 ```bat
-:: Full quantitative verification suite (default verification mode)
-BCnBench_x64.exe --full
+:: Full quantitative verification suite (Direct3D 11 default, or pass --api=dx9 / --api=dx12)
+BCnBench_x64.exe --full --api=dx11
+BCnBench_x64.exe --full --api=dx9
+BCnBench_x64.exe --full --api=dx12
 
-:: Fast visual smoke check (BC1_UNORM, BC3_UNORM, BC5_UNORM, BC7_UNORM without readback)
-BCnBench_x64.exe --quick
+:: Fast visual smoke check without readback
+BCnBench_x64.exe --quick --api=dx12
 
 :: Narrow run to specific test cases
-BCnBench_x64.exe --formats=BC1_UNORM,BC7_SRGB
+BCnBench_x64.exe --formats=BC1_UNORM,BC7_SRGB --api=dx11
 
-:: Tag a DXVM_BCN_LEGACY=1 diagnostic run
-BCnBench_x64.exe --full --legacy
+:: Tag a legacy diagnostic run
+BCnBench_x64.exe --full --legacy --api=dx9
 ```
 
-- **Outputs**: Every verification run writes machine-readable `CAP`, `RESULT`, and `SUMMARY` lines to `BCnBench_RESULT.txt` in the working directory and mirrors output to `OutputDebugStringA`.
-- **Exit Codes**: `0` = all executed checks passed; `1` = one or more checks failed (`ok=0`); `2` = a required capability/format check was skipped (`skipped=1`) or CLI arguments were invalid.
-- **Known Wrapper Notes**:
-  - `BC1_RGB` is reported as `skipped=1 reason=d3d11_maps_bc1_to_rgba` because DXGI maps `BC1_UNORM` to `BC1_RGBA_UNORM_BLOCK`.
-  - `BC3_subrect` is reported as `skipped=1 reason=d3d11_no_subrect_update`.
-  - On `viewformat_dual`, `srv_srgb=err` (`res_srgb=err`) is expected until DXVM stops pinning `pViewFormats`.
+- **Exit Codes**: `0` = all executed checks passed; `1` = one or more checks failed (`ok=0`); `2` = a required capability/format check was skipped or CLI arguments were invalid.
+- **Direct3D 9 Notes**: `BC6H`, `BC7`, SNORM BCn, `Texture2DArray`, and `TYPELESS` dual views do not exist in Direct3D 9 and are cleanly marked `N/A (DX9)` / non-required `skipped=1`.
+- **Direct3D 11 / Direct3D 12 Notes**: `BC1_RGB` (`*_maps_bc1_to_rgba`) and `BC3_subrect` (`*_no_subrect_update`) are reported as non-required skips.
 
 ---
 
 ## Interactive Launcher & Benchmark Controls
 
-1. Launch `BCnBench_x64.exe` / `BCnBench_x32.exe` (Windows/Winlator) or `./BCnBench_linux_x64` (Linux desktop).
-2. Inspect the detected GPU adapter and `BC1`–`BC7` support matrix in the **Launcher**.
-3. Pick your **Texture Resolution**, **Material Preset**, and **Target Scope**, then click **Run Benchmark** (or press `Enter`) — or click **Run Verification** on Windows to execute the D3D11 readback diagnostic suite and write `BCnBench_RESULT.txt`.
+1. Launch `BCnBench_x64.exe`, `BCnBench_x32.exe`, or `./BCnBench_linux_x64`.
+2. Choose **Graphics API** (`Direct3D 11`, `Direct3D 9`, or `Direct3D 12` on Windows) and **Texture Resolution** (`256×256`, `512×512`, or `1024×1024`).
+3. Click **Run Verification** to verify uploaded/readback accuracy and save `<API>_<arch>_RESULT.txt`, or click **Run 3D Benchmark** to launch the interactive 3D stress viewport.
 4. Benchmark Controls:
    - `1`–`5`: Switch active texture format (`RGBA8`, `BC1`, `BC3`, `BC5`, `BC7`) after sweep completes.
    - `B`: Re-run automated sweep.
-   - `S`: Export GPU capabilities and FPS results to `BCnBench_Report.txt`.
-   - `< Launcher` / `Esc`: Stop rendering and return to the Launcher screen.
-
----
-
-## Repository Overview
-
-- `.github/workflows/build-native.yml`: GitHub Actions CI (`host-tests`, Windows `x64`/`x32`, and Linux `x64`).
-- `native/`: C++17 encoders, CPU `bcdec` reference decoder, verification harness, host unit tests, Windows Direct3D 11 app, and `native/linux/` OpenGL/GLX app.
-- `public/`: Prebuilt `BCnBench_x64.exe`, `BCnBench_x32.exe`, and `BCnBench_linux_x64` executables.
-- `.gitignore`: Excludes `dist/`, `node_modules/`, `build/`, and generated report files.
+   - `S`: Save hardware/FPS report (`BCnBench_<API>_<arch>_Report.txt`).
+   - `< Console` / `Esc`: Tear down the 3D swapchain and return cleanly to the Launcher.

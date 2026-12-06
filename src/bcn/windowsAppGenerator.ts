@@ -600,20 +600,23 @@ export function generateWinlatorReadme(): string {
   BCn Bench - Native Windows & Winlator GPU Benchmark Guide
 ====================================================================
 
-This kit includes ready-to-run Windows executables in both x64 and x32
-architectures (BCnBench_x64.exe & BCnBench_x32.exe), plus mipmapped .DDS
-test textures and OpenGL fallback tools to verify your GPU's BC1-BC7
-capabilities inside Winlator or Windows.
+This kit includes unified Windows executables in both x64 and x32
+architectures (BCnBench_x64.exe & BCnBench_x32.exe) with built-in
+Direct3D 9, Direct3D 11, and Direct3D 12 backends, plus mipmapped
+.DDS test textures and OpenGL fallback tools.
 
-1. FASTEST METHOD (Ready-to-Run Direct3D 11 .EXE):
+1. FASTEST METHOD (Ready-to-Run DX9 / DX11 / DX12 .EXE):
    - Copy BCnBench_x64.exe (64-bit) or BCnBench_x32.exe (32-bit) to your
      Android Downloads folder (mounted as D:\\ in Winlator).
-   - Open your Winlator Container (Turnip + DXVK recommended) and double-click
-     the matching executable (use x32 for 32-bit Wine/Box86 containers or
-     x64 for standard Box64 containers).
-   - Switch between RGBA8, BC1, BC3, BC5 (normal map), and BC7 using buttons 1-5,
-     press B (or click Run Benchmark) for an automated FPS pass, and press S to save
-     BCnBench_Report.txt.
+   - Double-click the executable to open the Classic Light Launcher:
+     use the Graphics API selector to choose Direct3D 9, Direct3D 11,
+     or Direct3D 12, then click Run Verification or Run 3D Benchmark.
+   - Or run from CLI: BCnBench_x64.exe --full --api=dx9|dx11|dx12
+   - Outputs are separated by API and architecture so nothing overwrites:
+     BCnBench_DX9_x64_RESULT.txt, BCnBench_DX11_x64_RESULT.txt,
+     BCnBench_DX12_x64_RESULT.txt (and _x32_ / _Report.txt variants).
+   - During 3D Benchmark: keys 1-5 switch RGBA8/BC1/BC3/BC5/BC7,
+     B re-runs the automated sweep, S saves the report, Esc returns.
 
 2. OPENGL / WGL FALLBACK + DDS TEXTURE VERIFICATION:
    - Keep the "textures\\" folder (test_bc1.dds, test_bc3.dds, test_bc5.dds, test_bc7.dds)
@@ -623,7 +626,7 @@ capabilities inside Winlator or Windows.
 
 Recommended Winlator Settings:
 - Graphics Driver : Turnip (Adreno) or VirGL depending on your Android GPU
-- DX Wrapper      : DXVK 2.x (best for DirectX 11 BC5/BC7 games)
+- DX Wrapper      : DXVK 2.x (DX9/DX11) and VKD3D-Proton (DX12)
 - Box64 Preset    : Performance
 `;
 }

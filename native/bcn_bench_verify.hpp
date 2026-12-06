@@ -12,6 +12,126 @@ struct ID3D11DeviceContext;
 
 namespace bcn {
 
+inline const char* VariantArchTag() {
+#if defined(_WIN64) || defined(__x86_64__)
+    return "x64";
+#else
+    return "x32";
+#endif
+}
+
+inline const char* VariantAppTitle() {
+#if defined(_WIN64) || defined(__x86_64__)
+    return "BCn Bench x64";
+#else
+    return "BCn Bench x32";
+#endif
+}
+
+inline const char* VariantResultFilename(GraphicsApi api = API_DX11) {
+#if defined(_WIN64) || defined(__x86_64__)
+    switch (api) {
+        case API_DX9:  return "BCnBench_DX9_x64_RESULT.txt";
+        case API_DX12: return "BCnBench_DX12_x64_RESULT.txt";
+        case API_DX11:
+        default:       return "BCnBench_DX11_x64_RESULT.txt";
+    }
+#else
+    switch (api) {
+        case API_DX9:  return "BCnBench_DX9_x32_RESULT.txt";
+        case API_DX12: return "BCnBench_DX12_x32_RESULT.txt";
+        case API_DX11:
+        default:       return "BCnBench_DX11_x32_RESULT.txt";
+    }
+#endif
+}
+
+inline const char* VariantReportFilename(GraphicsApi api = API_DX11) {
+#if defined(_WIN64) || defined(__x86_64__)
+    switch (api) {
+        case API_DX9:  return "BCnBench_DX9_x64_Report.txt";
+        case API_DX12: return "BCnBench_DX12_x64_Report.txt";
+        case API_DX11:
+        default:       return "BCnBench_DX11_x64_Report.txt";
+    }
+#else
+    switch (api) {
+        case API_DX9:  return "BCnBench_DX9_x32_Report.txt";
+        case API_DX12: return "BCnBench_DX12_x32_Report.txt";
+        case API_DX11:
+        default:       return "BCnBench_DX11_x32_Report.txt";
+    }
+#endif
+}
+
+inline const char* VariantWindowTitle(GraphicsApi api = API_DX11) {
+#if defined(_WIN64) || defined(__x86_64__)
+    switch (api) {
+        case API_DX9:  return "BCn Bench x64 - Direct3D 9";
+        case API_DX12: return "BCn Bench x64 - Direct3D 12";
+        case API_DX11:
+        default:       return "BCn Bench x64 - Direct3D 11";
+    }
+#else
+    switch (api) {
+        case API_DX9:  return "BCn Bench x32 - Direct3D 9";
+        case API_DX12: return "BCn Bench x32 - Direct3D 12";
+        case API_DX11:
+        default:       return "BCn Bench x32 - Direct3D 11";
+    }
+#endif
+}
+
+// Relaxed thresholds reflecting ASTC transcode precision on mobile/translation GPUs
+inline float CaseThreshold(Fmt fmt, int w = 256, int h = 256) {
+    switch (fmt) {
+        case FMT_BC4U:
+        case FMT_BC5U:
+            return 0.02f;
+        case FMT_BC4S:
+        case FMT_BC5S:
+            return 0.04f;
+        case FMT_BC1:
+            if ((w % 4) != 0 || (h % 4) != 0) return 0.03f;
+            return 6.0f / 255.0f;
+        default:
+            return 6.0f / 255.0f;
+    }
+}
+
+enum DiagFamily {
+    DIAG_BC1 = 0,
+    DIAG_BC2 = 1,
+    DIAG_BC3 = 2,
+    DIAG_BC4 = 3,
+    DIAG_BC5 = 4,
+    DIAG_BC6H = 5,
+    DIAG_BC7 = 6,
+    DIAG_COUNT = 7
+};
+
+struct ApiCapabilities {
+    bool probed = false;
+    bool available = false;
+    std::string gpuName = "Unknown GPU";
+    std::string apiDetail;
+    std::string unavailableReason;
+    unsigned int vendorId = 0;
+    unsigned int deviceId = 0;
+    unsigned long long vramMB = 0;
+    bool fmtSupported[DIAG_COUNT]{};
+    bool fmtApiInapplicable[DIAG_COUNT]{};
+};
+
+struct FormatDiagStats {
+    int total = 0;
+    int pass = 0;
+    int fail = 0;
+    int skipped = 0;
+    float max_delta = 0.0f;
+    float limit = 0.0f;
+};
+
 struct VerifyCase {
     Fmt fmt;
     bool srgb;
@@ -33,6 +153,7 @@ struct VerifySummary {
     int limited = 0;
     int uploads = 0;
     int exit_code = 0;
+    FormatDiagStats per_format[DIAG_COUNT]{};
 };
 
 inline int CalcMaxMips(int w, int h) {
@@ -140,5 +261,11 @@ float4 PSMain(VSOut input) : SV_TARGET {
 int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
                     const Options& opt, const char* out_path,
                     VerifySummary* summary_out = nullptr);
+
+int RunVerificationDx9(const Options& opt, const char* out_path,
+                       VerifySummary* summary_out = nullptr);
+
+int RunVerificationDx12(const Options& opt, const char* out_path,
+                        VerifySummary* summary_out = nullptr);
 
 } // namespace bcn

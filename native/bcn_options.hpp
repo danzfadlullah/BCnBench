@@ -1,12 +1,39 @@
-// bcn_options.hpp — Pure CLI option parsing for BCn Bench verification flags
+// bcn_options.hpp — Pure CLI option & graphics API parsing for BCn Bench
 #pragma once
 
+#include <cctype>
 #include <cstring>
 #include <string>
 
 namespace bcn {
 
+enum GraphicsApi {
+    API_DX9  = 0,
+    API_DX11 = 1,
+    API_DX12 = 2,
+    API_COUNT = 3
+};
+
+inline const char* ApiTag(GraphicsApi api) {
+    switch (api) {
+        case API_DX9:  return "DX9";
+        case API_DX11: return "DX11";
+        case API_DX12: return "DX12";
+        default:       return "DX11";
+    }
+}
+
+inline const char* ApiDisplayName(GraphicsApi api) {
+    switch (api) {
+        case API_DX9:  return "Direct3D 9";
+        case API_DX11: return "Direct3D 11";
+        case API_DX12: return "Direct3D 12";
+        default:       return "Direct3D 11";
+    }
+}
+
 struct Options {
+    GraphicsApi api = API_DX11;
     bool quick = false;
     bool full = false;
     bool legacy = false;
@@ -14,6 +41,16 @@ struct Options {
     std::string formats;
     const char* error = nullptr;
 };
+
+inline bool EqualsIgnoreCaseAscii(const char* a, const char* b) {
+    if (!a || !b) return false;
+    while (*a && *b) {
+        if (std::tolower((unsigned char)*a) != std::tolower((unsigned char)*b)) return false;
+        a++;
+        b++;
+    }
+    return *a == '\0' && *b == '\0';
+}
 
 inline Options ParseOptions(int argc, char** argv) {
     Options opt{};
@@ -36,6 +73,18 @@ inline Options ParseOptions(int argc, char** argv) {
             }
             opt.formats = val;
             opt.verify = true;
+        } else if (std::strncmp(arg, "--api=", 6) == 0) {
+            const char* val = arg + 6;
+            if (EqualsIgnoreCaseAscii(val, "dx9") || EqualsIgnoreCaseAscii(val, "d3d9")) {
+                opt.api = API_DX9;
+            } else if (EqualsIgnoreCaseAscii(val, "dx11") || EqualsIgnoreCaseAscii(val, "d3d11")) {
+                opt.api = API_DX11;
+            } else if (EqualsIgnoreCaseAscii(val, "dx12") || EqualsIgnoreCaseAscii(val, "d3d12")) {
+                opt.api = API_DX12;
+            } else {
+                opt.error = "Invalid --api= value (use dx9, dx11, or dx12)";
+                return opt;
+            }
         } else {
             opt.error = "Unknown CLI option";
             return opt;

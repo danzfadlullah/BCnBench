@@ -69,7 +69,7 @@ export const WindowsExportView: React.FC<WindowsExportViewProps> = ({
             BCn Bench Native Windows Executables (.EXE)
           </h1>
           <p className="mt-1 text-sm text-slate-400 max-w-3xl">
-            Download ready-to-run Direct3D 11 (DXVK / WineD3D) launcher executables in both <span className="font-mono text-slate-200">x64</span> and <span className="font-mono text-slate-200">x32</span> variants—inspect GPU BC1–BC7 support and configure test options before running the 3D benchmark inside Winlator.
+            Download unified <span className="font-mono text-slate-200">x64</span> and <span className="font-mono text-slate-200">x32</span> Windows executables with built-in <span className="text-amber-300 font-medium">Direct3D 9, Direct3D 11, and Direct3D 12</span> backends—switch APIs directly inside the Classic Light Launcher (stable on older Windows &amp; Wine) before running BC1–BC7 Verification or the 3D Benchmark.
           </p>
         </div>
 
@@ -155,8 +155,8 @@ export const WindowsExportView: React.FC<WindowsExportViewProps> = ({
 
             <div className="border-t border-white/10 pt-4 text-xs text-slate-400 space-y-1.5">
               <div className="font-semibold text-slate-200">Included in Full ZIP Kit:</div>
-              <div className="font-mono text-[11px] text-amber-300">· BCnBench_x64.exe (64-bit Direct3D 11)</div>
-              <div className="font-mono text-[11px] text-sky-300">· BCnBench_x32.exe (32-bit Direct3D 11)</div>
+              <div className="font-mono text-[11px] text-amber-300">· BCnBench_x64.exe (64-bit DX9 / DX11 / DX12)</div>
+              <div className="font-mono text-[11px] text-sky-300">· BCnBench_x32.exe (32-bit DX9 / DX11 / DX12)</div>
               <div className="font-mono text-[11px]">· BCnBench_GL.bat &amp; BCnBench_GL.cs (OpenGL WGL)</div>
               <div className="font-mono text-[11px]">· native_cpp/BCnBench_DDSProbe.cpp</div>
               <div className="font-mono text-[11px]">· textures/test_bc1.dds, bc3, bc5, bc7.dds</div>
@@ -171,16 +171,16 @@ export const WindowsExportView: React.FC<WindowsExportViewProps> = ({
             </div>
             <ol className="space-y-2.5 text-xs text-slate-400 leading-relaxed list-decimal list-inside">
               <li>
-                Download <span className="font-mono text-amber-300">BCnBench_x64.exe</span> (for standard Box64 containers) or <span className="font-mono text-sky-300">BCnBench_x32.exe</span> (for 32-bit WoW64/Box86 containers) into Android <span className="font-mono text-slate-200">Downloads</span> (Drive <span className="font-mono text-slate-200">D:\</span> in Winlator).
+                Download <span className="font-mono text-amber-300">BCnBench_x64.exe</span> (<span className="text-slate-200">BCn Bench x64</span>) or <span className="font-mono text-sky-300">BCnBench_x32.exe</span> (<span className="text-slate-200">BCn Bench x32</span>) into Android <span className="font-mono text-slate-200">Downloads</span> (Drive <span className="font-mono text-slate-200">D:\</span> in Winlator).
               </li>
               <li>
-                Launch your Winlator container configured with <span className="text-slate-200 font-medium">Turnip + DXVK</span> (or <span className="text-slate-200 font-medium">VirGL + WineD3D</span> for non-Adreno GPUs).
+                Launch your Winlator container with <span className="text-slate-200 font-medium">Turnip + DXVK</span> (for DX9/DX11), <span className="text-slate-200 font-medium">VKD3D-Proton</span> (for DX12), or <span className="text-slate-200 font-medium">WineD3D</span>.
               </li>
               <li>
-                Double-click the executable to open the <span className="text-slate-200 font-medium">Launcher</span>—review your GPU adapter and BC1–BC7 flags, pick resolution and preset, then click <span className="text-amber-300 font-medium">Run Benchmark</span> or <span className="text-sky-300 font-medium">Run Verification</span> (or run with <span className="font-mono text-slate-200">--full</span> / <span className="font-mono text-slate-200">--quick</span> CLI flags).
+                Pick <span className="text-slate-200 font-medium">Direct3D 9</span>, <span className="text-slate-200 font-medium">Direct3D 11</span>, or <span className="text-slate-200 font-medium">Direct3D 12</span> in the <span className="text-slate-200 font-medium">Graphics API</span> dropdown (or pass <span className="font-mono text-slate-200">--api=dx9|dx11|dx12</span>), then click <span className="text-amber-300 font-medium">Run Verification</span> or <span className="text-sky-300 font-medium">Run 3D Benchmark</span>.
               </li>
               <li>
-                Press <span className="font-mono text-slate-200">1–5</span> to switch formats, <span className="font-mono text-slate-200">B</span> to re-run the sweep, and <span className="font-mono text-slate-200">S</span> to export <span className="font-mono text-slate-200">BCnBench_Report.txt</span> (verification writes <span className="font-mono text-slate-200">BCnBench_RESULT.txt</span>).
+                Outputs never overwrite across APIs or architectures: e.g. <span className="font-mono text-amber-300">BCnBench_DX9_x64_RESULT.txt</span>, <span className="font-mono text-amber-300">BCnBench_DX11_x64_RESULT.txt</span>, <span className="font-mono text-amber-300">BCnBench_DX12_x64_RESULT.txt</span> (and <span className="font-mono text-sky-300">_x32_</span> / <span className="font-mono text-slate-200">_Report.txt</span> variants).
               </li>
             </ol>
           </div>

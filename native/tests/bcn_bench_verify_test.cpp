@@ -93,5 +93,47 @@ int main() {
     }
     std::printf("PASS: VerificationCases table & filters\n");
 
+    // 4. Relaxed ASTC transcode thresholds & variant naming
+    {
+        auto nearF = [](float a, float b) { return std::fabs(a - b) < 1e-6f; };
+        assert(nearF(bcn::CaseThreshold(bcn::FMT_BC4U, 256, 256), 0.02f));
+        assert(nearF(bcn::CaseThreshold(bcn::FMT_BC5U, 256, 256), 0.02f));
+        assert(nearF(bcn::CaseThreshold(bcn::FMT_BC4S, 256, 256), 0.04f));
+        assert(nearF(bcn::CaseThreshold(bcn::FMT_BC5S, 256, 256), 0.04f));
+
+        // Block-aligned BC1 keeps baseline 6/255 (~0.0235), all odd non-4px BC1 use 0.03
+        assert(nearF(bcn::CaseThreshold(bcn::FMT_BC1, 256, 256), 6.0f / 255.0f));
+        assert(nearF(bcn::CaseThreshold(bcn::FMT_BC1, 1, 1), 0.03f));
+        assert(nearF(bcn::CaseThreshold(bcn::FMT_BC1, 2, 2), 0.03f));
+        assert(nearF(bcn::CaseThreshold(bcn::FMT_BC1, 7, 3), 0.03f));
+        assert(nearF(bcn::CaseThreshold(bcn::FMT_BC1, 15, 17), 0.03f));
+        assert(nearF(bcn::CaseThreshold(bcn::FMT_BC1, 130, 66), 0.03f));
+        assert(nearF(bcn::CaseThreshold(bcn::FMT_BC7, 256, 256), 6.0f / 255.0f));
+
+        std::string title = bcn::VariantAppTitle();
+        assert(title == "BCn Bench x64" || title == "BCn Bench x32");
+
+        std::string r9   = bcn::VariantResultFilename(bcn::API_DX9);
+        std::string r11  = bcn::VariantResultFilename(bcn::API_DX11);
+        std::string r12  = bcn::VariantResultFilename(bcn::API_DX12);
+        assert(r9 != r11 && r11 != r12 && r9 != r12);
+        assert(r9  == "BCnBench_DX9_x64_RESULT.txt"  || r9  == "BCnBench_DX9_x32_RESULT.txt");
+        assert(r11 == "BCnBench_DX11_x64_RESULT.txt" || r11 == "BCnBench_DX11_x32_RESULT.txt");
+        assert(r12 == "BCnBench_DX12_x64_RESULT.txt" || r12 == "BCnBench_DX12_x32_RESULT.txt");
+
+        std::string rep9  = bcn::VariantReportFilename(bcn::API_DX9);
+        std::string rep11 = bcn::VariantReportFilename(bcn::API_DX11);
+        std::string rep12 = bcn::VariantReportFilename(bcn::API_DX12);
+        assert(rep9 != rep11 && rep11 != rep12 && rep9 != rep12);
+
+        std::string wt9  = bcn::VariantWindowTitle(bcn::API_DX9);
+        std::string wt11 = bcn::VariantWindowTitle(bcn::API_DX11);
+        std::string wt12 = bcn::VariantWindowTitle(bcn::API_DX12);
+        assert(wt9.find("Direct3D 9") != std::string::npos);
+        assert(wt11.find("Direct3D 11") != std::string::npos);
+        assert(wt12.find("Direct3D 12") != std::string::npos);
+    }
+    std::printf("PASS: ASTC thresholds & variant naming\n");
+
     return 0;
 }
