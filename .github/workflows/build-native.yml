@@ -133,3 +133,42 @@ jobs:
               --notes "$NOTES" \
               --target "$SHA" --prerelease
           fi
+
+  virustotal-scan:
+    name: VirusTotal Scan
+    needs: release
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: BCnBench-*
+          merge-multiple: true
+          path: dist
+
+      - name: Scan binaries with VirusTotal
+        env:
+          VIRUSTOTAL_API_KEY: ${{ secrets.VIRUSTOTAL_API_KEY }}
+        run: bash scripts/virustotal-scan.sh dist
+
+      - name: Attach scan report to the release
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ ! -f dist/virustotal-report.md ]; then
+            echo "No scan report (API key not configured), nothing to attach"
+            exit 0
+          fi
+          TAG="build-${{ github.run_number }}"
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body > /tmp/notes.md
+          printf '\n\n' >> /tmp/notes.md
+          cat dist/virustotal-report.md >> /tmp/notes.md
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file /tmp/notes.md
+          gh release upload "$TAG" dist/virustotal-report.md --repo "$GITHUB_REPOSITORY" --clobber
