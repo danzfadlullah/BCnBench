@@ -3,16 +3,19 @@
   <rect width="120" height="120" rx="26" fill="#0F1B2D"/>
   <g transform="translate(7 0)">
     <g fill="#E8EEF4">
-      <rect x="28" y="26" width="14" height="14" rx="3"/>
-      <rect x="46" y="26" width="14" height="14" rx="3"/>
-      <rect x="64" y="26" width="14" height="14" rx="3"/>
-      <rect x="28" y="44" width="14" height="14" rx="3"/>
-      <rect x="28" y="62" width="14" height="14" rx="3"/>
-      <rect x="46" y="62" width="14" height="14" rx="3"/>
-      <rect x="64" y="62" width="14" height="14" rx="3"/>
-      <rect x="28" y="80" width="14" height="14" rx="3"/>
-      <rect x="64" y="80" width="14" height="14" rx="3"/>
+      <rect x="28" y="22" width="14" height="14" rx="3"/>
+      <rect x="46" y="22" width="14" height="14" rx="3"/>
+      <rect x="64" y="22" width="14" height="14" rx="3"/>
+      <rect x="28" y="40" width="14" height="14" rx="3"/>
+      <rect x="28" y="58" width="14" height="14" rx="3"/>
+      <rect x="46" y="58" width="14" height="14" rx="3"/>
+      <rect x="64" y="58" width="14" height="14" rx="3"/>
+      <rect x="28" y="76" width="14" height="14" rx="3"/>
+      <rect x="64" y="76" width="14" height="14" rx="3"/>
+      <rect x="28" y="94" width="14" height="14" rx="3"/>
+      <rect x="46" y="94" width="14" height="14" rx="3"/>
+      <rect x="64" y="94" width="14" height="14" rx="3"/>
     </g>
-    <rect x="64" y="44" width="14" height="14" rx="3" fill="#2DD4BF"/>
+    <rect x="64" y="40" width="14" height="14" rx="3" fill="#2DD4BF"/>
   </g>
 </svg>
