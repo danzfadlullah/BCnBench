@@ -115,6 +115,40 @@ int main() {
         bcn::Options o = bcn::ParseOptions(2, argv);
         assert(o.error != nullptr);
     }
+    {
+        bcn::Options def{};
+        assert(def.scene == bcn::SCENE_CUBE);
+        assert(def.present_interval == 0);
+        assert(std::strcmp(bcn::SceneTag(bcn::SCENE_CUBE), "cube") == 0);
+        assert(std::strcmp(bcn::SceneTag(bcn::SCENE_COURTYARD), "courtyard") == 0);
+
+        char arg0[] = "BCnBench";
+        char arg1[] = "--scene=courtyard";
+        char arg2[] = "--vsync=1";
+        char* argv[] = { arg0, arg1, arg2 };
+        bcn::Options o = bcn::ParseOptions(3, argv);
+        assert(o.error == nullptr && o.scene == bcn::SCENE_COURTYARD && o.present_interval == 1);
+
+        char arg3[] = "--present-interval=0";
+        char arg4[] = "--scene=cube";
+        char* argv2[] = { arg0, arg3, arg4 };
+        bcn::Options o2 = bcn::ParseOptions(3, argv2);
+        assert(o2.error == nullptr && o2.scene == bcn::SCENE_CUBE && o2.present_interval == 0);
+    }
+    {
+        char arg0[] = "BCnBench";
+        char arg1[] = "--scene=dungeon";
+        char* argv[] = { arg0, arg1 };
+        bcn::Options o = bcn::ParseOptions(2, argv);
+        assert(o.error != nullptr);
+    }
+    {
+        char arg0[] = "BCnBench";
+        char arg1[] = "--present-interval=2";
+        char* argv[] = { arg0, arg1 };
+        bcn::Options o = bcn::ParseOptions(2, argv);
+        assert(o.error != nullptr);
+    }
     std::printf("PASS: bcn_options_test\n");
     return 0;
 }

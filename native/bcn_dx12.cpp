@@ -64,6 +64,7 @@ static bool CheckDx12Format(ID3D12Device* dev, DXGI_FORMAT fmt, UINT* outSup1 = 
 
 static bool CreateDx12DeviceAndAdapter(const Dx12Loader& ldr, IDXGIFactory4** outFac,
                                        ID3D12Device** outDev, std::string* gpuName,
+                                       std::string* outDriverVer,
                                        unsigned int* vendorId, unsigned int* deviceId,
                                        unsigned long long* vramMB, D3D_FEATURE_LEVEL* outMaxFl) {
     IDXGIFactory4* fac4 = nullptr;
@@ -103,6 +104,18 @@ static bool CreateDx12DeviceAndAdapter(const Dx12Loader& ldr, IDXGIFactory4** ou
             char buf[128];
             WideCharToMultiByte(CP_UTF8, 0, chosenDesc.Description, -1, buf, sizeof(buf), nullptr, nullptr);
             *gpuName = buf;
+        }
+        if (outDriverVer) {
+            LARGE_INTEGER umdVer{};
+            if (SUCCEEDED(chosen->CheckInterfaceSupport(__uuidof(IDXGIDevice), &umdVer))) {
+                char dv[64];
+                std::snprintf(dv, sizeof(dv), "%u.%u.%u.%u",
+                              (unsigned)HIWORD(umdVer.HighPart),
+                              (unsigned)LOWORD(umdVer.HighPart),
+                              (unsigned)HIWORD(umdVer.LowPart),
+                              (unsigned)LOWORD(umdVer.LowPart));
+                *outDriverVer = dv;
+            }
         }
         if (vendorId) *vendorId = chosenDesc.VendorId;
         if (deviceId) *deviceId = chosenDesc.DeviceId;
@@ -157,7 +170,7 @@ void ProbeCapabilitiesDx12(ApiCapabilities* out) {
 
     ID3D12Device* dev = nullptr;
     D3D_FEATURE_LEVEL maxFl = D3D_FEATURE_LEVEL_11_0;
-    if (!CreateDx12DeviceAndAdapter(ldr, nullptr, &dev, &out->gpuName,
+    if (!CreateDx12DeviceAndAdapter(ldr, nullptr, &dev, &out->gpuName, &out->driverVersion,
                                     &out->vendorId, &out->deviceId, &out->vramMB, &maxFl)) {
         out->available = false;
         out->unavailableReason = "D3D12CreateDevice failed (no DX12 / VKD3D adapter)";
@@ -194,17 +207,20 @@ void ProbeCapabilitiesDx12(ApiCapabilities* out) {
     };
 
     std::string rep;
-    char hdrBuf[512];
+    char hdrBuf[640];
     std::snprintf(hdrBuf, sizeof(hdrBuf),
         "=== %s Hardware Capability Dump ===\r\n"
         "API        : %s\r\n"
         "Adapter    : %s\r\n"
+        "Driver Ver : %s\r\n"
         "Vendor/Dev : 0x%04X / 0x%04X\r\n"
         "VRAM       : %llu MB\r\n"
         "RT Support : R32G32B32A32F=%s | R16G16B16A16F=%s | R8G8B8A8=%s\r\n\r\n"
         "DXGI Format    | Support1   | Flags\r\n"
         "---------------+------------+-------------------------------\r\n",
-        VariantAppTitle(), det, out->gpuName.c_str(), out->vendorId, out->deviceId, out->vramMB,
+        VariantAppTitle(), det, out->gpuName.c_str(),
+        out->driverVersion.empty() ? "Unknown" : out->driverVersion.c_str(),
+        out->vendorId, out->deviceId, out->vramMB,
         rtSup(DXGI_FORMAT_R32G32B32A32_FLOAT) ? "YES" : "NO",
         rtSup(DXGI_FORMAT_R16G16B16A16_FLOAT) ? "YES" : "NO",
         rtSup(DXGI_FORMAT_R8G8B8A8_UNORM) ? "YES" : "NO");
@@ -1164,6 +1180,9 @@ int RunVerificationDx12(const Options& opt, const char* out_path, VerifySummary*
                         Delta d = ComputeDelta(gpuRgba.data(), vc.w, vc.h, vc.w * 4, ref, chans, SNORM_NONE);
                         float sliceDelta = Dx12MaxDeltaAcrossChannels(d, chans);
                         worstDelta = std::max(worstDelta, sliceDelta);
+                        if (z == 0) {
+                            appendNote(FormatRgbaChecksumToken(ComputeRgbaChecksum(gpuRgba.data(), vc.w, vc.h, false)));
+                        }
                         if (sliceDelta > row.limit) {
                             maybeDumpRowPng(gpuRgba.data(), ref, vc.w, vc.h, false, ref.snorm);
                         }
@@ -1268,6 +1287,10 @@ int RunVerificationDx12(const Options& opt, const char* out_path, VerifySummary*
                         }
 
                         if (extraReason.empty()) {
+                            if (layer == 0 && m == 0) {
+                                appendNote(FormatRgbaChecksumToken(ComputeRgbaChecksum(
+                                    gpuRgba.data(), mw, mh, ref.snorm && snMode == SNORM_NONE)));
+                            }
                             Delta d = ComputeDelta(gpuRgba.data(), mw, mh, mw * 4, ref, chans, snMode);
                             float mipDelta = Dx12MaxDeltaAcrossChannels(d, chans);
                             worstDelta = std::max(worstDelta, mipDelta);
@@ -1369,6 +1392,7 @@ int RunVerificationDx12(const Options& opt, const char* out_path, VerifySummary*
                     Dx12ComputeRawRange(gpuRgba.data(), 64, 64, ChannelsRGB(), &r.raw_min, &r.raw_max);
                     Delta d = ComputeDelta(gpuRgba.data(), 64, 64, 64 * 4, ref, ChannelsRGB(), SNORM_NONE);
                     r.max_delta = Dx12MaxDeltaAcrossChannels(d, ChannelsRGB());
+                    r.note += std::string(",") + FormatRgbaChecksumToken(ComputeRgbaChecksum(gpuRgba.data(), 64, 64, false));
                     if (opt.dump_png && r.max_delta > r.limit) {
                         CreateDirectoryA("BCnBench_Dumps", nullptr);
                         std::string prefix = WriteFailPngPair(
@@ -1429,12 +1453,13 @@ int RunVerificationDx12(const Options& opt, const char* out_path, VerifySummary*
                         Delta d = ComputeDelta(gpuU.data(), 64, 64, 64 * 4, ref, ChannelsRGB(), SNORM_NONE);
                         r.max_delta = Dx12MaxDeltaAcrossChannels(d, ChannelsRGB());
                         unormOk = (r.max_delta <= r.limit);
+                        dumpNote = std::string(",") + FormatRgbaChecksumToken(ComputeRgbaChecksum(gpuU.data(), 64, 64, false));
                         if (!unormOk && opt.dump_png) {
                             CreateDirectoryA("BCnBench_Dumps", nullptr);
                             std::string prefix = WriteFailPngPair(
                                 "dx12", VariantArchTag(), r.case_name,
                                 gpuU.data(), ref.rgba.data(), 64, 64, false, false);
-                            if (!prefix.empty()) dumpNote = std::string(",dump=") + prefix;
+                            if (!prefix.empty()) dumpNote += std::string(",dump=") + prefix;
                         }
                     }
                     srgbOk = rt.RenderAndReadback(tex, sdS, 0u, 0u, 0.0f, 64, 64, selectedRtFmt, true, &gpuS);
@@ -1509,12 +1534,15 @@ int RunVerificationDx12(const Options& opt, const char* out_path, VerifySummary*
             r.max_delta = (uOk && sOk) ? dS : 1.0f;
             if (!uOk || !sOk) r.reason = "readback_failed";
             std::string dumpNote;
-            if (opt.dump_png && uOk && sOk && r.max_delta > r.limit && !lastGpuSrgb.empty()) {
-                CreateDirectoryA("BCnBench_Dumps", nullptr);
-                std::string prefix = WriteFailPngPair(
-                    "dx12", VariantArchTag(), r.case_name,
-                    lastGpuSrgb.data(), linRef.rgba.data(), 64, 64, false, false);
-                if (!prefix.empty()) dumpNote = std::string(",dump=") + prefix;
+            if (uOk && sOk && !lastGpuSrgb.empty()) {
+                dumpNote = std::string(",") + FormatRgbaChecksumToken(ComputeRgbaChecksum(lastGpuSrgb.data(), 64, 64, false));
+                if (opt.dump_png && r.max_delta > r.limit) {
+                    CreateDirectoryA("BCnBench_Dumps", nullptr);
+                    std::string prefix = WriteFailPngPair(
+                        "dx12", VariantArchTag(), r.case_name,
+                        lastGpuSrgb.data(), linRef.rgba.data(), 64, 64, false, false);
+                    if (!prefix.empty()) dumpNote += std::string(",dump=") + prefix;
+                }
             }
             char nbuf[256];
             std::snprintf(nbuf, sizeof(nbuf), "unorm_delta=%.4f,srgb_delta=%.4f%s", dU, dS, dumpNote.c_str());
@@ -1577,12 +1605,13 @@ int RunVerificationDx12(const Options& opt, const char* out_path, VerifySummary*
                         Dx12ComputeRawRange(gpuRgba.data(), 1024, 1024, ChannelsRGBA(), &r.raw_min, &r.raw_max);
                         Delta d = ComputeDelta(gpuRgba.data(), 1024, 1024, 1024 * 4, ref, ChannelsRGBA(), SNORM_NONE);
                         r.max_delta = Dx12MaxDeltaAcrossChannels(d, ChannelsRGBA());
+                        dumpNote = std::string(",") + FormatRgbaChecksumToken(ComputeRgbaChecksum(gpuRgba.data(), 1024, 1024, false));
                         if (opt.dump_png && r.max_delta > r.limit) {
                             CreateDirectoryA("BCnBench_Dumps", nullptr);
                             std::string prefix = WriteFailPngPair(
                                 "dx12", VariantArchTag(), r.case_name,
                                 gpuRgba.data(), ref.rgba.data(), 1024, 1024, false, false);
-                            if (!prefix.empty()) dumpNote = std::string(",dump=") + prefix;
+                            if (!prefix.empty()) dumpNote += std::string(",dump=") + prefix;
                         }
                     } else {
                         r.reason = "readback_failed"; r.max_delta = 1.0f;
@@ -1647,12 +1676,13 @@ int RunVerificationDx12(const Options& opt, const char* out_path, VerifySummary*
                         Dx12ComputeRawRange(gpuRgba.data(), 64, 64, ChannelsRGB(), &r.raw_min, &r.raw_max);
                         Delta d = ComputeDelta(gpuRgba.data(), 64, 64, 64 * 4, ref, ChannelsRGB(), SNORM_NONE);
                         r.max_delta = Dx12MaxDeltaAcrossChannels(d, ChannelsRGB());
+                        r.note = FormatRgbaChecksumToken(ComputeRgbaChecksum(gpuRgba.data(), 64, 64, false));
                         if (opt.dump_png && r.max_delta > r.limit) {
                             CreateDirectoryA("BCnBench_Dumps", nullptr);
                             std::string prefix = WriteFailPngPair(
                                 "dx12", VariantArchTag(), r.case_name,
                                 gpuRgba.data(), ref.rgba.data(), 64, 64, false, false);
-                            if (!prefix.empty()) r.note = std::string("dump=") + prefix;
+                            if (!prefix.empty()) r.note += std::string(",dump=") + prefix;
                         }
                     } else {
                         r.reason = "readback_failed"; r.max_delta = 1.0f;
@@ -1837,7 +1867,172 @@ struct Dx12FrameCB {
     float lightDirMode[4];
 };
 
+static const char* kDx12CourtyardShadowHlsl = R"(
+cbuffer ShadowObjCB : register(b1) {
+    float4x4 mvp;
+    float4x4 model;
+    float4x4 lightMvp;
+    float4 matParam;
+    float4 tintEmissive;
+};
+
+float4 ShadowVSMain(float3 pos : POSITION) : SV_POSITION {
+    return mul(float4(pos, 1.0f), lightMvp);
+}
+)";
+
+static const char* kDx12CourtyardHlsl = R"(
+cbuffer SceneCB : register(b0) {
+    float4 camPosFog;
+    float4 sunDir;
+    float4 sunCol;
+    float4 pt0Pos;
+    float4 pt0Col;
+    float4 pt1Pos;
+    float4 pt1Col;
+    float4 fogCol;
+};
+
+cbuffer ObjCB : register(b1) {
+    float4x4 mvp;
+    float4x4 model;
+    float4x4 lightMvp;
+    float4 matParam;     // x = roughness, y = metallic, z = shadowSize, w = shadowEnabled
+    float4 tintEmissive; // xyz = tint, w = emissive
+};
+
+Texture2D texDiffuse : register(t0);
+Texture2D texNormal  : register(t1);
+Texture2D<float> texShadow : register(t2);
+SamplerState sampLinear : register(s0);
+SamplerState sampPoint  : register(s1);
+
+struct VSIn {
+    float3 pos : POSITION;
+    float3 norm : NORMAL;
+    float3 tan : TANGENT;
+    float2 uv : TEXCOORD0;
+};
+
+struct PSIn {
+    float4 svPos    : SV_POSITION;
+    float3 worldPos : TEXCOORD0;
+    float3 worldN   : TEXCOORD1;
+    float3 worldT   : TEXCOORD2;
+    float3 worldB   : TEXCOORD3;
+    float4 lightPos : TEXCOORD4;
+    float2 uv       : TEXCOORD5;
+};
+
+PSIn VSMain(VSIn input) {
+    PSIn o;
+    o.svPos = mul(float4(input.pos, 1.0f), mvp);
+    o.worldPos = mul(float4(input.pos, 1.0f), model).xyz;
+    o.worldN = normalize(mul(input.norm, (float3x3)model));
+    o.worldT = normalize(mul(input.tan, (float3x3)model));
+    o.worldB = cross(o.worldN, o.worldT);
+    o.lightPos = mul(float4(input.pos, 1.0f), lightMvp);
+    o.uv = input.uv;
+    return o;
+}
+
+float EvalPcfShadow(float4 lp, float ndotl) {
+    if (matParam.w < 0.5f) return 1.0f;
+    float3 ndc = lp.xyz / max(1e-4f, lp.w);
+    float2 suv = float2(ndc.x * 0.5f + 0.5f, -ndc.y * 0.5f + 0.5f);
+    if (suv.x < 0.0f || suv.x > 1.0f || suv.y < 0.0f || suv.y > 1.0f || ndc.z > 1.0f) return 1.0f;
+    float bias = max(0.0015f, 0.005f * (1.0f - ndotl));
+    float dRef = ndc.z - bias;
+    float o = 1.25f / max(256.0f, matParam.z);
+    float s0 = (texShadow.SampleLevel(sampPoint, suv + float2(-o, -o), 0).r >= dRef) ? 1.0f : 0.0f;
+    float s1 = (texShadow.SampleLevel(sampPoint, suv + float2( o, -o), 0).r >= dRef) ? 1.0f : 0.0f;
+    float s2 = (texShadow.SampleLevel(sampPoint, suv + float2(-o,  o), 0).r >= dRef) ? 1.0f : 0.0f;
+    float s3 = (texShadow.SampleLevel(sampPoint, suv + float2( o,  o), 0).r >= dRef) ? 1.0f : 0.0f;
+    return 0.25f * (s0 + s1 + s2 + s3);
+}
+
+float4 PSMain(PSIn input) : SV_TARGET {
+    float3 albedo = texDiffuse.Sample(sampLinear, input.uv).rgb * tintEmissive.xyz;
+    float2 nXY = texNormal.Sample(sampLinear, input.uv).xy * 2.0f - 1.0f;
+    float nZ = sqrt(saturate(1.0f - dot(nXY, nXY)));
+    float3 N = normalize(input.worldT * nXY.x + input.worldB * nXY.y + input.worldN * nZ);
+    float3 V = normalize(camPosFog.xyz - input.worldPos);
+
+    float rough = clamp(matParam.x, 0.12f, 0.96f);
+    float metal = matParam.y;
+    float shininess = lerp(72.0f, 8.0f, rough);
+    float3 diffCol = albedo * (1.0f - 0.85f * metal);
+    float3 specCol = lerp(float3(0.04f, 0.04f, 0.04f), albedo, metal);
+
+    float3 Ls = normalize(sunDir.xyz);
+    float ndotlS = saturate(dot(N, Ls));
+    float shadow = EvalPcfShadow(input.lightPos, ndotlS);
+    float3 Hs = normalize(Ls + V);
+    float specS = pow(saturate(dot(N, Hs)), shininess) * lerp(0.85f, 0.12f, rough);
+    float3 lit = (diffCol * ndotlS + specCol * specS) * sunCol.rgb * shadow;
+
+    float3 d0 = pt0Pos.xyz - input.worldPos;
+    float att0 = 1.0f / (1.0f + 0.18f * dot(d0, d0));
+    float3 L0 = normalize(d0);
+    float ndl0 = saturate(dot(N, L0));
+    float3 H0 = normalize(L0 + V);
+    float sp0 = pow(saturate(dot(N, H0)), shininess) * lerp(0.7f, 0.1f, rough);
+    lit += (diffCol * ndl0 + specCol * sp0) * pt0Col.rgb * att0;
+
+    float3 d1 = pt1Pos.xyz - input.worldPos;
+    float att1 = 1.0f / (1.0f + 0.22f * dot(d1, d1));
+    float3 L1 = normalize(d1);
+    float ndl1 = saturate(dot(N, L1));
+    float3 H1 = normalize(L1 + V);
+    float sp1 = pow(saturate(dot(N, H1)), shininess) * lerp(0.7f, 0.1f, rough);
+    lit += (diffCol * ndl1 + specCol * sp1) * pt1Col.rgb * att1;
+
+    float hemi = 0.5f + 0.5f * N.y;
+    lit += diffCol * lerp(float3(0.06f, 0.07f, 0.10f), float3(0.18f, 0.20f, 0.25f), hemi);
+
+    float emis = tintEmissive.w;
+    float runeGlow = saturate((albedo.b - albedo.r) * 1.8f) * emis;
+    lit += albedo * (runeGlow * 1.45f + max(0.0f, emis - 0.9f) * 0.5f);
+
+    float dist = length(camPosFog.xyz - input.worldPos);
+    float fogT = 1.0f - exp(-pow(dist * camPosFog.w, 1.4f));
+    lit = lerp(lit, fogCol.rgb, saturate(fogT));
+    return float4(saturate(lit), 1.0f);
+}
+)";
+
+struct Dx12SceneCBData {
+    float camPosFog[4];
+    float sunDir[4];
+    float sunCol[4];
+    float pt0Pos[4];
+    float pt0Col[4];
+    float pt1Pos[4];
+    float pt1Col[4];
+    float fogCol[4];
+};
+
+struct Dx12ObjCBData {
+    float mvp[16];
+    float model[16];
+    float lightMvp[16];
+    float matParam[4];
+    float tintEmissive[4];
+};
+
+// Local IDXGIFactory5 ABI wrapper for tearing probe without requiring dxgi1_5.h in older MinGW
+struct BcnIDXGIFactory5 : public IDXGIFactory4 {
+    virtual HRESULT STDMETHODCALLTYPE CheckFeatureSupport(
+        UINT Feature, void* pFeatureSupportData, UINT FeatureSupportDataSize) = 0;
+};
+static const GUID kIidIDXGIFactory5 = { 0x7632e1f5u, 0xee65u, 0x4dcau, { 0x87u, 0xfdu, 0x84u, 0xcdu, 0x75u, 0xf8u, 0x83u, 0x8du } };
+static constexpr UINT kDxgiFlagAllowTearing = 2048u;
+static constexpr UINT kDxgiPresentAllowTearing = 0x00000200u;
+
 static constexpr int kDx12BackBuffers = 2;
+static constexpr int kDx12ShadowSize = 1024;
+static constexpr int kDx12MaxObjPerFrame = 96;
+static constexpr int kDx12ShadowSrvSlot = MAT_COUNT * MODE_INTERACTIVE_COUNT * 2; // slot 40
 
 struct Dx12BenchImpl {
     IDXGIFactory4* fac = nullptr;
@@ -1848,17 +2043,22 @@ struct Dx12BenchImpl {
     ID3D12DescriptorHeap* dsvHeap = nullptr;
     ID3D12DescriptorHeap* srvHeap = nullptr;
     UINT rtvInc = 0;
+    UINT dsvInc = 0;
     UINT srvInc = 0;
     ID3D12Resource* backBufs[kDx12BackBuffers]{};
     ID3D12Resource* depthBuf = nullptr;
+    ID3D12Resource* shadowBuf = nullptr;
     ID3D12CommandAllocator* allocs[kDx12BackBuffers]{};
     ID3D12GraphicsCommandList* cl = nullptr;
     ID3D12RootSignature* rootSig = nullptr;
     ID3D12PipelineState* pso = nullptr;
+    ID3D12PipelineState* shadowPso = nullptr;
     ID3D12Resource* vb = nullptr;
     ID3D12Resource* ib = nullptr;
     ID3D12Resource* cbBuf = nullptr;
+    ID3D12Resource* objCbBuf = nullptr;
     uint8_t* cbMapped = nullptr;
+    uint8_t* objCbMapped = nullptr;
     D3D12_VERTEX_BUFFER_VIEW vbv{};
     D3D12_INDEX_BUFFER_VIEW ibv{};
 
@@ -1867,9 +2067,30 @@ struct Dx12BenchImpl {
     UINT64 fenceVals[kDx12BackBuffers]{};
     UINT64 nextFenceVal = 1;
 
+    // Classic Cube textures
     ID3D12Resource* texs[MODE_INTERACTIVE_COUNT]{};
     DXGI_FORMAT texFmts[MODE_INTERACTIVE_COUNT]{};
     size_t vram[MODE_INTERACTIVE_COUNT]{};
+
+    // Temple Courtyard textures (4 materials x 5 modes)
+    ID3D12Resource* ctDiff[MAT_COUNT][MODE_INTERACTIVE_COUNT]{};
+    ID3D12Resource* ctNorm[MAT_COUNT][MODE_INTERACTIVE_COUNT]{};
+    DXGI_FORMAT ctDiffFmts[MAT_COUNT][MODE_INTERACTIVE_COUNT]{};
+    DXGI_FORMAT ctNormFmts[MAT_COUNT][MODE_INTERACTIVE_COUNT]{};
+    size_t ctDiffVram[MODE_INTERACTIVE_COUNT]{};
+    size_t ctNormVram[MODE_INTERACTIVE_COUNT]{};
+
+    CourtyardMeshBundle courtyardMesh;
+    std::vector<SceneDrawBatch> courtyardDraws;
+    CourtyardLights courtyardLights{};
+
+    BenchScene scene = SCENE_CUBE;
+    int presentInterval = 0;
+    bool allowTearing = false;
+    uint32_t texSeed = kDefaultTexSeed;
+    std::string shaderModelLabel = "SM5.0";
+    int drawCallsPerFrame = 1;
+    int triangleCount = 12;
 
     int width = 1;
     int height = 1;
@@ -1915,7 +2136,182 @@ struct Dx12BenchImpl {
     }
 };
 
-bool Dx12BenchContext::Init(HWND renderHwnd, int w, int h, TexPreset preset, int resolution,
+static void RecordDx12CubeCommands(Dx12BenchImpl* m, UINT cbSlot, float angle, TexMode activeMode,
+                                   ID3D12Resource* targetRt, D3D12_RESOURCE_STATES startState, D3D12_RESOURCE_STATES endState,
+                                   D3D12_CPU_DESCRIPTOR_HANDLE rtvH, D3D12_CPU_DESCRIPTOR_HANDLE dsvH) {
+    float rx[16], ry[16], model[16], view[16], proj[16], mv[16], mvp[16];
+    MatRotX(0.42f, rx);
+    MatRotY(angle, ry);
+    MatMul(ry, rx, model);
+    MatTrans(0.0f, 0.0f, 3.6f, view);
+    MatPerspLH(0.85f, (float)m->width / (float)std::max(1, m->height), 0.1f, 100.0f, proj);
+    MatMul(model, view, mv);
+    MatMul(mv, proj, mvp);
+
+    Dx12FrameCB cb{};
+    MatTranspose(mvp, cb.mvp);
+    MatTranspose(model, cb.model);
+    cb.lightDirMode[0] = 0.6f; cb.lightDirMode[1] = 0.8f; cb.lightDirMode[2] = -0.6f;
+    cb.lightDirMode[3] = (activeMode == MODE_BC5) ? 1.0f : 0.0f;
+    std::memcpy(m->cbMapped + cbSlot * 256u, &cb, sizeof(cb));
+
+    D3D12_VIEWPORT vp{ 0.0f, 0.0f, (float)m->width, (float)m->height, 0.0f, 1.0f };
+    D3D12_RECT sc{ 0, 0, m->width, m->height };
+    m->cl->RSSetViewports(1, &vp);
+    m->cl->RSSetScissorRects(1, &sc);
+
+    if (startState != D3D12_RESOURCE_STATE_RENDER_TARGET) {
+        AddTransitionBarrier(m->cl, targetRt, startState, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    }
+
+    m->cl->OMSetRenderTargets(1, &rtvH, FALSE, &dsvH);
+    const float clearCol[4] = { 0.043f, 0.055f, 0.078f, 1.0f };
+    m->cl->ClearRenderTargetView(rtvH, clearCol, 0, nullptr);
+    m->cl->ClearDepthStencilView(dsvH, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+
+    m->cl->SetGraphicsRootSignature(m->rootSig);
+    ID3D12DescriptorHeap* heaps[] = { m->srvHeap };
+    m->cl->SetDescriptorHeaps(1, heaps);
+    m->cl->SetGraphicsRootConstantBufferView(0, m->cbBuf->GetGPUVirtualAddress() + (UINT64)cbSlot * 256u);
+
+    int slotIdx = (activeMode >= 0 && activeMode < MODE_INTERACTIVE_COUNT) ? (int)activeMode : 0;
+    D3D12_GPU_DESCRIPTOR_HANDLE srvGpu = m->srvHeap->GetGPUDescriptorHandleForHeapStart();
+    srvGpu.ptr += (UINT64)(slotIdx * 2) * m->srvInc;
+    m->cl->SetGraphicsRootDescriptorTable(1, srvGpu);
+
+    m->cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    m->cl->IASetVertexBuffers(0, 1, &m->vbv);
+    m->cl->IASetIndexBuffer(&m->ibv);
+    m->cl->DrawIndexedInstanced(36, 1, 0, 0, 0);
+
+    if (endState != D3D12_RESOURCE_STATE_RENDER_TARGET) {
+        AddTransitionBarrier(m->cl, targetRt, D3D12_RESOURCE_STATE_RENDER_TARGET, endState);
+    }
+}
+
+static void RecordDx12CourtyardCommands(Dx12BenchImpl* m, UINT frameSlot, float sceneTimeSec, TexMode activeMode,
+                                        ID3D12Resource* targetRt, D3D12_RESOURCE_STATES startState, D3D12_RESOURCE_STATES endState,
+                                        D3D12_CPU_DESCRIPTOR_HANDLE rtvH, D3D12_CPU_DESCRIPTOR_HANDLE dsvH) {
+    BuildCourtyardDrawList(m->courtyardMesh, sceneTimeSec, m->courtyardDraws, m->courtyardLights);
+
+    float eye[3], tgt[3], up[3];
+    EvaluateCourtyardCamera(sceneTimeSec, eye, tgt, up);
+
+    float view[16], proj[16], vpMat[16];
+    MatLookAtLH({ eye[0], eye[1], eye[2] }, { tgt[0], tgt[1], tgt[2] }, { up[0], up[1], up[2] }, view);
+    MatPerspLH(0.82f, (float)m->width / (float)std::max(1, m->height), 0.15f, 90.0f, proj);
+    MatMul(view, proj, vpMat);
+
+    Vec3 sunDir = V3Norm({ m->courtyardLights.sunDir[0], m->courtyardLights.sunDir[1], m->courtyardLights.sunDir[2] });
+    Vec3 lightEye = V3Scale(sunDir, 20.0f);
+    float lightView[16], lightProj[16], lightVP[16];
+    MatLookAtLH(lightEye, { 0.0f, 1.0f, 0.0f }, { 0.0f, 1.0f, 0.0f }, lightView);
+    MatOrthoLH(22.0f, 22.0f, 1.0f, 45.0f, lightProj);
+    MatMul(lightView, lightProj, lightVP);
+
+    Dx12SceneCBData scb{};
+    scb.camPosFog[0] = eye[0]; scb.camPosFog[1] = eye[1]; scb.camPosFog[2] = eye[2]; scb.camPosFog[3] = m->courtyardLights.fogDensity;
+    scb.sunDir[0] = m->courtyardLights.sunDir[0]; scb.sunDir[1] = m->courtyardLights.sunDir[1]; scb.sunDir[2] = m->courtyardLights.sunDir[2];
+    scb.sunCol[0] = m->courtyardLights.sunColor[0]; scb.sunCol[1] = m->courtyardLights.sunColor[1]; scb.sunCol[2] = m->courtyardLights.sunColor[2];
+    scb.pt0Pos[0] = m->courtyardLights.pt0Pos[0]; scb.pt0Pos[1] = m->courtyardLights.pt0Pos[1]; scb.pt0Pos[2] = m->courtyardLights.pt0Pos[2];
+    scb.pt0Col[0] = m->courtyardLights.pt0Color[0]; scb.pt0Col[1] = m->courtyardLights.pt0Color[1]; scb.pt0Col[2] = m->courtyardLights.pt0Color[2];
+    scb.pt1Pos[0] = m->courtyardLights.pt1Pos[0]; scb.pt1Pos[1] = m->courtyardLights.pt1Pos[1]; scb.pt1Pos[2] = m->courtyardLights.pt1Pos[2];
+    scb.pt1Col[0] = m->courtyardLights.pt1Color[0]; scb.pt1Col[1] = m->courtyardLights.pt1Color[1]; scb.pt1Col[2] = m->courtyardLights.pt1Color[2];
+    scb.fogCol[0] = m->courtyardLights.fogColor[0]; scb.fogCol[1] = m->courtyardLights.fogColor[1]; scb.fogCol[2] = m->courtyardLights.fogColor[2];
+    std::memcpy(m->cbMapped + frameSlot * 256u, &scb, sizeof(scb));
+
+    const size_t drawCnt = std::min(m->courtyardDraws.size(), (size_t)kDx12MaxObjPerFrame);
+    const D3D12_GPU_VIRTUAL_ADDRESS objBaseGpu = m->objCbBuf->GetGPUVirtualAddress() + (UINT64)(frameSlot * kDx12MaxObjPerFrame) * 256u;
+    uint8_t* objBaseCpu = m->objCbMapped + (size_t)(frameSlot * kDx12MaxObjPerFrame) * 256u;
+    const bool hasShadow = (m->shadowBuf != nullptr && m->shadowPso != nullptr);
+
+    for (size_t i = 0; i < drawCnt; i++) {
+        const auto& d = m->courtyardDraws[i];
+        float mvp[16], lmvp[16];
+        MatMul(d.model, vpMat, mvp);
+        MatMul(d.model, lightVP, lmvp);
+        Dx12ObjCBData ocb{};
+        MatTranspose(mvp, ocb.mvp);
+        MatTranspose(d.model, ocb.model);
+        MatTranspose(lmvp, ocb.lightMvp);
+        ocb.matParam[0] = d.roughness;
+        ocb.matParam[1] = d.metallic;
+        ocb.matParam[2] = (float)kDx12ShadowSize;
+        ocb.matParam[3] = hasShadow ? 1.0f : 0.0f;
+        ocb.tintEmissive[0] = d.tint[0];
+        ocb.tintEmissive[1] = d.tint[1];
+        ocb.tintEmissive[2] = d.tint[2];
+        ocb.tintEmissive[3] = d.emissive;
+        std::memcpy(objBaseCpu + i * 256u, &ocb, sizeof(ocb));
+    }
+
+    m->cl->SetGraphicsRootSignature(m->rootSig);
+    ID3D12DescriptorHeap* heaps[] = { m->srvHeap };
+    m->cl->SetDescriptorHeaps(1, heaps);
+    m->cl->SetGraphicsRootConstantBufferView(0, m->cbBuf->GetGPUVirtualAddress() + (UINT64)frameSlot * 256u);
+    m->cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    m->cl->IASetVertexBuffers(0, 1, &m->vbv);
+    m->cl->IASetIndexBuffer(&m->ibv);
+
+    // 1. Shadow Depth Pass
+    if (hasShadow) {
+        AddTransitionBarrier(m->cl, m->shadowBuf, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        D3D12_CPU_DESCRIPTOR_HANDLE shDsv = m->dsvHeap->GetCPUDescriptorHandleForHeapStart();
+        shDsv.ptr += m->dsvInc;
+        D3D12_VIEWPORT svp{ 0.0f, 0.0f, (float)kDx12ShadowSize, (float)kDx12ShadowSize, 0.0f, 1.0f };
+        D3D12_RECT ssc{ 0, 0, kDx12ShadowSize, kDx12ShadowSize };
+        m->cl->SetPipelineState(m->shadowPso);
+        m->cl->RSSetViewports(1, &svp);
+        m->cl->RSSetScissorRects(1, &ssc);
+        m->cl->OMSetRenderTargets(0, nullptr, FALSE, &shDsv);
+        m->cl->ClearDepthStencilView(shDsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+
+        for (size_t i = 0; i < drawCnt; i++) {
+            const auto& d = m->courtyardDraws[i];
+            if (!d.castShadow) continue;
+            m->cl->SetGraphicsRootConstantBufferView(1, objBaseGpu + (UINT64)i * 256u);
+            m->cl->DrawIndexedInstanced(d.indexCount, 1, d.indexOffset, 0, 0);
+        }
+        AddTransitionBarrier(m->cl, m->shadowBuf, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    }
+
+    // 2. Main Forward Pass
+    m->cl->SetPipelineState(m->pso);
+    D3D12_VIEWPORT vp{ 0.0f, 0.0f, (float)m->width, (float)m->height, 0.0f, 1.0f };
+    D3D12_RECT sc{ 0, 0, m->width, m->height };
+    m->cl->RSSetViewports(1, &vp);
+    m->cl->RSSetScissorRects(1, &sc);
+
+    if (startState != D3D12_RESOURCE_STATE_RENDER_TARGET) {
+        AddTransitionBarrier(m->cl, targetRt, startState, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    }
+    m->cl->OMSetRenderTargets(1, &rtvH, FALSE, &dsvH);
+    const float clearCol[4] = { 0.043f, 0.055f, 0.078f, 1.0f };
+    m->cl->ClearRenderTargetView(rtvH, clearCol, 0, nullptr);
+    m->cl->ClearDepthStencilView(dsvH, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+
+    D3D12_GPU_DESCRIPTOR_HANDLE shSrv = m->srvHeap->GetGPUDescriptorHandleForHeapStart();
+    shSrv.ptr += (UINT64)kDx12ShadowSrvSlot * m->srvInc;
+    m->cl->SetGraphicsRootDescriptorTable(3, shSrv);
+
+    int mIdx = (activeMode >= 0 && activeMode < MODE_INTERACTIVE_COUNT) ? (int)activeMode : 0;
+    for (size_t i = 0; i < drawCnt; i++) {
+        const auto& d = m->courtyardDraws[i];
+        m->cl->SetGraphicsRootConstantBufferView(1, objBaseGpu + (UINT64)i * 256u);
+        UINT pairSlot = (UINT)(d.mat * MODE_INTERACTIVE_COUNT + mIdx) * 2u;
+        D3D12_GPU_DESCRIPTOR_HANDLE texSrv = m->srvHeap->GetGPUDescriptorHandleForHeapStart();
+        texSrv.ptr += (UINT64)pairSlot * m->srvInc;
+        m->cl->SetGraphicsRootDescriptorTable(2, texSrv);
+        m->cl->DrawIndexedInstanced(d.indexCount, 1, d.indexOffset, 0, 0);
+    }
+
+    if (endState != D3D12_RESOURCE_STATE_RENDER_TARGET) {
+        AddTransitionBarrier(m->cl, targetRt, D3D12_RESOURCE_STATE_RENDER_TARGET, endState);
+    }
+}
+
+bool Dx12BenchContext::Init(HWND renderHwnd, int w, int h, BenchScene scene, TexPreset preset, int resolution,
+                            int presentInterval, uint32_t texSeed,
                             const ApiCapabilities& caps, std::string* errOut, ShaderDiagLog* diagOut) {
     Shutdown();
     ShaderDiagLog localDiag;
@@ -1933,9 +2329,12 @@ bool Dx12BenchContext::Init(HWND renderHwnd, int w, int h, TexPreset preset, int
     auto* m = new Dx12BenchImpl();
     m->width = std::max(1, w);
     m->height = std::max(1, h);
+    m->scene = scene;
+    m->presentInterval = presentInterval;
+    m->texSeed = texSeed;
 
     D3D_FEATURE_LEVEL maxFl = D3D_FEATURE_LEVEL_11_0;
-    if (!CreateDx12DeviceAndAdapter(ldr, &m->fac, &m->dev, nullptr, nullptr, nullptr, nullptr, &maxFl)) {
+    if (!CreateDx12DeviceAndAdapter(ldr, &m->fac, &m->dev, nullptr, nullptr, nullptr, nullptr, nullptr, &maxFl)) {
         diag->Record("dx12", "bench_create_device", "FL_11_0", (uint32_t)E_FAIL, "none",
                      "Failed to initialize Direct3D 12 device");
         if (errOut) *errOut = diag->BuildErrorSummary();
@@ -1944,6 +2343,19 @@ bool Dx12BenchContext::Init(HWND renderHwnd, int w, int h, TexPreset preset, int
         return false;
     }
     std::string capsStr = std::string("fl=") + Dx12FeatureLevelName(maxFl);
+    m->shaderModelLabel = std::string("SM5.0 (FL ") + Dx12FeatureLevelName(maxFl) + ")";
+
+    // Query tearing support when immediate present requested
+    if (presentInterval == 0 && m->fac) {
+        BcnIDXGIFactory5* fac5 = nullptr;
+        if (SUCCEEDED(m->fac->QueryInterface(kIidIDXGIFactory5, (void**)&fac5)) && fac5) {
+            BOOL tearingOk = FALSE;
+            if (SUCCEEDED(fac5->CheckFeatureSupport(0, &tearingOk, sizeof(tearingOk)))) {
+                m->allowTearing = (tearingOk == TRUE);
+            }
+            fac5->Release();
+        }
+    }
 
     D3D12_COMMAND_QUEUE_DESC qd{};
     qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -1964,9 +2376,15 @@ bool Dx12BenchContext::Init(HWND renderHwnd, int w, int h, TexPreset preset, int
     scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     scd.BufferCount = kDx12BackBuffers;
     scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    scd.Flags = m->allowTearing ? kDxgiFlagAllowTearing : 0u;
 
     IDXGISwapChain1* sc1 = nullptr;
     HRESULT hrSc = m->fac->CreateSwapChainForHwnd(m->queue, renderHwnd, &scd, nullptr, nullptr, &sc1);
+    if ((FAILED(hrSc) || !sc1) && m->allowTearing) {
+        m->allowTearing = false;
+        scd.Flags = 0u;
+        hrSc = m->fac->CreateSwapChainForHwnd(m->queue, renderHwnd, &scd, nullptr, nullptr, &sc1);
+    }
     diag->Record("dx12", "bench_create_swapchain", "RGBA8", (uint32_t)hrSc, capsStr, FAILED(hrSc) ? "CreateSwapChainForHwnd failed" : "");
     if (FAILED(hrSc) || !sc1) {
         if (errOut) *errOut = diag->BuildErrorSummary();
@@ -1989,10 +2407,12 @@ bool Dx12BenchContext::Init(HWND renderHwnd, int w, int h, TexPreset preset, int
     HRESULT hrRtvH = m->dev->CreateDescriptorHeap(&rhd, __uuidof(ID3D12DescriptorHeap), (void**)&m->rtvHeap);
     m->rtvInc = m->dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
 
-    D3D12_DESCRIPTOR_HEAP_DESC dhd{ D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+    D3D12_DESCRIPTOR_HEAP_DESC dhd{ D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
     HRESULT hrDsvH = m->dev->CreateDescriptorHeap(&dhd, __uuidof(ID3D12DescriptorHeap), (void**)&m->dsvHeap);
+    m->dsvInc = m->dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
 
-    D3D12_DESCRIPTOR_HEAP_DESC shd{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, MODE_INTERACTIVE_COUNT * 2,
+    UINT srvCount = (UINT)(kDx12ShadowSrvSlot + 4); // 44 descriptors (covers both Cube and Courtyard + shadow)
+    D3D12_DESCRIPTOR_HEAP_DESC shd{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, srvCount,
                                    D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
     HRESULT hrSrvH = m->dev->CreateDescriptorHeap(&shd, __uuidof(ID3D12DescriptorHeap), (void**)&m->srvHeap);
     m->srvInc = m->dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -2006,6 +2426,42 @@ bool Dx12BenchContext::Init(HWND renderHwnd, int w, int h, TexPreset preset, int
     }
 
     m->CreateBackAndDepth(m->width, m->height);
+
+    // Shadow depth texture + DSV + SRV when Courtyard
+    if (scene == SCENE_COURTYARD) {
+        D3D12_HEAP_PROPERTIES dh = MakeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
+        D3D12_RESOURCE_DESC sd{};
+        sd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        sd.Width = kDx12ShadowSize;
+        sd.Height = kDx12ShadowSize;
+        sd.DepthOrArraySize = 1;
+        sd.MipLevels = 1;
+        sd.Format = DXGI_FORMAT_R32_TYPELESS;
+        sd.SampleDesc.Count = 1;
+        sd.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        D3D12_CLEAR_VALUE scv{};
+        scv.Format = DXGI_FORMAT_D32_FLOAT;
+        scv.DepthStencil.Depth = 1.0f;
+        if (SUCCEEDED(m->dev->CreateCommittedResource(&dh, D3D12_HEAP_FLAG_NONE, &sd,
+                                                      D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &scv,
+                                                      __uuidof(ID3D12Resource), (void**)&m->shadowBuf)) && m->shadowBuf) {
+            D3D12_DEPTH_STENCIL_VIEW_DESC dsvd{};
+            dsvd.Format = DXGI_FORMAT_D32_FLOAT;
+            dsvd.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+            D3D12_CPU_DESCRIPTOR_HANDLE shDsv = m->dsvHeap->GetCPUDescriptorHandleForHeapStart();
+            shDsv.ptr += m->dsvInc;
+            m->dev->CreateDepthStencilView(m->shadowBuf, &dsvd, shDsv);
+
+            D3D12_SHADER_RESOURCE_VIEW_DESC srvd{};
+            srvd.Format = DXGI_FORMAT_R32_FLOAT;
+            srvd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            srvd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            srvd.Texture2D.MipLevels = 1;
+            D3D12_CPU_DESCRIPTOR_HANDLE shSrv = m->srvHeap->GetCPUDescriptorHandleForHeapStart();
+            shSrv.ptr += (SIZE_T)kDx12ShadowSrvSlot * m->srvInc;
+            m->dev->CreateShaderResourceView(m->shadowBuf, &srvd, shSrv);
+        }
+    }
 
     for (int i = 0; i < kDx12BackBuffers; i++) {
         HRESULT hrAl = m->dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -2039,40 +2495,94 @@ bool Dx12BenchContext::Init(HWND renderHwnd, int w, int h, TexPreset preset, int
         return false;
     }
 
-    // Root Signature: [0]=CBV b0, [1]=Table (t0..t1), static sampler s0
-    D3D12_DESCRIPTOR_RANGE srvRange{};
-    srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-    srvRange.NumDescriptors = 2;
-    srvRange.BaseShaderRegister = 0;
-
-    D3D12_ROOT_PARAMETER params[2]{};
-    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
-    params[0].Descriptor.ShaderRegister = 0;
-    params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-
-    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-    params[1].DescriptorTable.NumDescriptorRanges = 1;
-    params[1].DescriptorTable.pDescriptorRanges = &srvRange;
-    params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-
-    D3D12_STATIC_SAMPLER_DESC samp{};
-    samp.Filter = D3D12_FILTER_ANISOTROPIC;
-    samp.MaxAnisotropy = 8;
-    samp.AddressU = samp.AddressV = samp.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
-    samp.MaxLOD = D3D12_FLOAT32_MAX;
-    samp.ShaderRegister = 0;
-    samp.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-
-    D3D12_ROOT_SIGNATURE_DESC rsd{};
-    rsd.NumParameters = 2;
-    rsd.pParameters = params;
-    rsd.NumStaticSamplers = 1;
-    rsd.pStaticSamplers = &samp;
-    rsd.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
-
+    // Root signature
     ID3DBlob* rsBlob = nullptr;
     ID3DBlob* errBlob = nullptr;
-    HRESULT hrSer = ldr.serializeRootSig(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &errBlob);
+    HRESULT hrSer = E_FAIL;
+    if (scene == SCENE_CUBE) {
+        D3D12_DESCRIPTOR_RANGE srvRange{};
+        srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        srvRange.NumDescriptors = 2;
+        srvRange.BaseShaderRegister = 0;
+
+        D3D12_ROOT_PARAMETER params[2]{};
+        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+        params[0].Descriptor.ShaderRegister = 0;
+        params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+        params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[1].DescriptorTable.NumDescriptorRanges = 1;
+        params[1].DescriptorTable.pDescriptorRanges = &srvRange;
+        params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+        D3D12_STATIC_SAMPLER_DESC samp{};
+        samp.Filter = D3D12_FILTER_ANISOTROPIC;
+        samp.MaxAnisotropy = 8;
+        samp.AddressU = samp.AddressV = samp.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+        samp.MaxLOD = D3D12_FLOAT32_MAX;
+        samp.ShaderRegister = 0;
+        samp.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+        D3D12_ROOT_SIGNATURE_DESC rsd{};
+        rsd.NumParameters = 2;
+        rsd.pParameters = params;
+        rsd.NumStaticSamplers = 1;
+        rsd.pStaticSamplers = &samp;
+        rsd.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+        hrSer = ldr.serializeRootSig(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &errBlob);
+    } else {
+        D3D12_DESCRIPTOR_RANGE texRange{};
+        texRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        texRange.NumDescriptors = 2;
+        texRange.BaseShaderRegister = 0;
+
+        D3D12_DESCRIPTOR_RANGE shRange{};
+        shRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        shRange.NumDescriptors = 1;
+        shRange.BaseShaderRegister = 2;
+
+        D3D12_ROOT_PARAMETER params[4]{};
+        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+        params[0].Descriptor.ShaderRegister = 0;
+        params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+        params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+        params[1].Descriptor.ShaderRegister = 1;
+        params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+        params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[2].DescriptorTable.NumDescriptorRanges = 1;
+        params[2].DescriptorTable.pDescriptorRanges = &texRange;
+        params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+        params[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[3].DescriptorTable.NumDescriptorRanges = 1;
+        params[3].DescriptorTable.pDescriptorRanges = &shRange;
+        params[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+        D3D12_STATIC_SAMPLER_DESC samps[2]{};
+        samps[0].Filter = D3D12_FILTER_ANISOTROPIC;
+        samps[0].MaxAnisotropy = 8;
+        samps[0].AddressU = samps[0].AddressV = samps[0].AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+        samps[0].MaxLOD = D3D12_FLOAT32_MAX;
+        samps[0].ShaderRegister = 0;
+        samps[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+        samps[1].Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+        samps[1].AddressU = samps[1].AddressV = samps[1].AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        samps[1].MaxLOD = D3D12_FLOAT32_MAX;
+        samps[1].ShaderRegister = 1;
+        samps[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+        D3D12_ROOT_SIGNATURE_DESC rsd{};
+        rsd.NumParameters = 4;
+        rsd.pParameters = params;
+        rsd.NumStaticSamplers = 2;
+        rsd.pStaticSamplers = samps;
+        rsd.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+        hrSer = ldr.serializeRootSig(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &errBlob);
+    }
+
     diag->Record("dx12", "bench_serialize_rootsig", "v1", (uint32_t)hrSer, capsStr, Dx12VerifyRuntime::BlobMsg(errBlob));
     if (errBlob) { errBlob->Release(); errBlob = nullptr; }
     if (FAILED(hrSer) || !rsBlob) {
@@ -2094,14 +2604,15 @@ bool Dx12BenchContext::Init(HWND renderHwnd, int w, int h, TexPreset preset, int
         return false;
     }
 
+    const char* hlslSrc = (scene == SCENE_CUBE) ? kDx12CubeHlsl : kDx12CourtyardHlsl;
     ID3DBlob* vsBlob = nullptr;
     ID3DBlob* psBlob = nullptr;
-    HRESULT hrVsC = ldr.compile(kDx12CubeHlsl, std::strlen(kDx12CubeHlsl), nullptr, nullptr, nullptr,
+    HRESULT hrVsC = ldr.compile(hlslSrc, std::strlen(hlslSrc), nullptr, nullptr, nullptr,
                                 "VSMain", "vs_5_0", 0, 0, &vsBlob, &errBlob);
     diag->Record("dx12", "bench_compile_vs", "vs_5_0", (uint32_t)hrVsC, capsStr, Dx12VerifyRuntime::BlobMsg(errBlob));
     if (errBlob) { errBlob->Release(); errBlob = nullptr; }
 
-    HRESULT hrPsC = ldr.compile(kDx12CubeHlsl, std::strlen(kDx12CubeHlsl), nullptr, nullptr, nullptr,
+    HRESULT hrPsC = ldr.compile(hlslSrc, std::strlen(hlslSrc), nullptr, nullptr, nullptr,
                                 "PSMain", "ps_5_0", 0, 0, &psBlob, &errBlob);
     diag->Record("dx12", "bench_compile_ps", "ps_5_0", (uint32_t)hrPsC, capsStr, Dx12VerifyRuntime::BlobMsg(errBlob));
     if (errBlob) { errBlob->Release(); errBlob = nullptr; }
@@ -2141,7 +2652,7 @@ bool Dx12BenchContext::Init(HWND renderHwnd, int w, int h, TexPreset preset, int
     pso.DSVFormat = DXGI_FORMAT_D24_UNORM_S8_UINT;
     pso.SampleDesc.Count = 1;
     HRESULT hrPso = m->dev->CreateGraphicsPipelineState(&pso, __uuidof(ID3D12PipelineState), (void**)&m->pso);
-    diag->Record("dx12", "bench_create_pso", "cube_rgba8", (uint32_t)hrPso, capsStr, FAILED(hrPso) ? "CreateGraphicsPipelineState failed" : "");
+    diag->Record("dx12", "bench_create_pso", "main_rgba8", (uint32_t)hrPso, capsStr, FAILED(hrPso) ? "CreateGraphicsPipelineState failed" : "");
     vsBlob->Release();
     psBlob->Release();
     if (FAILED(hrPso) || !m->pso) {
@@ -2151,7 +2662,35 @@ bool Dx12BenchContext::Init(HWND renderHwnd, int w, int h, TexPreset preset, int
         return false;
     }
 
-    const Dx12CubeVert verts[] = {
+    if (scene == SCENE_COURTYARD && m->shadowBuf) {
+        ID3DBlob* svsBlob = nullptr;
+        HRESULT hrSvs = ldr.compile(kDx12CourtyardShadowHlsl, std::strlen(kDx12CourtyardShadowHlsl), nullptr, nullptr, nullptr,
+                                    "ShadowVSMain", "vs_5_0", 0, 0, &svsBlob, &errBlob);
+        if (errBlob) { errBlob->Release(); errBlob = nullptr; }
+        if (SUCCEEDED(hrSvs) && svsBlob) {
+            D3D12_GRAPHICS_PIPELINE_STATE_DESC spso{};
+            spso.pRootSignature = m->rootSig;
+            spso.VS = { svsBlob->GetBufferPointer(), svsBlob->GetBufferSize() };
+            spso.InputLayout = { ied, 4 };
+            spso.SampleMask = UINT_MAX;
+            spso.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+            spso.RasterizerState.CullMode = D3D12_CULL_MODE_BACK;
+            spso.RasterizerState.DepthBias = 1500;
+            spso.RasterizerState.SlopeScaledDepthBias = 1.5f;
+            spso.RasterizerState.DepthClipEnable = TRUE;
+            spso.DepthStencilState.DepthEnable = TRUE;
+            spso.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+            spso.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+            spso.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+            spso.NumRenderTargets = 0;
+            spso.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+            spso.SampleDesc.Count = 1;
+            m->dev->CreateGraphicsPipelineState(&spso, __uuidof(ID3D12PipelineState), (void**)&m->shadowPso);
+            svsBlob->Release();
+        }
+    }
+
+    static const Dx12CubeVert kCubeVerts[] = {
         {-1,-1,-1,  0,0,-1, 1,0,0, 0,1}, {-1, 1,-1,  0,0,-1, 1,0,0, 0,0}, { 1, 1,-1,  0,0,-1, 1,0,0, 1,0}, { 1,-1,-1,  0,0,-1, 1,0,0, 1,1},
         { 1,-1, 1,  0,0, 1,-1,0,0, 0,1}, { 1, 1, 1,  0,0, 1,-1,0,0, 0,0}, {-1, 1, 1,  0,0, 1,-1,0,0, 1,0}, {-1,-1, 1,  0,0, 1,-1,0,0, 1,1},
         {-1,-1, 1, -1,0, 0, 0,0,-1, 0,1}, {-1, 1, 1, -1,0, 0, 0,0,-1, 0,0}, {-1, 1,-1, -1,0, 0, 0,0,-1, 1,0}, {-1,-1,-1, -1,0, 0, 0,0,-1, 1,1},
@@ -2159,10 +2698,33 @@ bool Dx12BenchContext::Init(HWND renderHwnd, int w, int h, TexPreset preset, int
         {-1, 1,-1,  0,1, 0, 1,0,0, 0,1}, {-1, 1, 1,  0,1, 0, 1,0,0, 0,0}, { 1, 1, 1,  0,1, 0, 1,0,0, 1,0}, { 1, 1,-1,  0,1, 0, 1,0,0, 1,1},
         {-1,-1, 1,  0,-1,0, 1,0,0, 0,1}, {-1,-1,-1,  0,-1,0, 1,0,0, 0,0}, { 1,-1,-1,  0,-1,0, 1,0,0, 1,0}, { 1,-1, 1,  0,-1,0, 1,0,0, 1,1},
     };
-    const uint16_t inds[] = {
+    static const uint16_t kCubeInds[] = {
         0,1,2, 0,2,3, 4,5,6, 4,6,7, 8,9,10, 8,10,11,
         12,13,14, 12,14,15, 16,17,18, 16,18,19, 20,21,22, 20,22,23
     };
+
+    const void* vbPtr = nullptr;
+    UINT vbSize = 0, vbStride = 0;
+    const void* ibPtr = nullptr;
+    UINT ibSize = 0;
+    if (scene == SCENE_CUBE) {
+        vbPtr = kCubeVerts; vbSize = (UINT)sizeof(kCubeVerts); vbStride = (UINT)sizeof(Dx12CubeVert);
+        ibPtr = kCubeInds;  ibSize = (UINT)sizeof(kCubeInds);
+        m->drawCallsPerFrame = 1;
+        m->triangleCount = 12;
+    } else {
+        m->courtyardMesh = BuildCourtyardStaticGeometry(texSeed);
+        vbPtr = m->courtyardMesh.vertices.data();
+        vbSize = (UINT)(m->courtyardMesh.vertices.size() * sizeof(SceneVertex));
+        vbStride = (UINT)sizeof(SceneVertex);
+        ibPtr = m->courtyardMesh.indices.data();
+        ibSize = (UINT)(m->courtyardMesh.indices.size() * sizeof(uint16_t));
+        BuildCourtyardDrawList(m->courtyardMesh, 0.0f, m->courtyardDraws, m->courtyardLights);
+        m->drawCallsPerFrame = (int)m->courtyardDraws.size();
+        int tris = 0;
+        for (const auto& d : m->courtyardDraws) tris += (int)(d.indexCount / 3);
+        m->triangleCount = tris;
+    }
 
     D3D12_HEAP_PROPERTIES upHeap = MakeHeapProps(D3D12_HEAP_TYPE_UPLOAD);
     auto createUploadStatic = [&](const void* src, UINT bytes, ID3D12Resource** outRes) -> HRESULT {
@@ -2178,8 +2740,8 @@ bool Dx12BenchContext::Init(HWND renderHwnd, int w, int h, TexPreset preset, int
         (*outRes)->Unmap(0, nullptr);
         return S_OK;
     };
-    HRESULT hrVb = createUploadStatic(verts, sizeof(verts), &m->vb);
-    HRESULT hrIb = createUploadStatic(inds, sizeof(inds), &m->ib);
+    HRESULT hrVb = createUploadStatic(vbPtr, vbSize, &m->vb);
+    HRESULT hrIb = createUploadStatic(ibPtr, ibSize, &m->ib);
     if (FAILED(hrVb) || FAILED(hrIb) || !m->vb || !m->ib) {
         diag->Record("dx12", "bench_create_mesh", "VB/IB", (uint32_t)(FAILED(hrVb) ? hrVb : hrIb), capsStr, "Mesh buffer creation failed");
         if (errOut) *errOut = diag->BuildErrorSummary();
@@ -2187,11 +2749,11 @@ bool Dx12BenchContext::Init(HWND renderHwnd, int w, int h, TexPreset preset, int
         Shutdown();
         return false;
     }
-    m->vbv = { m->vb->GetGPUVirtualAddress(), sizeof(verts), sizeof(Dx12CubeVert) };
-    m->ibv = { m->ib->GetGPUVirtualAddress(), sizeof(inds), DXGI_FORMAT_R16_UINT };
+    m->vbv = { m->vb->GetGPUVirtualAddress(), vbSize, vbStride };
+    m->ibv = { m->ib->GetGPUVirtualAddress(), ibSize, DXGI_FORMAT_R16_UINT };
 
-    // Constant buffer for both back-buffers (256-byte aligned slots)
-    D3D12_RESOURCE_DESC cbd = MakeBufferDesc(256u * kDx12BackBuffers);
+    // Frame CB (kDx12BackBuffers + 1 slot for offscreen checksum capture)
+    D3D12_RESOURCE_DESC cbd = MakeBufferDesc(256u * (kDx12BackBuffers + 1));
     HRESULT hrCb = m->dev->CreateCommittedResource(&upHeap, D3D12_HEAP_FLAG_NONE, &cbd,
                                                    D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
                                                    __uuidof(ID3D12Resource), (void**)&m->cbBuf);
@@ -2203,8 +2765,22 @@ bool Dx12BenchContext::Init(HWND renderHwnd, int w, int h, TexPreset preset, int
         return false;
     }
 
+    if (scene == SCENE_COURTYARD) {
+        D3D12_RESOURCE_DESC ocbd = MakeBufferDesc(256u * kDx12MaxObjPerFrame * (kDx12BackBuffers + 1));
+        HRESULT hrOcb = m->dev->CreateCommittedResource(&upHeap, D3D12_HEAP_FLAG_NONE, &ocbd,
+                                                        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                        __uuidof(ID3D12Resource), (void**)&m->objCbBuf);
+        if (FAILED(hrOcb) || !m->objCbBuf || FAILED(m->objCbBuf->Map(0, nullptr, reinterpret_cast<void**>(&m->objCbMapped))) || !m->objCbMapped) {
+            diag->Record("dx12", "bench_create_objcb", "OBJ_CB", (uint32_t)(FAILED(hrOcb) ? hrOcb : E_FAIL), capsStr, "Object CB ring failed");
+            if (errOut) *errOut = diag->BuildErrorSummary();
+            impl = m;
+            Shutdown();
+            return false;
+        }
+    }
+
     impl = m;
-    if (!BuildTextures(preset, resolution, caps)) {
+    if (!BuildTextures(preset, resolution, texSeed, caps)) {
         if (errOut) *errOut = "Failed to build Direct3D 12 baseline RGBA8 texture";
         Shutdown();
         return false;
@@ -2212,19 +2788,25 @@ bool Dx12BenchContext::Init(HWND renderHwnd, int w, int h, TexPreset preset, int
     return true;
 }
 
-bool Dx12BenchContext::BuildTextures(TexPreset preset, int resolution, const ApiCapabilities& caps) {
+bool Dx12BenchContext::BuildTextures(TexPreset preset, int resolution, uint32_t texSeed, const ApiCapabilities& caps) {
     auto* m = static_cast<Dx12BenchImpl*>(impl);
     if (!m || !m->dev) return false;
     m->WaitForGpu();
+    m->texSeed = texSeed;
 
     for (int i = 0; i < MODE_INTERACTIVE_COUNT; i++) {
         if (m->texs[i]) { m->texs[i]->Release(); m->texs[i] = nullptr; }
         m->vram[i] = 0;
         m->texFmts[i] = DXGI_FORMAT_UNKNOWN;
+        m->ctDiffVram[i] = 0;
+        m->ctNormVram[i] = 0;
+        for (int mat = 0; mat < MAT_COUNT; mat++) {
+            if (m->ctDiff[mat][i]) { m->ctDiff[mat][i]->Release(); m->ctDiff[mat][i] = nullptr; }
+            if (m->ctNorm[mat][i]) { m->ctNorm[mat][i]->Release(); m->ctNorm[mat][i] = nullptr; }
+            m->ctDiffFmts[mat][i] = DXGI_FORMAT_UNKNOWN;
+            m->ctNormFmts[mat][i] = DXGI_FORMAT_UNKNOWN;
+        }
     }
-
-    std::vector<uint8_t> albedo, normal;
-    BuildProceduralGameTextures(preset, resolution, albedo, normal);
 
     D3D12_HEAP_PROPERTIES defHeap = MakeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
     D3D12_HEAP_PROPERTIES upHeap = MakeHeapProps(D3D12_HEAP_TYPE_UPLOAD);
@@ -2233,9 +2815,8 @@ bool Dx12BenchContext::BuildTextures(TexPreset preset, int resolution, const Api
     m->allocs[0]->Reset();
     m->cl->Reset(m->allocs[0], nullptr);
 
-    auto uploadOne = [&](TexMode mode, DXGI_FORMAT fmt, bool enabled, const uint8_t* bytes,
-                         size_t byteLen, int srcPitch, int rows) {
-        if (!enabled) return;
+    auto uploadRes = [&](DXGI_FORMAT fmt, const uint8_t* bytes, int srcPitch, int rows,
+                         ID3D12Resource** outTex) -> bool {
         D3D12_RESOURCE_DESC td{};
         td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
         td.Width = (UINT64)resolution;
@@ -2248,7 +2829,7 @@ bool Dx12BenchContext::BuildTextures(TexPreset preset, int resolution, const Api
         ID3D12Resource* tex = nullptr;
         if (FAILED(m->dev->CreateCommittedResource(&defHeap, D3D12_HEAP_FLAG_NONE, &td,
                                                    D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                                                   __uuidof(ID3D12Resource), (void**)&tex))) return;
+                                                   __uuidof(ID3D12Resource), (void**)&tex))) return false;
 
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
         UINT numRows = 0;
@@ -2261,7 +2842,7 @@ bool Dx12BenchContext::BuildTextures(TexPreset preset, int resolution, const Api
                                                    D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
                                                    __uuidof(ID3D12Resource), (void**)&up))) {
             tex->Release();
-            return;
+            return false;
         }
         void* p = nullptr;
         if (SUCCEEDED(up->Map(0, nullptr, &p)) && p) {
@@ -2280,23 +2861,98 @@ bool Dx12BenchContext::BuildTextures(TexPreset preset, int resolution, const Api
         m->cl->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
         AddTransitionBarrier(m->cl, tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 
-        m->texs[mode] = tex;
-        m->texFmts[mode] = fmt;
-        m->vram[mode] = byteLen;
+        *outTex = tex;
         stagingKeep.push_back(up);
+        return true;
     };
 
-    uploadOne(MODE_RAW, DXGI_FORMAT_R8G8B8A8_UNORM, true, albedo.data(), albedo.size(), resolution * 4, resolution);
+    if (m->scene == SCENE_CUBE) {
+        std::vector<uint8_t> albedo, normal;
+        BuildProceduralGameTextures(preset, resolution, albedo, normal);
 
-    auto uploadBC = [&](TexMode mode, DXGI_FORMAT fmt, bool sup, const std::vector<uint8_t>& src, int bpb) {
-        if (!sup) return;
-        std::vector<uint8_t> enc = EncodeImageBCn(mode, src, resolution, resolution);
-        uploadOne(mode, fmt, true, enc.data(), enc.size(), (resolution / 4) * bpb, resolution / 4);
-    };
-    uploadBC(MODE_BC1, DXGI_FORMAT_BC1_UNORM, caps.fmtSupported[DIAG_BC1], albedo, 8);
-    uploadBC(MODE_BC3, DXGI_FORMAT_BC3_UNORM, caps.fmtSupported[DIAG_BC3], albedo, 16);
-    uploadBC(MODE_BC5, DXGI_FORMAT_BC5_UNORM, caps.fmtSupported[DIAG_BC5], normal, 16);
-    uploadBC(MODE_BC7, DXGI_FORMAT_BC7_UNORM, caps.fmtSupported[DIAG_BC7], albedo, 16);
+        if (uploadRes(DXGI_FORMAT_R8G8B8A8_UNORM, albedo.data(), resolution * 4, resolution, &m->texs[MODE_RAW])) {
+            m->texFmts[MODE_RAW] = DXGI_FORMAT_R8G8B8A8_UNORM;
+            m->vram[MODE_RAW] = albedo.size();
+        }
+        auto uploadBC = [&](TexMode mode, DXGI_FORMAT fmt, bool sup, const std::vector<uint8_t>& src, int bpb) {
+            if (!sup) return;
+            std::vector<uint8_t> enc = EncodeImageBCn(mode, src, resolution, resolution);
+            if (uploadRes(fmt, enc.data(), (resolution / 4) * bpb, resolution / 4, &m->texs[mode])) {
+                m->texFmts[mode] = fmt;
+                m->vram[mode] = enc.size();
+            }
+        };
+        uploadBC(MODE_BC1, DXGI_FORMAT_BC1_UNORM, caps.fmtSupported[DIAG_BC1], albedo, 8);
+        uploadBC(MODE_BC3, DXGI_FORMAT_BC3_UNORM, caps.fmtSupported[DIAG_BC3], albedo, 16);
+        uploadBC(MODE_BC5, DXGI_FORMAT_BC5_UNORM, caps.fmtSupported[DIAG_BC5], normal, 16);
+        uploadBC(MODE_BC7, DXGI_FORMAT_BC7_UNORM, caps.fmtSupported[DIAG_BC7], albedo, 16);
+
+        m->cl->Close();
+        ID3D12CommandList* cls[] = { m->cl };
+        m->queue->ExecuteCommandLists(1, cls);
+        m->WaitForGpu();
+        for (ID3D12Resource* up : stagingKeep) up->Release();
+
+        D3D12_CPU_DESCRIPTOR_HANDLE heapCpu = m->srvHeap->GetCPUDescriptorHandleForHeapStart();
+        for (int i = 0; i < MODE_INTERACTIVE_COUNT; i++) {
+            TexMode diffM = m->texs[i] ? (TexMode)i : MODE_RAW;
+            TexMode normM = m->texs[MODE_BC5] ? MODE_BC5 : MODE_RAW;
+
+            D3D12_SHADER_RESOURCE_VIEW_DESC sd0{};
+            sd0.Format = m->texFmts[diffM];
+            sd0.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            sd0.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            sd0.Texture2D.MipLevels = 1;
+            D3D12_CPU_DESCRIPTOR_HANDLE h0 = heapCpu;
+            h0.ptr += (SIZE_T)(i * 2) * m->srvInc;
+            m->dev->CreateShaderResourceView(m->texs[diffM], &sd0, h0);
+
+            D3D12_SHADER_RESOURCE_VIEW_DESC sd1{};
+            sd1.Format = m->texFmts[normM];
+            sd1.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            sd1.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            sd1.Texture2D.MipLevels = 1;
+            D3D12_CPU_DESCRIPTOR_HANDLE h1 = heapCpu;
+            h1.ptr += (SIZE_T)(i * 2 + 1) * m->srvInc;
+            m->dev->CreateShaderResourceView(m->texs[normM], &sd1, h1);
+        }
+        return m->texs[MODE_RAW] != nullptr;
+    }
+
+    // Temple Courtyard: 4 seeded material sets x 5 modes; BC5 keeps RGBA8 diffuse + BC5 normal
+    for (int mat = 0; mat < MAT_COUNT; mat++) {
+        std::vector<uint8_t> albedo, normal;
+        BuildCourtyardMaterialTextures((CourtyardMaterialId)mat, resolution, texSeed, albedo, normal);
+
+        if (uploadRes(DXGI_FORMAT_R8G8B8A8_UNORM, albedo.data(), resolution * 4, resolution, &m->ctDiff[mat][MODE_RAW])) {
+            m->ctDiffFmts[mat][MODE_RAW] = DXGI_FORMAT_R8G8B8A8_UNORM;
+            m->ctDiffVram[MODE_RAW] += albedo.size();
+        }
+        if (uploadRes(DXGI_FORMAT_R8G8B8A8_UNORM, normal.data(), resolution * 4, resolution, &m->ctNorm[mat][MODE_RAW])) {
+            m->ctNormFmts[mat][MODE_RAW] = DXGI_FORMAT_R8G8B8A8_UNORM;
+            m->ctNormVram[MODE_RAW] += normal.size();
+        }
+
+        auto uploadMatBC = [&](TexMode mode, DXGI_FORMAT fmt, bool sup, const std::vector<uint8_t>& src, int bpb, bool isNormal) {
+            if (!sup) return;
+            std::vector<uint8_t> enc = EncodeImageBCn(mode, src, resolution, resolution);
+            ID3D12Resource** slot = isNormal ? &m->ctNorm[mat][mode] : &m->ctDiff[mat][mode];
+            DXGI_FORMAT* fmtSlot = isNormal ? &m->ctNormFmts[mat][mode] : &m->ctDiffFmts[mat][mode];
+            if (uploadRes(fmt, enc.data(), (resolution / 4) * bpb, resolution / 4, slot)) {
+                *fmtSlot = fmt;
+                if (isNormal) m->ctNormVram[mode] += enc.size();
+                else m->ctDiffVram[mode] += enc.size();
+            }
+        };
+        uploadMatBC(MODE_BC1, DXGI_FORMAT_BC1_UNORM, caps.fmtSupported[DIAG_BC1], albedo, 8,  false);
+        uploadMatBC(MODE_BC3, DXGI_FORMAT_BC3_UNORM, caps.fmtSupported[DIAG_BC3], albedo, 16, false);
+        uploadMatBC(MODE_BC5, DXGI_FORMAT_BC5_UNORM, caps.fmtSupported[DIAG_BC5], normal, 16, true);
+        uploadMatBC(MODE_BC7, DXGI_FORMAT_BC7_UNORM, caps.fmtSupported[DIAG_BC7], albedo, 16, false);
+    }
+    if (m->ctDiffVram[MODE_BC1] > 0) m->ctNormVram[MODE_BC1] = m->ctNormVram[MODE_RAW];
+    if (m->ctDiffVram[MODE_BC3] > 0) m->ctNormVram[MODE_BC3] = m->ctNormVram[MODE_RAW];
+    if (m->ctNormVram[MODE_BC5] > 0) m->ctDiffVram[MODE_BC5] = m->ctDiffVram[MODE_RAW];
+    if (m->ctDiffVram[MODE_BC7] > 0) m->ctNormVram[MODE_BC7] = m->ctNormVram[MODE_RAW];
 
     m->cl->Close();
     ID3D12CommandList* cls[] = { m->cl };
@@ -2304,46 +2960,88 @@ bool Dx12BenchContext::BuildTextures(TexPreset preset, int resolution, const Api
     m->WaitForGpu();
     for (ID3D12Resource* up : stagingKeep) up->Release();
 
-    // Populate (diff, norm) descriptor pairs for all MODE_INTERACTIVE_COUNT slots
+    // Populate (diff, norm) descriptors for all 4 materials x 5 modes (slots 0..39)
     D3D12_CPU_DESCRIPTOR_HANDLE heapCpu = m->srvHeap->GetCPUDescriptorHandleForHeapStart();
-    for (int i = 0; i < MODE_INTERACTIVE_COUNT; i++) {
-        TexMode diffM = m->texs[i] ? (TexMode)i : MODE_RAW;
-        TexMode normM = m->texs[MODE_BC5] ? MODE_BC5 : MODE_RAW;
+    for (int mat = 0; mat < MAT_COUNT; mat++) {
+        for (int mode = 0; mode < MODE_INTERACTIVE_COUNT; mode++) {
+            ID3D12Resource* dRes = (mode == MODE_BC5)
+                ? m->ctDiff[mat][MODE_RAW]
+                : (m->ctDiff[mat][mode] ? m->ctDiff[mat][mode] : m->ctDiff[mat][MODE_RAW]);
+            DXGI_FORMAT dFmt = (mode == MODE_BC5)
+                ? m->ctDiffFmts[mat][MODE_RAW]
+                : (m->ctDiff[mat][mode] ? m->ctDiffFmts[mat][mode] : m->ctDiffFmts[mat][MODE_RAW]);
 
-        D3D12_SHADER_RESOURCE_VIEW_DESC sd0{};
-        sd0.Format = m->texFmts[diffM];
-        sd0.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-        sd0.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        sd0.Texture2D.MipLevels = 1;
+            ID3D12Resource* nRes = (mode == MODE_BC5 && m->ctNorm[mat][MODE_BC5])
+                ? m->ctNorm[mat][MODE_BC5]
+                : m->ctNorm[mat][MODE_RAW];
+            DXGI_FORMAT nFmt = (mode == MODE_BC5 && m->ctNorm[mat][MODE_BC5])
+                ? m->ctNormFmts[mat][MODE_BC5]
+                : m->ctNormFmts[mat][MODE_RAW];
 
-        D3D12_CPU_DESCRIPTOR_HANDLE h0 = heapCpu;
-        h0.ptr += (SIZE_T)(i * 2) * m->srvInc;
-        m->dev->CreateShaderResourceView(m->texs[diffM], &sd0, h0);
+            UINT baseSlot = (UINT)(mat * MODE_INTERACTIVE_COUNT + mode) * 2u;
 
-        D3D12_SHADER_RESOURCE_VIEW_DESC sd1{};
-        sd1.Format = m->texFmts[normM];
-        sd1.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-        sd1.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        sd1.Texture2D.MipLevels = 1;
+            D3D12_SHADER_RESOURCE_VIEW_DESC sd0{};
+            sd0.Format = dFmt;
+            sd0.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            sd0.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            sd0.Texture2D.MipLevels = 1;
+            D3D12_CPU_DESCRIPTOR_HANDLE h0 = heapCpu;
+            h0.ptr += (SIZE_T)baseSlot * m->srvInc;
+            if (dRes) m->dev->CreateShaderResourceView(dRes, &sd0, h0);
 
-        D3D12_CPU_DESCRIPTOR_HANDLE h1 = heapCpu;
-        h1.ptr += (SIZE_T)(i * 2 + 1) * m->srvInc;
-        m->dev->CreateShaderResourceView(m->texs[normM], &sd1, h1);
+            D3D12_SHADER_RESOURCE_VIEW_DESC sd1{};
+            sd1.Format = nFmt;
+            sd1.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            sd1.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            sd1.Texture2D.MipLevels = 1;
+            D3D12_CPU_DESCRIPTOR_HANDLE h1 = heapCpu;
+            h1.ptr += (SIZE_T)(baseSlot + 1u) * m->srvInc;
+            if (nRes) m->dev->CreateShaderResourceView(nRes, &sd1, h1);
+        }
     }
 
-    return m->texs[MODE_RAW] != nullptr;
+    return m->ctDiff[0][MODE_RAW] != nullptr;
 }
 
 bool Dx12BenchContext::HasMode(TexMode mode) const {
     auto* m = static_cast<Dx12BenchImpl*>(impl);
     if (!m || mode < 0 || mode >= MODE_INTERACTIVE_COUNT) return false;
-    return m->texs[mode] != nullptr;
+    if (m->scene == SCENE_CUBE) return m->texs[mode] != nullptr;
+    if (mode == MODE_BC5) return m->ctNorm[0][MODE_BC5] != nullptr && m->ctDiff[0][MODE_RAW] != nullptr;
+    return m->ctDiff[0][mode] != nullptr;
+}
+
+size_t Dx12BenchContext::ModeDiffVramBytes(TexMode mode) const {
+    auto* m = static_cast<Dx12BenchImpl*>(impl);
+    if (!m || mode < 0 || mode >= MODE_INTERACTIVE_COUNT) return 0;
+    if (m->scene == SCENE_CUBE) return (mode == MODE_BC5) ? 0 : m->vram[mode];
+    return m->ctDiffVram[mode];
+}
+
+size_t Dx12BenchContext::ModeNormVramBytes(TexMode mode) const {
+    auto* m = static_cast<Dx12BenchImpl*>(impl);
+    if (!m || mode < 0 || mode >= MODE_INTERACTIVE_COUNT) return 0;
+    if (m->scene == SCENE_CUBE) return (mode == MODE_BC5) ? m->vram[mode] : 0;
+    return m->ctNormVram[mode];
 }
 
 size_t Dx12BenchContext::ModeVramBytes(TexMode mode) const {
+    return ModeDiffVramBytes(mode) + ModeNormVramBytes(mode);
+}
+
+const char* Dx12BenchContext::ActiveShaderModel() const {
     auto* m = static_cast<Dx12BenchImpl*>(impl);
-    if (!m || mode < 0 || mode >= MODE_INTERACTIVE_COUNT) return 0;
-    return m->vram[mode];
+    return m ? m->shaderModelLabel.c_str() : "SM5.0";
+}
+
+int Dx12BenchContext::DrawCallsPerFrame() const {
+    auto* m = static_cast<Dx12BenchImpl*>(impl);
+    return m ? m->drawCallsPerFrame : 1;
+}
+
+int Dx12BenchContext::TriangleCount() const {
+    auto* m = static_cast<Dx12BenchImpl*>(impl);
+    return m ? m->triangleCount : 12;
 }
 
 void Dx12BenchContext::Resize(int w, int h) {
@@ -2358,11 +3056,12 @@ void Dx12BenchContext::Resize(int w, int h) {
 
     m->width = w;
     m->height = h;
-    m->sc->ResizeBuffers(kDx12BackBuffers, (UINT)w, (UINT)h, DXGI_FORMAT_R8G8B8A8_UNORM, 0);
+    m->sc->ResizeBuffers(kDx12BackBuffers, (UINT)w, (UINT)h, DXGI_FORMAT_R8G8B8A8_UNORM,
+                         m->allowTearing ? kDxgiFlagAllowTearing : 0u);
     m->CreateBackAndDepth(w, h);
 }
 
-void Dx12BenchContext::RenderFrame(float /*dt*/, float angle, TexMode activeMode) {
+void Dx12BenchContext::RenderFrame(float /*dt*/, float angle, float sceneTimeSec, TexMode activeMode) {
     auto* m = static_cast<Dx12BenchImpl*>(impl);
     if (!m || !m->sc || !m->dev) return;
 
@@ -2372,66 +3071,139 @@ void Dx12BenchContext::RenderFrame(float /*dt*/, float angle, TexMode activeMode
         WaitForSingleObject(m->fenceEvent, INFINITE);
     }
 
-    float rx[16], ry[16], model[16], view[16], proj[16], mv[16], mvp[16];
-    MatRotX(0.42f, rx);
-    MatRotY(angle, ry);
-    MatMul(ry, rx, model);
-    MatTrans(0.0f, 0.0f, 3.6f, view);
-    MatPerspLH(0.85f, (float)m->width / (float)std::max(1, m->height), 0.1f, 100.0f, proj);
-    MatMul(model, view, mv);
-    MatMul(mv, proj, mvp);
-
-    Dx12FrameCB cb{};
-    MatTranspose(mvp, cb.mvp);
-    MatTranspose(model, cb.model);
-    cb.lightDirMode[0] = 0.6f; cb.lightDirMode[1] = 0.8f; cb.lightDirMode[2] = -0.6f;
-    cb.lightDirMode[3] = (activeMode == MODE_BC5) ? 1.0f : 0.0f;
-    std::memcpy(m->cbMapped + idx * 256u, &cb, sizeof(cb));
-
     m->allocs[idx]->Reset();
     m->cl->Reset(m->allocs[idx], m->pso);
-
-    D3D12_VIEWPORT vp{ 0.0f, 0.0f, (float)m->width, (float)m->height, 0.0f, 1.0f };
-    D3D12_RECT sc{ 0, 0, m->width, m->height };
-    m->cl->RSSetViewports(1, &vp);
-    m->cl->RSSetScissorRects(1, &sc);
-
-    AddTransitionBarrier(m->cl, m->backBufs[idx], D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
 
     D3D12_CPU_DESCRIPTOR_HANDLE rtvH = m->rtvHeap->GetCPUDescriptorHandleForHeapStart();
     rtvH.ptr += (SIZE_T)idx * m->rtvInc;
     D3D12_CPU_DESCRIPTOR_HANDLE dsvH = m->dsvHeap->GetCPUDescriptorHandleForHeapStart();
-    m->cl->OMSetRenderTargets(1, &rtvH, FALSE, &dsvH);
 
-    const float clearCol[4] = { 0.043f, 0.055f, 0.078f, 1.0f };
-    m->cl->ClearRenderTargetView(rtvH, clearCol, 0, nullptr);
-    m->cl->ClearDepthStencilView(dsvH, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+    if (m->scene == SCENE_CUBE) {
+        RecordDx12CubeCommands(m, idx, angle, activeMode,
+                               m->backBufs[idx], D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_PRESENT,
+                               rtvH, dsvH);
+    } else {
+        RecordDx12CourtyardCommands(m, idx, sceneTimeSec, activeMode,
+                                    m->backBufs[idx], D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_PRESENT,
+                                    rtvH, dsvH);
+    }
 
-    m->cl->SetGraphicsRootSignature(m->rootSig);
-    ID3D12DescriptorHeap* heaps[] = { m->srvHeap };
-    m->cl->SetDescriptorHeaps(1, heaps);
-    m->cl->SetGraphicsRootConstantBufferView(0, m->cbBuf->GetGPUVirtualAddress() + (UINT64)idx * 256u);
-
-    int slotIdx = (activeMode >= 0 && activeMode < MODE_INTERACTIVE_COUNT) ? (int)activeMode : 0;
-    D3D12_GPU_DESCRIPTOR_HANDLE srvGpu = m->srvHeap->GetGPUDescriptorHandleForHeapStart();
-    srvGpu.ptr += (UINT64)(slotIdx * 2) * m->srvInc;
-    m->cl->SetGraphicsRootDescriptorTable(1, srvGpu);
-
-    m->cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    m->cl->IASetVertexBuffers(0, 1, &m->vbv);
-    m->cl->IASetIndexBuffer(&m->ibv);
-    m->cl->DrawIndexedInstanced(36, 1, 0, 0, 0);
-
-    AddTransitionBarrier(m->cl, m->backBufs[idx], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
     m->cl->Close();
-
     ID3D12CommandList* cls[] = { m->cl };
     m->queue->ExecuteCommandLists(1, cls);
-    m->sc->Present(0, 0);
+
+    UINT syncInterval = (m->presentInterval != 0) ? 1u : 0u;
+    UINT presentFlags = (syncInterval == 0u && m->allowTearing) ? kDxgiPresentAllowTearing : 0u;
+    m->sc->Present(syncInterval, presentFlags);
 
     UINT64 fv = m->nextFenceVal++;
     m->queue->Signal(m->fence, fv);
     m->fenceVals[idx] = fv;
+}
+
+bool Dx12BenchContext::CaptureCameraChecksum(float cameraTimeSec, TexMode activeMode,
+                                             std::string* outToken, const char* optionalPngPath) {
+    auto* m = static_cast<Dx12BenchImpl*>(impl);
+    if (!m || !m->dev || !m->queue || !outToken) return false;
+    m->WaitForGpu();
+
+    const UINT cw = (UINT)std::max(1, m->width);
+    const UINT ch = (UINT)std::max(1, m->height);
+    D3D12_HEAP_PROPERTIES defHeap = MakeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
+    D3D12_HEAP_PROPERTIES rbHeap = MakeHeapProps(D3D12_HEAP_TYPE_READBACK);
+
+    D3D12_RESOURCE_DESC rtd{};
+    rtd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    rtd.Width = cw; rtd.Height = ch; rtd.DepthOrArraySize = 1; rtd.MipLevels = 1;
+    rtd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    rtd.SampleDesc.Count = 1;
+    rtd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    D3D12_CLEAR_VALUE cv{};
+    cv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    cv.Color[0] = 0.043f; cv.Color[1] = 0.055f; cv.Color[2] = 0.078f; cv.Color[3] = 1.0f;
+
+    ID3D12Resource* offRt = nullptr;
+    ID3D12DescriptorHeap* tmpRtvHeap = nullptr;
+    if (FAILED(m->dev->CreateCommittedResource(&defHeap, D3D12_HEAP_FLAG_NONE, &rtd,
+                                               D3D12_RESOURCE_STATE_RENDER_TARGET, &cv,
+                                               __uuidof(ID3D12Resource), (void**)&offRt)) || !offRt) {
+        return false;
+    }
+    D3D12_DESCRIPTOR_HEAP_DESC trhd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+    if (FAILED(m->dev->CreateDescriptorHeap(&trhd, __uuidof(ID3D12DescriptorHeap), (void**)&tmpRtvHeap)) || !tmpRtvHeap) {
+        offRt->Release();
+        return false;
+    }
+    D3D12_CPU_DESCRIPTOR_HANDLE rtvH = tmpRtvHeap->GetCPUDescriptorHandleForHeapStart();
+    m->dev->CreateRenderTargetView(offRt, nullptr, rtvH);
+
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+    UINT numRows = 0; UINT64 rowSize = 0, totalBytes = 0;
+    m->dev->GetCopyableFootprints(&rtd, 0, 1, 0, &fp, &numRows, &rowSize, &totalBytes);
+    D3D12_RESOURCE_DESC rbd = MakeBufferDesc(totalBytes);
+    ID3D12Resource* rbBuf = nullptr;
+    if (FAILED(m->dev->CreateCommittedResource(&rbHeap, D3D12_HEAP_FLAG_NONE, &rbd,
+                                               D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                               __uuidof(ID3D12Resource), (void**)&rbBuf)) || !rbBuf) {
+        tmpRtvHeap->Release();
+        offRt->Release();
+        return false;
+    }
+
+    m->allocs[0]->Reset();
+    m->cl->Reset(m->allocs[0], m->pso);
+
+    D3D12_CPU_DESCRIPTOR_HANDLE dsvH = m->dsvHeap->GetCPUDescriptorHandleForHeapStart();
+    UINT capSlot = (UINT)kDx12BackBuffers; // slot 2
+    if (m->scene == SCENE_CUBE) {
+        RecordDx12CubeCommands(m, capSlot, cameraTimeSec * 0.75f, activeMode,
+                               offRt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                               rtvH, dsvH);
+    } else {
+        RecordDx12CourtyardCommands(m, capSlot, cameraTimeSec, activeMode,
+                                    offRt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                    rtvH, dsvH);
+    }
+
+    D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+    dstLoc.pResource = rbBuf;
+    dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    dstLoc.PlacedFootprint = fp;
+    D3D12_TEXTURE_COPY_LOCATION srcLoc{ offRt, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { 0 } };
+    m->cl->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+    m->cl->Close();
+
+    ID3D12CommandList* cls[] = { m->cl };
+    m->queue->ExecuteCommandLists(1, cls);
+    m->WaitForGpu();
+
+    bool ok = false;
+    void* p = nullptr;
+    if (SUCCEEDED(rbBuf->Map(0, nullptr, &p)) && p) {
+        std::vector<uint8_t> rgba((size_t)cw * (size_t)ch * 4u);
+        const uint8_t* srcBase = static_cast<const uint8_t*>(p) + fp.Offset;
+        for (UINT y = 0; y < ch; y++) {
+            const uint8_t* srow = srcBase + (size_t)y * fp.Footprint.RowPitch;
+            uint8_t* drow = rgba.data() + (size_t)y * cw * 4u;
+            std::memcpy(drow, srow, (size_t)cw * 4u);
+            for (UINT x = 0; x < cw; x++) drow[x * 4 + 3] = 255u;
+        }
+        rbBuf->Unmap(0, nullptr);
+
+        RgbaChecksum cs = ComputeRgba8Checksum(rgba.data(), (int)cw, (int)ch);
+        char prefix[64];
+        std::snprintf(prefix, sizeof(prefix), "t=%.2fs (%s): ", cameraTimeSec, kModeNames[activeMode]);
+        *outToken = std::string(prefix) + FormatRgbaChecksumToken(cs);
+        if (optionalPngPath && optionalPngPath[0]) {
+            WritePngBytes(optionalPngPath, rgba.data(), (int)cw, (int)ch, 4);
+        }
+        ok = true;
+    }
+
+    rbBuf->Release();
+    tmpRtvHeap->Release();
+    offRt->Release();
+    return ok;
 }
 
 void Dx12BenchContext::Shutdown() {
@@ -2441,11 +3213,21 @@ void Dx12BenchContext::Shutdown() {
 
     for (int i = 0; i < MODE_INTERACTIVE_COUNT; i++) {
         if (m->texs[i]) m->texs[i]->Release();
+        for (int mat = 0; mat < MAT_COUNT; mat++) {
+            if (m->ctDiff[mat][i]) m->ctDiff[mat][i]->Release();
+            if (m->ctNorm[mat][i]) m->ctNorm[mat][i]->Release();
+        }
+    }
+    if (m->objCbBuf) {
+        if (m->objCbMapped) m->objCbBuf->Unmap(0, nullptr);
+        m->objCbBuf->Release();
     }
     if (m->cbBuf) {
         if (m->cbMapped) m->cbBuf->Unmap(0, nullptr);
         m->cbBuf->Release();
     }
+    if (m->shadowBuf) m->shadowBuf->Release();
+    if (m->shadowPso) m->shadowPso->Release();
     if (m->ib) m->ib->Release();
     if (m->vb) m->vb->Release();
     if (m->pso) m->pso->Release();

@@ -167,6 +167,32 @@ int main() {
         VerifyAndExtractIdat(fileBytes, 2, 1, 6);
     }
 
+    // 4. Deterministic RGBA Checksum (float vs uint8 parity & token format)
+    {
+        const uint8_t pxU8[4 * 4] = {
+            255,   0,   0, 255,
+              0, 255,   0, 255,
+              0,   0, 255, 255,
+            255, 255, 255, 255
+        };
+        const float pxF32[4 * 4] = {
+            1.0f, 0.0f, 0.0f, 1.0f,
+            0.0f, 1.0f, 0.0f, 1.0f,
+            0.0f, 0.0f, 1.0f, 1.0f,
+            1.0f, 1.0f, 1.0f, 1.0f
+        };
+        bcn::RgbaChecksum cU8 = bcn::ComputeRgba8Checksum(pxU8, 2, 2);
+        bcn::RgbaChecksum cF32 = bcn::ComputeRgbaChecksum(pxF32, 2, 2, false);
+        assert(cU8.fnv1a == cF32.fnv1a);
+        assert(std::fabs(cU8.avg[0] - 0.5f) < 1e-4f);
+        assert(std::fabs(cU8.avg[1] - 0.5f) < 1e-4f);
+        assert(std::fabs(cU8.avg[2] - 0.5f) < 1e-4f);
+        assert(std::fabs(cU8.avg[3] - 1.0f) < 1e-4f);
+
+        std::string tok = bcn::FormatRgbaChecksumToken(cU8);
+        assert(tok.find("avg_rgba=0.500,0.500,0.500,1.000#") == 0);
+    }
+
     std::printf("PASS: bcn_png_test\n");
     return 0;
 }

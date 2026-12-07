@@ -32,6 +32,28 @@ inline const char* ApiDisplayName(GraphicsApi api) {
     }
 }
 
+enum BenchScene {
+    SCENE_CUBE      = 0,
+    SCENE_COURTYARD = 1,
+    SCENE_COUNT     = 2
+};
+
+inline const char* SceneTag(BenchScene s) {
+    switch (s) {
+        case SCENE_COURTYARD: return "courtyard";
+        case SCENE_CUBE:
+        default:              return "cube";
+    }
+}
+
+inline const char* SceneDisplayName(BenchScene s) {
+    switch (s) {
+        case SCENE_COURTYARD: return "Temple Courtyard (Game Scene)";
+        case SCENE_CUBE:
+        default:              return "Classic Cube (PBR Test)";
+    }
+}
+
 enum RenderTargetPref {
     RT_AUTO = 0,
     RT_F32  = 1,
@@ -51,6 +73,8 @@ inline const char* RtPrefName(RenderTargetPref p) {
 
 struct Options {
     GraphicsApi api = API_DX11;
+    BenchScene scene = SCENE_CUBE;
+    int present_interval = 0;
     RenderTargetPref rt_pref = RT_AUTO;
     bool quick = false;
     bool full = false;
@@ -89,6 +113,26 @@ inline Options ParseOptions(int argc, char** argv) {
             opt.force_bc = true;
         } else if (std::strcmp(arg, "--dump-png") == 0) {
             opt.dump_png = true;
+        } else if (std::strncmp(arg, "--scene=", 8) == 0) {
+            const char* val = arg + 8;
+            if (EqualsIgnoreCaseAscii(val, "cube")) {
+                opt.scene = SCENE_CUBE;
+            } else if (EqualsIgnoreCaseAscii(val, "courtyard") || EqualsIgnoreCaseAscii(val, "temple")) {
+                opt.scene = SCENE_COURTYARD;
+            } else {
+                opt.error = "Invalid --scene= value (use cube or courtyard)";
+                return opt;
+            }
+        } else if (std::strncmp(arg, "--vsync=", 8) == 0 || std::strncmp(arg, "--present-interval=", 19) == 0) {
+            const char* val = (arg[2] == 'v') ? (arg + 8) : (arg + 19);
+            if (std::strcmp(val, "0") == 0) {
+                opt.present_interval = 0;
+            } else if (std::strcmp(val, "1") == 0) {
+                opt.present_interval = 1;
+            } else {
+                opt.error = "Invalid present interval (use 0 or 1)";
+                return opt;
+            }
         } else if (std::strncmp(arg, "--rt=", 5) == 0) {
             const char* val = arg + 5;
             if (EqualsIgnoreCaseAscii(val, "auto")) {

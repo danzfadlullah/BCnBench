@@ -198,4 +198,59 @@ inline std::string WriteFailPngPair(const char* apiTag, const char* archTag,
     return (okG && okR) ? prefix : "";
 }
 
+struct RgbaChecksum {
+    float avg[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    uint32_t fnv1a = 2166136261u;
+};
+
+inline RgbaChecksum ComputeRgbaChecksum(const float* rgba, int w, int h,
+                                        bool mapSignedMinus1To1 = false) {
+    RgbaChecksum cs{};
+    if (!rgba || w <= 0 || h <= 0) return cs;
+    double sum[4] = { 0.0, 0.0, 0.0, 0.0 };
+    const size_t n = (size_t)w * (size_t)h;
+    uint32_t hsh = 2166136261u;
+    for (size_t i = 0; i < n; i++) {
+        for (int c = 0; c < 4; c++) {
+            float v = rgba[i * 4 + c];
+            if (!std::isfinite(v)) v = 0.0f;
+            if (mapSignedMinus1To1 && c != 3) v = v * 0.5f + 0.5f;
+            sum[c] += (double)v;
+            float clamped = v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+            uint8_t q = (uint8_t)(clamped * 255.0f + 0.5f);
+            hsh ^= q;
+            hsh *= 16777619u;
+        }
+    }
+    for (int c = 0; c < 4; c++) cs.avg[c] = (float)(sum[c] / (double)n);
+    cs.fnv1a = hsh;
+    return cs;
+}
+
+inline RgbaChecksum ComputeRgba8Checksum(const uint8_t* rgba, int w, int h) {
+    RgbaChecksum cs{};
+    if (!rgba || w <= 0 || h <= 0) return cs;
+    double sum[4] = { 0.0, 0.0, 0.0, 0.0 };
+    const size_t n = (size_t)w * (size_t)h;
+    uint32_t hsh = 2166136261u;
+    for (size_t i = 0; i < n; i++) {
+        for (int c = 0; c < 4; c++) {
+            uint8_t q = rgba[i * 4 + c];
+            sum[c] += (double)q / 255.0;
+            hsh ^= q;
+            hsh *= 16777619u;
+        }
+    }
+    for (int c = 0; c < 4; c++) cs.avg[c] = (float)(sum[c] / (double)n);
+    cs.fnv1a = hsh;
+    return cs;
+}
+
+inline std::string FormatRgbaChecksumToken(const RgbaChecksum& cs) {
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "avg_rgba=%.3f,%.3f,%.3f,%.3f#%08x",
+                  cs.avg[0], cs.avg[1], cs.avg[2], cs.avg[3], (unsigned)cs.fnv1a);
+    return std::string(buf);
+}
+
 } // namespace bcn

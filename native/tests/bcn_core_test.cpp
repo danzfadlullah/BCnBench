@@ -86,5 +86,56 @@ int main() {
     assert(p0 != p1 && p1 != p2 && p2 != p3 && p0 != p3);
     std::printf("PASS: MakeTestImageRGBA\n");
 
+    // 5. WriteBenchmarkReport extended telemetry & no benchmark score
+    {
+        bcn::ReportInfo rep;
+        rep.platformLabel = "Host Unit Test";
+        rep.sceneName = "Temple Courtyard (Game Scene)";
+        rep.gpuName = "Test GPU";
+        rep.driverDetail = "Direct3D 11 (FL 11_0)";
+        rep.driverVersion = "31.0.101.5555";
+        rep.shaderModel = "SM5.0 (FL 11_0)";
+        rep.presentInterval = 1;
+        rep.textureSeed = 0xBC702026u;
+        rep.sceneChecksum = "courtyard@10s_RAW RGBA8:avg_rgba=0.250,0.300,0.350,1.000#deadbeef";
+        rep.benchDone = true;
+        rep.benchFps[bcn::MODE_BC5] = 120.0;
+        bcn::FormatTelemetrySummary bc5Sum{};
+        bc5Sum.valid = true;
+        bc5Sum.avgFps = 120.0;
+        bc5Sum.avgMs = 8.33;
+        bc5Sum.onePercentLowFps = 95.0;
+        bc5Sum.p99Ms = 10.52;
+        bc5Sum.minMs = 7.80;
+        bc5Sum.maxMs = 11.20;
+        bc5Sum.measuredFrames = 180;
+        bc5Sum.warmupFrames = 90;
+        bc5Sum.seamFrames = 1;
+        bc5Sum.diffuseVramBytes = 1048576;
+        bc5Sum.normalVramBytes = 262144;
+        bc5Sum.totalVramBytes = 1310720;
+        bc5Sum.diffuseFmtLabel = "RGBA8 (kept)";
+        bc5Sum.normalFmtLabel = "BC5_UNORM";
+        rep.benchTelemetry[bcn::MODE_BC5] = bc5Sum;
+
+        const char* repPath = "/tmp/bcn_report_unit_test.txt";
+        assert(bcn::WriteBenchmarkReport(repPath, rep));
+        std::ifstream ifs(repPath);
+        std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        ifs.close();
+        std::remove(repPath);
+
+        assert(txt.find("Temple Courtyard (Game Scene)") != std::string::npos);
+        assert(txt.find("31.0.101.5555") != std::string::npos);
+        assert(txt.find("SM5.0 (FL 11_0)") != std::string::npos);
+        assert(txt.find("0xBC702026") != std::string::npos);
+        assert(txt.find("Present Int   : 1") != std::string::npos);
+        assert(txt.find("RGBA8 (kept)") != std::string::npos);
+        assert(txt.find("BC5_UNORM") != std::string::npos);
+        assert(txt.find("No Score") != std::string::npos);
+        assert(txt.find("courtyard@10s_RAW RGBA8") != std::string::npos);
+        std::printf("PASS: WriteBenchmarkReport\n");
+    }
+
     return 0;
 }

@@ -543,10 +543,35 @@ inline void BuildProceduralGameTextures(TexPreset preset, int size, std::vector<
     }
 }
 
+struct FormatTelemetrySummary {
+    bool valid = false;
+    double avgFps = 0.0;
+    double avgMs = 0.0;
+    double onePercentLowFps = 0.0;
+    double p99Ms = 0.0;
+    double minMs = 0.0;
+    double maxMs = 0.0;
+    int measuredFrames = 0;
+    int warmupFrames = 0;
+    int seamFrames = 0;
+    size_t diffuseVramBytes = 0;
+    size_t normalVramBytes = 0;
+    size_t totalVramBytes = 0;
+    std::string diffuseFmtLabel;
+    std::string normalFmtLabel;
+};
+
 struct ReportInfo {
     std::string platformLabel;
     std::string gpuName;
     std::string driverDetail;
+    std::string driverVersion;
+    std::string sceneName = "Classic Cube (PBR Test)";
+    std::string shaderModel;
+    int presentInterval = 0;
+    uint32_t textureSeed = 0xBC702026u;
+    std::string warmupRule = "First 1000 ms per format pass discarded (first format pass may include initial shader/PSO/DXVK compile if >1000 ms); camera loop seam frames included consistently";
+    std::string sceneChecksum;
     bool supBC1 = false;
     bool supBC3 = false;
     bool supBC4 = false;
@@ -557,8 +582,10 @@ struct ReportInfo {
     int resolution = 256;
     TexMode activeMode = MODE_BC7;
     double liveFps = 0.0;
+    double liveOnePercentLowFps = 0.0;
     bool benchDone = false;
     double benchFps[MODE_INTERACTIVE_COUNT] = {};
+    FormatTelemetrySummary benchTelemetry[MODE_INTERACTIVE_COUNT]{};
     std::string diagError;
     std::vector<std::string> diagLines;
 };
@@ -567,23 +594,56 @@ inline bool WriteBenchmarkReport(const char* filePath, const ReportInfo& info) {
     std::ofstream f(filePath);
     if (!f) return false;
     f << "=== BCn Bench Report (" << info.platformLabel << ") ===\n";
-    f << "GPU Adapter : " << info.gpuName << "\n";
-    f << "Driver/API  : " << info.driverDetail << "\n";
-    f << "BC1 (DXT1)  : " << (info.supBC1 ? "SUPPORTED" : "UNAVAILABLE") << "\n";
-    f << "BC3 (DXT5)  : " << (info.supBC3 ? "SUPPORTED" : "UNAVAILABLE") << "\n";
-    f << "BC4 (RGTC1) : " << (info.supBC4 ? "SUPPORTED" : "UNAVAILABLE") << "\n";
-    f << "BC5 (RGTC2) : " << (info.supBC5 ? "SUPPORTED" : "UNAVAILABLE") << "\n";
-    f << "BC6H (HDR)  : " << (info.supBC6H ? "SUPPORTED" : "UNAVAILABLE") << "\n";
-    f << "BC7 (BPTC)  : " << (info.supBC7 ? "SUPPORTED" : "UNAVAILABLE") << "\n";
-    f << "Test Config : " << kPresetNames[info.preset] << " @ " << info.resolution << "x" << info.resolution << "\n";
+    f << "Scene         : " << info.sceneName << "\n";
+    f << "GPU Adapter   : " << info.gpuName << "\n";
+    f << "Driver/API    : " << info.driverDetail << "\n";
+    if (!info.driverVersion.empty()) {
+        f << "Driver Ver    : " << info.driverVersion << "\n";
+    }
+    if (!info.shaderModel.empty()) {
+        f << "Shader Model  : " << info.shaderModel << "\n";
+    }
+    f << "Resolution    : " << info.resolution << "x" << info.resolution << "\n";
+    f << "Present Int   : " << info.presentInterval << (info.presentInterval ? " (VSync On)" : " (Immediate/Uncapped)") << "\n";
+    char seedBuf[32];
+    std::snprintf(seedBuf, sizeof(seedBuf), "0x%08X", (unsigned)info.textureSeed);
+    f << "Texture Seed  : " << seedBuf << "\n";
+    f << "Warmup Rule   : " << info.warmupRule << "\n";
+    if (!info.sceneChecksum.empty()) {
+        f << "Scene Checksum: " << info.sceneChecksum << "\n";
+    }
+    f << "BC1 (DXT1)    : " << (info.supBC1 ? "SUPPORTED" : "UNAVAILABLE") << "\n";
+    f << "BC3 (DXT5)    : " << (info.supBC3 ? "SUPPORTED" : "UNAVAILABLE") << "\n";
+    f << "BC4 (RGTC1)   : " << (info.supBC4 ? "SUPPORTED" : "UNAVAILABLE") << "\n";
+    f << "BC5 (RGTC2)   : " << (info.supBC5 ? "SUPPORTED" : "UNAVAILABLE") << "\n";
+    f << "BC6H (HDR)    : " << (info.supBC6H ? "SUPPORTED" : "UNAVAILABLE") << "\n";
+    f << "BC7 (BPTC)    : " << (info.supBC7 ? "SUPPORTED" : "UNAVAILABLE") << "\n";
+    f << "Cube Preset   : " << kPresetNames[info.preset] << "\n";
     if (info.liveFps > 0.0) {
-        f << "Active Mode : " << kModeNames[info.activeMode] << "\n";
-        f << "Live FPS    : " << info.liveFps << "\n";
+        f << "Active Mode   : " << kModeNames[info.activeMode] << "\n";
+        f << "Live FPS      : " << info.liveFps;
+        if (info.liveOnePercentLowFps > 0.0) {
+            f << " (1% Low: " << info.liveOnePercentLowFps << " FPS)";
+        }
+        f << "\n";
     }
     if (info.benchDone) {
-        f << "\n--- Automated Benchmark Results ---\n";
+        f << "\n--- Automated Benchmark Results (No Score) ---\n";
         for (int i = 0; i < MODE_INTERACTIVE_COUNT; i++) {
-            if (info.benchFps[i] > 0.0) {
+            const FormatTelemetrySummary& t = info.benchTelemetry[i];
+            if (t.valid) {
+                char rowBuf[384];
+                std::snprintf(rowBuf, sizeof(rowBuf),
+                    "%-14s : Avg %.1f FPS (%.2f ms) | 1%% Low %.1f FPS (P99 %.2f ms) | Min/Max %.2f/%.2f ms | Frames %d (warmup %d, seam %d) | VRAM %.1f KB [Diff: %s %.1f KB + Norm: %s %.1f KB]\n",
+                    kModeNames[i], t.avgFps, t.avgMs, t.onePercentLowFps, t.p99Ms,
+                    t.minMs, t.maxMs, t.measuredFrames, t.warmupFrames, t.seamFrames,
+                    (double)t.totalVramBytes / 1024.0,
+                    t.diffuseFmtLabel.empty() ? "N/A" : t.diffuseFmtLabel.c_str(),
+                    (double)t.diffuseVramBytes / 1024.0,
+                    t.normalFmtLabel.empty() ? "N/A" : t.normalFmtLabel.c_str(),
+                    (double)t.normalVramBytes / 1024.0);
+                f << rowBuf;
+            } else if (info.benchFps[i] > 0.0) {
                 f << kModeNames[i] << " : " << info.benchFps[i] << " FPS\n";
             }
         }
@@ -591,7 +651,7 @@ inline bool WriteBenchmarkReport(const char* filePath, const ReportInfo& info) {
     if (!info.diagError.empty() || !info.diagLines.empty()) {
         f << "\n--- Shader & Device Diagnostics ---\n";
         if (!info.diagError.empty()) {
-            f << "Init Error  : " << info.diagError << "\n";
+            f << "Init Error    : " << info.diagError << "\n";
         }
         for (const auto& dl : info.diagLines) {
             f << dl << "\n";

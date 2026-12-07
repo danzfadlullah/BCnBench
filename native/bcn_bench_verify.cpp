@@ -684,6 +684,9 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
                         Delta d = ComputeDelta(gpuRgba.data(), vc.w, vc.h, vc.w * 4, ref, chans, SNORM_NONE);
                         float sliceDelta = MaxDeltaAcrossChannels(d, chans);
                         worstDelta = std::max(worstDelta, sliceDelta);
+                        if (z == 0) {
+                            appendNote(FormatRgbaChecksumToken(ComputeRgbaChecksum(gpuRgba.data(), vc.w, vc.h, false)));
+                        }
                         if (sliceDelta > row.limit) {
                             maybeDumpRowPng(gpuRgba.data(), ref, vc.w, vc.h, false, ref.snorm);
                         }
@@ -787,6 +790,10 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
                         }
 
                         if (extraReason.empty()) {
+                            if (layer == 0 && m == 0) {
+                                appendNote(FormatRgbaChecksumToken(ComputeRgbaChecksum(
+                                    gpuRgba.data(), mw, mh, ref.snorm && snMode == SNORM_NONE)));
+                            }
                             Delta d = ComputeDelta(gpuRgba.data(), mw, mh, mw * 4, ref, chans, snMode);
                             float mipDelta = MaxDeltaAcrossChannels(d, chans);
                             worstDelta = std::max(worstDelta, mipDelta);
@@ -898,6 +905,7 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
                     ComputeRawRange(gpuRgba.data(), 64, 64, ChannelsRGB(), &r.raw_min, &r.raw_max);
                     Delta d = ComputeDelta(gpuRgba.data(), 64, 64, 64 * 4, ref, ChannelsRGB(), SNORM_NONE);
                     r.max_delta = MaxDeltaAcrossChannels(d, ChannelsRGB());
+                    r.note += std::string(",") + FormatRgbaChecksumToken(ComputeRgbaChecksum(gpuRgba.data(), 64, 64, false));
                     if (opt.dump_png && r.max_delta > r.limit) {
                         CreateDirectoryA("BCnBench_Dumps", nullptr);
                         std::string prefix = WriteFailPngPair(
@@ -965,12 +973,13 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
                         Delta d = ComputeDelta(gpuRgba.data(), 64, 64, 64 * 4, ref, ChannelsRGB(), SNORM_NONE);
                         r.max_delta = MaxDeltaAcrossChannels(d, ChannelsRGB());
                         unormOk = (r.max_delta <= r.limit);
+                        dumpNote = std::string(",") + FormatRgbaChecksumToken(ComputeRgbaChecksum(gpuRgba.data(), 64, 64, false));
                         if (!unormOk && opt.dump_png) {
                             CreateDirectoryA("BCnBench_Dumps", nullptr);
                             std::string prefix = WriteFailPngPair(
                                 ApiTag(opt.api), VariantArchTag(), r.case_name,
                                 gpuRgba.data(), ref.rgba.data(), 64, 64, false, false);
-                            if (!prefix.empty()) dumpNote = std::string(",dump=") + prefix;
+                            if (!prefix.empty()) dumpNote += std::string(",dump=") + prefix;
                         }
                     }
                     srvU->Release();
@@ -1050,12 +1059,15 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
             r.max_delta = (uOk && sOk) ? dSrgb : 1.0f;
             if (!uOk || !sOk) r.reason = "readback_failed";
             std::string dumpNote;
-            if (opt.dump_png && uOk && sOk && r.max_delta > r.limit && !lastGpuSrgb.empty()) {
-                CreateDirectoryA("BCnBench_Dumps", nullptr);
-                std::string prefix = WriteFailPngPair(
-                    ApiTag(opt.api), VariantArchTag(), r.case_name,
-                    lastGpuSrgb.data(), linRef.rgba.data(), 64, 64, false, false);
-                if (!prefix.empty()) dumpNote = std::string(",dump=") + prefix;
+            if (uOk && sOk && !lastGpuSrgb.empty()) {
+                dumpNote = std::string(",") + FormatRgbaChecksumToken(ComputeRgbaChecksum(lastGpuSrgb.data(), 64, 64, false));
+                if (opt.dump_png && r.max_delta > r.limit) {
+                    CreateDirectoryA("BCnBench_Dumps", nullptr);
+                    std::string prefix = WriteFailPngPair(
+                        ApiTag(opt.api), VariantArchTag(), r.case_name,
+                        lastGpuSrgb.data(), linRef.rgba.data(), 64, 64, false, false);
+                    if (!prefix.empty()) dumpNote += std::string(",dump=") + prefix;
+                }
             }
             char nbuf[256];
             std::snprintf(nbuf, sizeof(nbuf), "unorm_delta=%.4f,srgb_delta=%.4f%s", dUnorm, dSrgb, dumpNote.c_str());
@@ -1116,12 +1128,13 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
                         ComputeRawRange(gpuRgba.data(), 1024, 1024, ChannelsRGBA(), &r.raw_min, &r.raw_max);
                         Delta d = ComputeDelta(gpuRgba.data(), 1024, 1024, 1024 * 4, ref, ChannelsRGBA(), SNORM_NONE);
                         r.max_delta = MaxDeltaAcrossChannels(d, ChannelsRGBA());
+                        dumpNote = std::string(",") + FormatRgbaChecksumToken(ComputeRgbaChecksum(gpuRgba.data(), 1024, 1024, false));
                         if (opt.dump_png && r.max_delta > r.limit) {
                             CreateDirectoryA("BCnBench_Dumps", nullptr);
                             std::string prefix = WriteFailPngPair(
                                 ApiTag(opt.api), VariantArchTag(), r.case_name,
                                 gpuRgba.data(), ref.rgba.data(), 1024, 1024, false, false);
-                            if (!prefix.empty()) dumpNote = std::string(",dump=") + prefix;
+                            if (!prefix.empty()) dumpNote += std::string(",dump=") + prefix;
                         }
                     } else {
                         r.reason = "readback_failed"; r.max_delta = 1.0f;
@@ -1178,12 +1191,13 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
                         ComputeRawRange(gpuRgba.data(), 64, 64, ChannelsRGB(), &r.raw_min, &r.raw_max);
                         Delta d = ComputeDelta(gpuRgba.data(), 64, 64, 64 * 4, ref, ChannelsRGB(), SNORM_NONE);
                         r.max_delta = MaxDeltaAcrossChannels(d, ChannelsRGB());
+                        r.note = FormatRgbaChecksumToken(ComputeRgbaChecksum(gpuRgba.data(), 64, 64, false));
                         if (opt.dump_png && r.max_delta > r.limit) {
                             CreateDirectoryA("BCnBench_Dumps", nullptr);
                             std::string prefix = WriteFailPngPair(
                                 ApiTag(opt.api), VariantArchTag(), r.case_name,
                                 gpuRgba.data(), ref.rgba.data(), 64, 64, false, false);
-                            if (!prefix.empty()) r.note = std::string("dump=") + prefix;
+                            if (!prefix.empty()) r.note += std::string(",dump=") + prefix;
                         }
                     } else {
                         r.reason = "readback_failed"; r.max_delta = 1.0f;

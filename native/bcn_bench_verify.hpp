@@ -133,6 +133,7 @@ struct ApiCapabilities {
     bool available = false;
     std::string gpuName = "Unknown GPU";
     std::string apiDetail;
+    std::string driverVersion;
     std::string unavailableReason;
     unsigned int vendorId = 0;
     unsigned int deviceId = 0;

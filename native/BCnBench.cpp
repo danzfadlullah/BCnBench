@@ -20,6 +20,8 @@
 #include "bcn_dx9.hpp"
 #include "bcn_dx12.hpp"
 #include "bcn_options.hpp"
+#include "bcn_png.hpp"
+#include "bcn_scene.hpp"
 
 #ifndef D3D_FEATURE_LEVEL_11_1
 #define D3D_FEATURE_LEVEL_11_1 ((D3D_FEATURE_LEVEL)0xb100)
@@ -82,6 +84,147 @@ float4 PSMain(PSIn input) : SV_TARGET {
 }
 )";
 
+static const char* kDx11CourtyardShadowHlsl = R"(
+cbuffer ObjCB : register(b1) {
+    float4x4 mvp;
+    float4x4 model;
+    float4x4 lightMvp;
+    float4 matParam;
+    float4 tintEmissive;
+};
+
+struct VSIn {
+    float3 pos : POSITION;
+    float3 norm : NORMAL;
+    float3 tan : TANGENT;
+    float2 uv : TEXCOORD0;
+};
+
+float4 ShadowVSMain(VSIn input) : SV_POSITION {
+    return mul(float4(input.pos, 1.0f), lightMvp);
+}
+)";
+
+static const char* kDx11CourtyardHlsl = R"(
+cbuffer SceneCB : register(b0) {
+    float4 camPosFog;
+    float4 sunDir;
+    float4 sunCol;
+    float4 pt0Pos;
+    float4 pt0Col;
+    float4 pt1Pos;
+    float4 pt1Col;
+    float4 fogCol;
+};
+
+cbuffer ObjCB : register(b1) {
+    float4x4 mvp;
+    float4x4 model;
+    float4x4 lightMvp;
+    float4 matParam;     // x = roughness, y = metallic, z = shadowSize, w = shadowEnabled
+    float4 tintEmissive; // xyz = tint, w = emissive
+};
+
+Texture2D texDiffuse : register(t0);
+Texture2D texNormal  : register(t1);
+Texture2D<float> texShadow : register(t2);
+SamplerState sampLinear : register(s0);
+SamplerState sampPoint  : register(s1);
+
+struct VSIn {
+    float3 pos : POSITION;
+    float3 norm : NORMAL;
+    float3 tan : TANGENT;
+    float2 uv : TEXCOORD0;
+};
+
+struct PSIn {
+    float4 svPos    : SV_POSITION;
+    float3 worldPos : TEXCOORD0;
+    float3 worldN   : TEXCOORD1;
+    float3 worldT   : TEXCOORD2;
+    float3 worldB   : TEXCOORD3;
+    float4 lightPos : TEXCOORD4;
+    float2 uv       : TEXCOORD5;
+};
+
+PSIn VSMain(VSIn input) {
+    PSIn o;
+    o.svPos = mul(float4(input.pos, 1.0f), mvp);
+    o.worldPos = mul(float4(input.pos, 1.0f), model).xyz;
+    o.worldN = normalize(mul(input.norm, (float3x3)model));
+    o.worldT = normalize(mul(input.tan, (float3x3)model));
+    o.worldB = cross(o.worldN, o.worldT);
+    o.lightPos = mul(float4(input.pos, 1.0f), lightMvp);
+    o.uv = input.uv;
+    return o;
+}
+
+float EvalPcfShadow(float4 lp, float ndotl) {
+    if (matParam.w < 0.5f) return 1.0f;
+    float3 ndc = lp.xyz / max(1e-4f, lp.w);
+    float2 suv = float2(ndc.x * 0.5f + 0.5f, -ndc.y * 0.5f + 0.5f);
+    if (suv.x < 0.0f || suv.x > 1.0f || suv.y < 0.0f || suv.y > 1.0f || ndc.z > 1.0f) return 1.0f;
+    float bias = max(0.0015f, 0.005f * (1.0f - ndotl));
+    float dRef = ndc.z - bias;
+    float o = 1.25f / max(256.0f, matParam.z);
+    float s0 = (texShadow.SampleLevel(sampPoint, suv + float2(-o, -o), 0).r >= dRef) ? 1.0f : 0.0f;
+    float s1 = (texShadow.SampleLevel(sampPoint, suv + float2( o, -o), 0).r >= dRef) ? 1.0f : 0.0f;
+    float s2 = (texShadow.SampleLevel(sampPoint, suv + float2(-o,  o), 0).r >= dRef) ? 1.0f : 0.0f;
+    float s3 = (texShadow.SampleLevel(sampPoint, suv + float2( o,  o), 0).r >= dRef) ? 1.0f : 0.0f;
+    return 0.25f * (s0 + s1 + s2 + s3);
+}
+
+float4 PSMain(PSIn input) : SV_TARGET {
+    float3 albedo = texDiffuse.Sample(sampLinear, input.uv).rgb * tintEmissive.xyz;
+    float2 nXY = texNormal.Sample(sampLinear, input.uv).xy * 2.0f - 1.0f;
+    float nZ = sqrt(saturate(1.0f - dot(nXY, nXY)));
+    float3 N = normalize(input.worldT * nXY.x + input.worldB * nXY.y + input.worldN * nZ);
+    float3 V = normalize(camPosFog.xyz - input.worldPos);
+
+    float rough = clamp(matParam.x, 0.12f, 0.96f);
+    float metal = matParam.y;
+    float shininess = lerp(72.0f, 8.0f, rough);
+    float3 diffCol = albedo * (1.0f - 0.85f * metal);
+    float3 specCol = lerp(float3(0.04f, 0.04f, 0.04f), albedo, metal);
+
+    float3 Ls = normalize(sunDir.xyz);
+    float ndotlS = saturate(dot(N, Ls));
+    float shadow = EvalPcfShadow(input.lightPos, ndotlS);
+    float3 Hs = normalize(Ls + V);
+    float specS = pow(saturate(dot(N, Hs)), shininess) * lerp(0.85f, 0.12f, rough);
+    float3 lit = (diffCol * ndotlS + specCol * specS) * sunCol.rgb * shadow;
+
+    float3 d0 = pt0Pos.xyz - input.worldPos;
+    float att0 = 1.0f / (1.0f + 0.18f * dot(d0, d0));
+    float3 L0 = normalize(d0);
+    float ndl0 = saturate(dot(N, L0));
+    float3 H0 = normalize(L0 + V);
+    float sp0 = pow(saturate(dot(N, H0)), shininess) * lerp(0.7f, 0.1f, rough);
+    lit += (diffCol * ndl0 + specCol * sp0) * pt0Col.rgb * att0;
+
+    float3 d1 = pt1Pos.xyz - input.worldPos;
+    float att1 = 1.0f / (1.0f + 0.22f * dot(d1, d1));
+    float3 L1 = normalize(d1);
+    float ndl1 = saturate(dot(N, L1));
+    float3 H1 = normalize(L1 + V);
+    float sp1 = pow(saturate(dot(N, H1)), shininess) * lerp(0.7f, 0.1f, rough);
+    lit += (diffCol * ndl1 + specCol * sp1) * pt1Col.rgb * att1;
+
+    float hemi = 0.5f + 0.5f * N.y;
+    lit += diffCol * lerp(float3(0.06f, 0.07f, 0.10f), float3(0.18f, 0.20f, 0.25f), hemi);
+
+    float emis = tintEmissive.w;
+    float runeGlow = saturate((albedo.b - albedo.r) * 1.8f) * emis;
+    lit += albedo * (runeGlow * 1.45f + max(0.0f, emis - 0.9f) * 0.5f);
+
+    float dist = length(camPosFog.xyz - input.worldPos);
+    float fogT = 1.0f - exp(-pow(dist * camPosFog.w, 1.4f));
+    lit = lerp(lit, fogCol.rgb, saturate(fogT));
+    return float4(saturate(lit), 1.0f);
+}
+)";
+
 struct Dx11Vertex {
     float px, py, pz;
     float nx, ny, nz;
@@ -93,6 +236,25 @@ struct Dx11FrameCB {
     float mvp[16];
     float model[16];
     float lightDirMode[4];
+};
+
+struct Dx11SceneCB {
+    float camPosFog[4];
+    float sunDir[4];
+    float sunCol[4];
+    float pt0Pos[4];
+    float pt0Col[4];
+    float pt1Pos[4];
+    float pt1Col[4];
+    float fogCol[4];
+};
+
+struct Dx11ObjCB {
+    float mvp[16];
+    float model[16];
+    float lightMvp[16];
+    float matParam[4];
+    float tintEmissive[4];
 };
 
 static bool CheckDxgiSupport(ID3D11Device* dev, DXGI_FORMAT fmt, UINT* outSup = nullptr) {
@@ -146,6 +308,16 @@ static void ProbeCapabilitiesDx11(bcn::ApiCapabilities* out) {
             out->deviceId = desc.DeviceId;
             out->vramMB = (unsigned long long)(desc.DedicatedVideoMemory / (1024ULL * 1024ULL));
         }
+        LARGE_INTEGER umdVer{};
+        if (SUCCEEDED(adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &umdVer))) {
+            char dv[64];
+            std::snprintf(dv, sizeof(dv), "%u.%u.%u.%u",
+                          (unsigned)HIWORD(umdVer.HighPart),
+                          (unsigned)LOWORD(umdVer.HighPart),
+                          (unsigned)HIWORD(umdVer.LowPart),
+                          (unsigned)LOWORD(umdVer.LowPart));
+            out->driverVersion = dv;
+        }
         adapter->Release();
         dxgiDev->Release();
     } else if (dxgiDev) {
@@ -179,17 +351,20 @@ static void ProbeCapabilitiesDx11(bcn::ApiCapabilities* out) {
     };
 
     std::string rep;
-    char hdrBuf[512];
+    char hdrBuf[640];
     std::snprintf(hdrBuf, sizeof(hdrBuf),
         "=== %s Hardware Capability Dump ===\r\n"
         "API        : %s\r\n"
         "Adapter    : %s\r\n"
+        "Driver Ver : %s\r\n"
         "Vendor/Dev : 0x%04X / 0x%04X\r\n"
         "VRAM       : %llu MB\r\n"
         "RT Support : R32G32B32A32F=%s | R16G16B16A16F=%s | R8G8B8A8=%s\r\n\r\n"
         "DXGI Format    | SupportMask | Flags\r\n"
         "---------------+-------------+-------------------------------\r\n",
-        bcn::VariantAppTitle(), det, out->gpuName.c_str(), out->vendorId, out->deviceId, out->vramMB,
+        bcn::VariantAppTitle(), det, out->gpuName.c_str(),
+        out->driverVersion.empty() ? "Unknown" : out->driverVersion.c_str(),
+        out->vendorId, out->deviceId, out->vramMB,
         rtSup(DXGI_FORMAT_R32G32B32A32_FLOAT) ? "YES" : "NO",
         rtSup(DXGI_FORMAT_R16G16B16A16_FLOAT) ? "YES" : "NO",
         rtSup(DXGI_FORMAT_R8G8B8A8_UNORM) ? "YES" : "NO");
@@ -232,6 +407,8 @@ static void ProbeCapabilitiesDx11(bcn::ApiCapabilities* out) {
     dev->Release();
 }
 
+static constexpr int kDx11ShadowSize = 1024;
+
 struct Dx11BenchContext {
     ID3D11Device* dev = nullptr;
     ID3D11DeviceContext* ctx = nullptr;
@@ -240,13 +417,40 @@ struct Dx11BenchContext {
     ID3D11DepthStencilView* dsv = nullptr;
     ID3D11VertexShader* vs = nullptr;
     ID3D11PixelShader* ps = nullptr;
+    ID3D11VertexShader* shadowVs = nullptr;
     ID3D11InputLayout* il = nullptr;
     ID3D11Buffer* vb = nullptr;
     ID3D11Buffer* ib = nullptr;
     ID3D11Buffer* cb = nullptr;
+    ID3D11Buffer* sceneCb = nullptr;
+    ID3D11Buffer* objCb = nullptr;
     ID3D11SamplerState* samp = nullptr;
+    ID3D11SamplerState* sampPoint = nullptr;
+    ID3D11RasterizerState* rsShadow = nullptr;
+    ID3D11DepthStencilView* shadowDsv = nullptr;
+    ID3D11ShaderResourceView* shadowSrv = nullptr;
+
+    // Classic Cube SRVs & VRAM
     ID3D11ShaderResourceView* srvs[bcn::MODE_INTERACTIVE_COUNT]{};
     size_t vramBytes[bcn::MODE_INTERACTIVE_COUNT]{};
+
+    // Courtyard SRVs & VRAM (4 materials x 5 modes; BC5 keeps RGBA8 diffuse + BC5 normal)
+    ID3D11ShaderResourceView* ctDiff[bcn::MAT_COUNT][bcn::MODE_INTERACTIVE_COUNT]{};
+    ID3D11ShaderResourceView* ctNorm[bcn::MAT_COUNT][bcn::MODE_INTERACTIVE_COUNT]{};
+    size_t ctDiffVram[bcn::MODE_INTERACTIVE_COUNT]{};
+    size_t ctNormVram[bcn::MODE_INTERACTIVE_COUNT]{};
+
+    bcn::CourtyardMeshBundle courtyardMesh;
+    std::vector<bcn::SceneDrawBatch> courtyardDraws;
+    bcn::CourtyardLights courtyardLights{};
+
+    bcn::BenchScene scene = bcn::SCENE_CUBE;
+    int presentInterval = 0;
+    uint32_t texSeed = bcn::kDefaultTexSeed;
+    std::string shaderModelLabel = "SM4.0";
+    int drawCallsPerFrame = 1;
+    int triangleCount = 12;
+
     int width = 1;
     int height = 1;
 
@@ -299,13 +503,17 @@ struct Dx11BenchContext {
         return srv;
     }
 
-    bool Init(HWND renderHwnd, int w, int h, bcn::TexPreset preset, int resolution,
+    bool Init(HWND renderHwnd, int w, int h, bcn::BenchScene inScene, bcn::TexPreset preset,
+              int resolution, int inPresentInterval, uint32_t inTexSeed,
               const bcn::ApiCapabilities& caps, std::string* errOut, bcn::ShaderDiagLog* diagOut = nullptr) {
         Shutdown();
         bcn::ShaderDiagLog localDiag;
         bcn::ShaderDiagLog* diag = diagOut ? diagOut : &localDiag;
         diag->Clear();
 
+        scene = inScene;
+        presentInterval = inPresentInterval;
+        texSeed = inTexSeed;
         width = std::max(1, w);
         height = std::max(1, h);
 
@@ -331,6 +539,7 @@ struct Dx11BenchContext {
             return false;
         }
         std::string capsStr = std::string("fl=") + FeatureLevelStr11(fl);
+        shaderModelLabel = std::string("SM4.0 (FL ") + FeatureLevelStr11(fl) + ")";
         CreateTargets((UINT)width, (UINT)height);
         if (!rtv || !dsv) {
             diag->Record("dx11", "bench_create_targets", "RTV/DSV", (uint32_t)E_FAIL, capsStr,
@@ -357,15 +566,16 @@ struct Dx11BenchContext {
             return std::string(static_cast<const char*>(b->GetBufferPointer()), b->GetBufferSize());
         };
 
+        const char* hlslSrc = (scene == bcn::SCENE_CUBE) ? kDx11HlslSource : kDx11CourtyardHlsl;
         ID3DBlob* vsBlob = nullptr;
         ID3DBlob* psBlob = nullptr;
         ID3DBlob* errBlob = nullptr;
-        HRESULT hrVsC = pCompile(kDx11HlslSource, std::strlen(kDx11HlslSource), nullptr, nullptr, nullptr,
+        HRESULT hrVsC = pCompile(hlslSrc, std::strlen(hlslSrc), nullptr, nullptr, nullptr,
                                  "VSMain", "vs_4_0", 0, 0, &vsBlob, &errBlob);
         diag->Record("dx11", "bench_compile_vs", "vs_4_0", (uint32_t)hrVsC, capsStr, blobMsg(errBlob));
         if (errBlob) { errBlob->Release(); errBlob = nullptr; }
 
-        HRESULT hrPsC = pCompile(kDx11HlslSource, std::strlen(kDx11HlslSource), nullptr, nullptr, nullptr,
+        HRESULT hrPsC = pCompile(hlslSrc, std::strlen(hlslSrc), nullptr, nullptr, nullptr,
                                  "PSMain", "ps_4_0", 0, 0, &psBlob, &errBlob);
         diag->Record("dx11", "bench_compile_ps", "ps_4_0", (uint32_t)hrPsC, capsStr, blobMsg(errBlob));
         if (errBlob) { errBlob->Release(); errBlob = nullptr; }
@@ -389,7 +599,7 @@ struct Dx11BenchContext {
             { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,    0, 36, D3D11_INPUT_PER_VERTEX_DATA, 0 },
         };
         HRESULT hrIl = dev->CreateInputLayout(ied, 4, vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), &il);
-        diag->Record("dx11", "bench_create_il", "cube", (uint32_t)hrIl, capsStr, FAILED(hrIl) ? "CreateInputLayout failed" : "");
+        diag->Record("dx11", "bench_create_il", "mesh", (uint32_t)hrIl, capsStr, FAILED(hrIl) ? "CreateInputLayout failed" : "");
         vsBlob->Release();
         psBlob->Release();
 
@@ -399,7 +609,56 @@ struct Dx11BenchContext {
             return false;
         }
 
-        const Dx11Vertex verts[] = {
+        // Shadow shader & depth target for Temple Courtyard
+        if (scene == bcn::SCENE_COURTYARD) {
+            ID3DBlob* svsBlob = nullptr;
+            HRESULT hrSvsC = pCompile(kDx11CourtyardShadowHlsl, std::strlen(kDx11CourtyardShadowHlsl), nullptr, nullptr, nullptr,
+                                      "ShadowVSMain", "vs_4_0", 0, 0, &svsBlob, &errBlob);
+            if (errBlob) { errBlob->Release(); errBlob = nullptr; }
+            if (SUCCEEDED(hrSvsC) && svsBlob) {
+                dev->CreateVertexShader(svsBlob->GetBufferPointer(), svsBlob->GetBufferSize(), nullptr, &shadowVs);
+                svsBlob->Release();
+            }
+
+            D3D11_TEXTURE2D_DESC sd{};
+            sd.Width = kDx11ShadowSize;
+            sd.Height = kDx11ShadowSize;
+            sd.MipLevels = 1;
+            sd.ArraySize = 1;
+            sd.Format = DXGI_FORMAT_R32_TYPELESS;
+            sd.SampleDesc.Count = 1;
+            sd.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
+            ID3D11Texture2D* shTex = nullptr;
+            if (SUCCEEDED(dev->CreateTexture2D(&sd, nullptr, &shTex)) && shTex) {
+                D3D11_DEPTH_STENCIL_VIEW_DESC dsvd{};
+                dsvd.Format = DXGI_FORMAT_D32_FLOAT;
+                dsvd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+                dev->CreateDepthStencilView(shTex, &dsvd, &shadowDsv);
+
+                D3D11_SHADER_RESOURCE_VIEW_DESC srvd{};
+                srvd.Format = DXGI_FORMAT_R32_FLOAT;
+                srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+                srvd.Texture2D.MipLevels = 1;
+                dev->CreateShaderResourceView(shTex, &srvd, &shadowSrv);
+                shTex->Release();
+            }
+
+            D3D11_RASTERIZER_DESC rsd{};
+            rsd.FillMode = D3D11_FILL_SOLID;
+            rsd.CullMode = D3D11_CULL_BACK;
+            rsd.DepthBias = 1500;
+            rsd.SlopeScaledDepthBias = 1.5f;
+            rsd.DepthClipEnable = TRUE;
+            dev->CreateRasterizerState(&rsd, &rsShadow);
+
+            D3D11_SAMPLER_DESC pmd{};
+            pmd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+            pmd.AddressU = pmd.AddressV = pmd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+            pmd.MaxLOD = D3D11_FLOAT32_MAX;
+            dev->CreateSamplerState(&pmd, &sampPoint);
+        }
+
+        const Dx11Vertex kCubeVerts[] = {
             {-1,-1,-1,  0,0,-1, 1,0,0, 0,1}, {-1, 1,-1,  0,0,-1, 1,0,0, 0,0}, { 1, 1,-1,  0,0,-1, 1,0,0, 1,0}, { 1,-1,-1,  0,0,-1, 1,0,0, 1,1},
             { 1,-1, 1,  0,0, 1,-1,0,0, 0,1}, { 1, 1, 1,  0,0, 1,-1,0,0, 0,0}, {-1, 1, 1,  0,0, 1,-1,0,0, 1,0}, {-1,-1, 1,  0,0, 1,-1,0,0, 1,1},
             {-1,-1, 1, -1,0, 0, 0,0,-1, 0,1}, {-1, 1, 1, -1,0, 0, 0,0,-1, 0,0}, {-1, 1,-1, -1,0, 0, 0,0,-1, 1,0}, {-1,-1,-1, -1,0, 0, 0,0,-1, 1,1},
@@ -407,20 +666,54 @@ struct Dx11BenchContext {
             {-1, 1,-1,  0,1, 0, 1,0,0, 0,1}, {-1, 1, 1,  0,1, 0, 1,0,0, 0,0}, { 1, 1, 1,  0,1, 0, 1,0,0, 1,0}, { 1, 1,-1,  0,1, 0, 1,0,0, 1,1},
             {-1,-1, 1,  0,-1,0, 1,0,0, 0,1}, {-1,-1,-1,  0,-1,0, 1,0,0, 0,0}, { 1,-1,-1,  0,-1,0, 1,0,0, 1,0}, { 1,-1, 1,  0,-1,0, 1,0,0, 1,1},
         };
-        const uint16_t inds[] = {
+        const uint16_t kCubeInds[] = {
             0,1,2, 0,2,3, 4,5,6, 4,6,7, 8,9,10, 8,10,11,
             12,13,14, 12,14,15, 16,17,18, 16,18,19, 20,21,22, 20,22,23
         };
-        D3D11_BUFFER_DESC vbd{ sizeof(verts), D3D11_USAGE_IMMUTABLE, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0 };
-        D3D11_SUBRESOURCE_DATA vsd{ verts, 0, 0 };
+
+        const void* vbPtr = nullptr;
+        UINT vbBytes = 0;
+        const void* ibPtr = nullptr;
+        UINT ibBytes = 0;
+        if (scene == bcn::SCENE_CUBE) {
+            vbPtr = kCubeVerts;
+            vbBytes = (UINT)sizeof(kCubeVerts);
+            ibPtr = kCubeInds;
+            ibBytes = (UINT)sizeof(kCubeInds);
+            drawCallsPerFrame = 1;
+            triangleCount = 12;
+        } else {
+            courtyardMesh = bcn::BuildCourtyardStaticGeometry(texSeed);
+            vbPtr = courtyardMesh.vertices.data();
+            vbBytes = (UINT)(courtyardMesh.vertices.size() * sizeof(bcn::SceneVertex));
+            ibPtr = courtyardMesh.indices.data();
+            ibBytes = (UINT)(courtyardMesh.indices.size() * sizeof(uint16_t));
+            bcn::BuildCourtyardDrawList(courtyardMesh, 0.0f, courtyardDraws, courtyardLights);
+            drawCallsPerFrame = (int)courtyardDraws.size();
+            int tris = 0;
+            for (const auto& d : courtyardDraws) tris += (int)(d.indexCount / 3);
+            triangleCount = tris;
+        }
+
+        D3D11_BUFFER_DESC vbd{ vbBytes, D3D11_USAGE_IMMUTABLE, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0 };
+        D3D11_SUBRESOURCE_DATA vsd{ vbPtr, 0, 0 };
         HRESULT hrVb = dev->CreateBuffer(&vbd, &vsd, &vb);
 
-        D3D11_BUFFER_DESC ibd{ sizeof(inds), D3D11_USAGE_IMMUTABLE, D3D11_BIND_INDEX_BUFFER, 0, 0, 0 };
-        D3D11_SUBRESOURCE_DATA isd{ inds, 0, 0 };
+        D3D11_BUFFER_DESC ibd{ ibBytes, D3D11_USAGE_IMMUTABLE, D3D11_BIND_INDEX_BUFFER, 0, 0, 0 };
+        D3D11_SUBRESOURCE_DATA isd{ ibPtr, 0, 0 };
         HRESULT hrIb = dev->CreateBuffer(&ibd, &isd, &ib);
 
-        D3D11_BUFFER_DESC cbd{ sizeof(Dx11FrameCB), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
-        HRESULT hrCb = dev->CreateBuffer(&cbd, nullptr, &cb);
+        HRESULT hrCb = S_OK;
+        if (scene == bcn::SCENE_CUBE) {
+            D3D11_BUFFER_DESC cbd{ sizeof(Dx11FrameCB), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
+            hrCb = dev->CreateBuffer(&cbd, nullptr, &cb);
+        } else {
+            D3D11_BUFFER_DESC scbd{ sizeof(Dx11SceneCB), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
+            HRESULT hrScb = dev->CreateBuffer(&scbd, nullptr, &sceneCb);
+            D3D11_BUFFER_DESC ocbd{ sizeof(Dx11ObjCB), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
+            HRESULT hrOcb = dev->CreateBuffer(&ocbd, nullptr, &objCb);
+            hrCb = FAILED(hrScb) ? hrScb : hrOcb;
+        }
 
         D3D11_SAMPLER_DESC smd{};
         smd.Filter = D3D11_FILTER_ANISOTROPIC;
@@ -429,7 +722,8 @@ struct Dx11BenchContext {
         smd.MaxLOD = D3D11_FLOAT32_MAX;
         HRESULT hrSm = dev->CreateSamplerState(&smd, &samp);
 
-        if (FAILED(hrVb) || FAILED(hrIb) || FAILED(hrCb) || FAILED(hrSm) || !vb || !ib || !cb || !samp) {
+        if (FAILED(hrVb) || FAILED(hrIb) || FAILED(hrCb) || FAILED(hrSm) || !vb || !ib || !samp ||
+            (scene == bcn::SCENE_CUBE && !cb) || (scene == bcn::SCENE_COURTYARD && (!sceneCb || !objCb))) {
             diag->Record("dx11", "bench_create_buffers", "VB/IB/CB/Samp",
                          (uint32_t)(FAILED(hrVb) ? hrVb : (FAILED(hrIb) ? hrIb : (FAILED(hrCb) ? hrCb : hrSm))),
                          capsStr, "Failed to create benchmark buffer/sampler state");
@@ -438,7 +732,7 @@ struct Dx11BenchContext {
             return false;
         }
 
-        if (!BuildTextures(preset, resolution, caps)) {
+        if (!BuildTextures(preset, resolution, texSeed, caps)) {
             if (errOut) *errOut = "Failed to build Direct3D 11 baseline RGBA8 texture";
             Shutdown();
             return false;
@@ -446,39 +740,101 @@ struct Dx11BenchContext {
         return true;
     }
 
-    bool BuildTextures(bcn::TexPreset preset, int resolution, const bcn::ApiCapabilities& caps) {
+    bool BuildTextures(bcn::TexPreset preset, int resolution, uint32_t seed, const bcn::ApiCapabilities& caps) {
+        texSeed = seed;
         for (int i = 0; i < bcn::MODE_INTERACTIVE_COUNT; i++) {
             if (srvs[i]) { srvs[i]->Release(); srvs[i] = nullptr; }
             vramBytes[i] = 0;
+            ctDiffVram[i] = 0;
+            ctNormVram[i] = 0;
+            for (int mat = 0; mat < bcn::MAT_COUNT; mat++) {
+                if (ctDiff[mat][i]) { ctDiff[mat][i]->Release(); ctDiff[mat][i] = nullptr; }
+                if (ctNorm[mat][i]) { ctNorm[mat][i]->Release(); ctNorm[mat][i] = nullptr; }
+            }
         }
-        std::vector<uint8_t> albedo, normal;
-        bcn::BuildProceduralGameTextures(preset, resolution, albedo, normal);
 
-        srvs[bcn::MODE_RAW] = CreateTexSRV(DXGI_FORMAT_R8G8B8A8_UNORM, albedo.data(), resolution, (UINT)(resolution * 4));
-        vramBytes[bcn::MODE_RAW] = albedo.size();
+        if (scene == bcn::SCENE_CUBE) {
+            std::vector<uint8_t> albedo, normal;
+            bcn::BuildProceduralGameTextures(preset, resolution, albedo, normal);
 
-        auto uploadBC = [&](bcn::TexMode m, DXGI_FORMAT fmt, bool sup, const std::vector<uint8_t>& src, int bpb) {
-            if (!sup) return;
-            std::vector<uint8_t> enc = bcn::EncodeImageBCn(m, src, resolution, resolution);
-            vramBytes[m] = enc.size();
-            srvs[m] = CreateTexSRV(fmt, enc.data(), resolution, (UINT)((resolution / 4) * bpb));
-        };
-        uploadBC(bcn::MODE_BC1, DXGI_FORMAT_BC1_UNORM, caps.fmtSupported[bcn::DIAG_BC1], albedo, 8);
-        uploadBC(bcn::MODE_BC3, DXGI_FORMAT_BC3_UNORM, caps.fmtSupported[bcn::DIAG_BC3], albedo, 16);
-        uploadBC(bcn::MODE_BC5, DXGI_FORMAT_BC5_UNORM, caps.fmtSupported[bcn::DIAG_BC5], normal, 16);
-        uploadBC(bcn::MODE_BC7, DXGI_FORMAT_BC7_UNORM, caps.fmtSupported[bcn::DIAG_BC7], albedo, 16);
-        return srvs[bcn::MODE_RAW] != nullptr;
+            srvs[bcn::MODE_RAW] = CreateTexSRV(DXGI_FORMAT_R8G8B8A8_UNORM, albedo.data(), resolution, (UINT)(resolution * 4));
+            vramBytes[bcn::MODE_RAW] = albedo.size();
+
+            auto uploadBC = [&](bcn::TexMode m, DXGI_FORMAT fmt, bool sup, const std::vector<uint8_t>& src, int bpb) {
+                if (!sup) return;
+                std::vector<uint8_t> enc = bcn::EncodeImageBCn(m, src, resolution, resolution);
+                vramBytes[m] = enc.size();
+                srvs[m] = CreateTexSRV(fmt, enc.data(), resolution, (UINT)((resolution / 4) * bpb));
+            };
+            uploadBC(bcn::MODE_BC1, DXGI_FORMAT_BC1_UNORM, caps.fmtSupported[bcn::DIAG_BC1], albedo, 8);
+            uploadBC(bcn::MODE_BC3, DXGI_FORMAT_BC3_UNORM, caps.fmtSupported[bcn::DIAG_BC3], albedo, 16);
+            uploadBC(bcn::MODE_BC5, DXGI_FORMAT_BC5_UNORM, caps.fmtSupported[bcn::DIAG_BC5], normal, 16);
+            uploadBC(bcn::MODE_BC7, DXGI_FORMAT_BC7_UNORM, caps.fmtSupported[bcn::DIAG_BC7], albedo, 16);
+            return srvs[bcn::MODE_RAW] != nullptr;
+        }
+
+        // Temple Courtyard: 4 unique seeded materials x 5 modes; BC5 keeps RGBA8 diffuse + BC5 normal
+        for (int mat = 0; mat < bcn::MAT_COUNT; mat++) {
+            std::vector<uint8_t> albedo, normal;
+            bcn::BuildCourtyardMaterialTextures((bcn::CourtyardMaterialId)mat, resolution, seed, albedo, normal);
+
+            ctDiff[mat][bcn::MODE_RAW] = CreateTexSRV(DXGI_FORMAT_R8G8B8A8_UNORM, albedo.data(), resolution, (UINT)(resolution * 4));
+            ctNorm[mat][bcn::MODE_RAW] = CreateTexSRV(DXGI_FORMAT_R8G8B8A8_UNORM, normal.data(), resolution, (UINT)(resolution * 4));
+            if (ctDiff[mat][bcn::MODE_RAW]) ctDiffVram[bcn::MODE_RAW] += albedo.size();
+            if (ctNorm[mat][bcn::MODE_RAW]) ctNormVram[bcn::MODE_RAW] += normal.size();
+
+            auto uploadMatBC = [&](bcn::TexMode m, DXGI_FORMAT fmt, bool sup, const std::vector<uint8_t>& src, int bpb, bool isNorm) {
+                if (!sup) return;
+                std::vector<uint8_t> enc = bcn::EncodeImageBCn(m, src, resolution, resolution);
+                ID3D11ShaderResourceView* s = CreateTexSRV(fmt, enc.data(), resolution, (UINT)((resolution / 4) * bpb));
+                if (s) {
+                    if (isNorm) {
+                        ctNorm[mat][m] = s;
+                        ctNormVram[m] += enc.size();
+                    } else {
+                        ctDiff[mat][m] = s;
+                        ctDiffVram[m] += enc.size();
+                    }
+                }
+            };
+            uploadMatBC(bcn::MODE_BC1, DXGI_FORMAT_BC1_UNORM, caps.fmtSupported[bcn::DIAG_BC1], albedo, 8,  false);
+            uploadMatBC(bcn::MODE_BC3, DXGI_FORMAT_BC3_UNORM, caps.fmtSupported[bcn::DIAG_BC3], albedo, 16, false);
+            uploadMatBC(bcn::MODE_BC5, DXGI_FORMAT_BC5_UNORM, caps.fmtSupported[bcn::DIAG_BC5], normal, 16, true);
+            uploadMatBC(bcn::MODE_BC7, DXGI_FORMAT_BC7_UNORM, caps.fmtSupported[bcn::DIAG_BC7], albedo, 16, false);
+        }
+        if (ctDiffVram[bcn::MODE_BC1] > 0) ctNormVram[bcn::MODE_BC1] = ctNormVram[bcn::MODE_RAW];
+        if (ctDiffVram[bcn::MODE_BC3] > 0) ctNormVram[bcn::MODE_BC3] = ctNormVram[bcn::MODE_RAW];
+        if (ctNormVram[bcn::MODE_BC5] > 0) ctDiffVram[bcn::MODE_BC5] = ctDiffVram[bcn::MODE_RAW];
+        if (ctDiffVram[bcn::MODE_BC7] > 0) ctNormVram[bcn::MODE_BC7] = ctNormVram[bcn::MODE_RAW];
+        return ctDiff[0][bcn::MODE_RAW] != nullptr;
     }
 
     bool HasMode(bcn::TexMode m) const {
         if (m < 0 || m >= bcn::MODE_INTERACTIVE_COUNT) return false;
-        return srvs[m] != nullptr;
+        if (scene == bcn::SCENE_CUBE) return srvs[m] != nullptr;
+        if (m == bcn::MODE_BC5) return ctNorm[0][bcn::MODE_BC5] != nullptr && ctDiff[0][bcn::MODE_RAW] != nullptr;
+        return ctDiff[0][m] != nullptr;
+    }
+
+    size_t ModeDiffVramBytes(bcn::TexMode m) const {
+        if (m < 0 || m >= bcn::MODE_INTERACTIVE_COUNT) return 0;
+        if (scene == bcn::SCENE_CUBE) return (m == bcn::MODE_BC5) ? 0 : vramBytes[m];
+        return ctDiffVram[m];
+    }
+
+    size_t ModeNormVramBytes(bcn::TexMode m) const {
+        if (m < 0 || m >= bcn::MODE_INTERACTIVE_COUNT) return 0;
+        if (scene == bcn::SCENE_CUBE) return (m == bcn::MODE_BC5) ? vramBytes[m] : 0;
+        return ctNormVram[m];
     }
 
     size_t ModeVramBytes(bcn::TexMode m) const {
-        if (m < 0 || m >= bcn::MODE_INTERACTIVE_COUNT) return 0;
-        return vramBytes[m];
+        return ModeDiffVramBytes(m) + ModeNormVramBytes(m);
     }
+
+    const char* ActiveShaderModel() const { return shaderModelLabel.c_str(); }
+    int DrawCallsPerFrame() const { return drawCallsPerFrame; }
+    int TriangleCount() const { return triangleCount; }
 
     void Resize(int w, int h) {
         if (w < 1 || h < 1 || !sc) return;
@@ -486,63 +842,267 @@ struct Dx11BenchContext {
         CreateTargets((UINT)w, (UINT)h);
     }
 
-    void RenderFrame(float /*dt*/, float angle, bcn::TexMode activeMode) {
-        if (!rtv || !dsv || !ctx || !sc) return;
-        D3D11_VIEWPORT vp{ 0.0f, 0.0f, (float)width, (float)height, 0.0f, 1.0f };
-        ctx->RSSetViewports(1, &vp);
-        ctx->OMSetRenderTargets(1, &rtv, dsv);
+    void RenderSceneToTargets(ID3D11RenderTargetView* targetRtv, ID3D11DepthStencilView* targetDsv,
+                              int targetW, int targetH,
+                              float angle, float sceneTimeSec, bcn::TexMode activeMode) {
+        if (!targetRtv || !targetDsv || !ctx) return;
 
-        const float clearCol[4] = { 0.043f, 0.055f, 0.078f, 1.0f };
-        ctx->ClearRenderTargetView(rtv, clearCol);
-        ctx->ClearDepthStencilView(dsv, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
-
-        float rx[16], ry[16], model[16], view[16], proj[16], mv[16], mvp[16];
-        bcn::MatRotX(0.42f, rx);
-        bcn::MatRotY(angle, ry);
-        bcn::MatMul(ry, rx, model);
-        bcn::MatTrans(0.0f, 0.0f, 3.6f, view);
-        bcn::MatPerspLH(0.85f, (float)width / (float)std::max(1, height), 0.1f, 100.0f, proj);
-        bcn::MatMul(model, view, mv);
-        bcn::MatMul(mv, proj, mvp);
-
-        Dx11FrameCB cbData{};
-        bcn::MatTranspose(mvp, cbData.mvp);
-        bcn::MatTranspose(model, cbData.model);
-        cbData.lightDirMode[0] = 0.6f; cbData.lightDirMode[1] = 0.8f; cbData.lightDirMode[2] = -0.6f;
-        cbData.lightDirMode[3] = (activeMode == bcn::MODE_BC5) ? 1.0f : 0.0f;
-        ctx->UpdateSubresource(cb, 0, nullptr, &cbData, 0, 0);
-
-        UINT stride = sizeof(Dx11Vertex), offset = 0;
+        UINT offset = 0;
         ctx->IASetInputLayout(il);
-        ctx->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
         ctx->IASetIndexBuffer(ib, DXGI_FORMAT_R16_UINT, 0);
         ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
+        if (scene == bcn::SCENE_CUBE) {
+            UINT stride = sizeof(Dx11Vertex);
+            ctx->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
+
+            D3D11_VIEWPORT vp{ 0.0f, 0.0f, (float)targetW, (float)targetH, 0.0f, 1.0f };
+            ctx->RSSetViewports(1, &vp);
+            ctx->RSSetState(nullptr);
+            ctx->OMSetRenderTargets(1, &targetRtv, targetDsv);
+
+            const float clearCol[4] = { 0.043f, 0.055f, 0.078f, 1.0f };
+            ctx->ClearRenderTargetView(targetRtv, clearCol);
+            ctx->ClearDepthStencilView(targetDsv, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
+
+            float rx[16], ry[16], model[16], view[16], proj[16], mv[16], mvp[16];
+            bcn::MatRotX(0.42f, rx);
+            bcn::MatRotY(angle, ry);
+            bcn::MatMul(ry, rx, model);
+            bcn::MatTrans(0.0f, 0.0f, 3.6f, view);
+            bcn::MatPerspLH(0.85f, (float)targetW / (float)std::max(1, targetH), 0.1f, 100.0f, proj);
+            bcn::MatMul(model, view, mv);
+            bcn::MatMul(mv, proj, mvp);
+
+            Dx11FrameCB cbData{};
+            bcn::MatTranspose(mvp, cbData.mvp);
+            bcn::MatTranspose(model, cbData.model);
+            cbData.lightDirMode[0] = 0.6f; cbData.lightDirMode[1] = 0.8f; cbData.lightDirMode[2] = -0.6f;
+            cbData.lightDirMode[3] = (activeMode == bcn::MODE_BC5) ? 1.0f : 0.0f;
+            ctx->UpdateSubresource(cb, 0, nullptr, &cbData, 0, 0);
+
+            ctx->VSSetShader(vs, nullptr, 0);
+            ctx->VSSetConstantBuffers(0, 1, &cb);
+            ctx->PSSetShader(ps, nullptr, 0);
+            ctx->PSSetConstantBuffers(0, 1, &cb);
+            ctx->PSSetSamplers(0, 1, &samp);
+
+            ID3D11ShaderResourceView* diffSrv = srvs[activeMode] ? srvs[activeMode] : srvs[bcn::MODE_RAW];
+            ID3D11ShaderResourceView* normSrv = srvs[bcn::MODE_BC5] ? srvs[bcn::MODE_BC5] : srvs[bcn::MODE_RAW];
+            ID3D11ShaderResourceView* pair[2] = { diffSrv, normSrv };
+            ctx->PSSetShaderResources(0, 2, pair);
+
+            ctx->DrawIndexed(36, 0, 0);
+            return;
+        }
+
+        // Temple Courtyard multi-mesh shadowed forward renderer
+        UINT stride = sizeof(bcn::SceneVertex);
+        ctx->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
+
+        bcn::BuildCourtyardDrawList(courtyardMesh, sceneTimeSec, courtyardDraws, courtyardLights);
+
+        float eye[3], tgt[3], up[3];
+        bcn::EvaluateCourtyardCamera(sceneTimeSec, eye, tgt, up);
+
+        float view[16], proj[16], vpMat[16];
+        bcn::MatLookAtLH({ eye[0], eye[1], eye[2] }, { tgt[0], tgt[1], tgt[2] }, { up[0], up[1], up[2] }, view);
+        bcn::MatPerspLH(0.82f, (float)targetW / (float)std::max(1, targetH), 0.15f, 90.0f, proj);
+        bcn::MatMul(view, proj, vpMat);
+
+        bcn::Vec3 sunDir = bcn::V3Norm({ courtyardLights.sunDir[0], courtyardLights.sunDir[1], courtyardLights.sunDir[2] });
+        bcn::Vec3 lightEye = bcn::V3Scale(sunDir, 20.0f);
+        float lightView[16], lightProj[16], lightVP[16];
+        bcn::MatLookAtLH(lightEye, { 0.0f, 1.0f, 0.0f }, { 0.0f, 1.0f, 0.0f }, lightView);
+        bcn::MatOrthoLH(22.0f, 22.0f, 1.0f, 45.0f, lightProj);
+        bcn::MatMul(lightView, lightProj, lightVP);
+
+        Dx11SceneCB scb{};
+        scb.camPosFog[0] = eye[0]; scb.camPosFog[1] = eye[1]; scb.camPosFog[2] = eye[2]; scb.camPosFog[3] = courtyardLights.fogDensity;
+        scb.sunDir[0] = courtyardLights.sunDir[0]; scb.sunDir[1] = courtyardLights.sunDir[1]; scb.sunDir[2] = courtyardLights.sunDir[2];
+        scb.sunCol[0] = courtyardLights.sunColor[0]; scb.sunCol[1] = courtyardLights.sunColor[1]; scb.sunCol[2] = courtyardLights.sunColor[2];
+        scb.pt0Pos[0] = courtyardLights.pt0Pos[0]; scb.pt0Pos[1] = courtyardLights.pt0Pos[1]; scb.pt0Pos[2] = courtyardLights.pt0Pos[2];
+        scb.pt0Col[0] = courtyardLights.pt0Color[0]; scb.pt0Col[1] = courtyardLights.pt0Color[1]; scb.pt0Col[2] = courtyardLights.pt0Color[2];
+        scb.pt1Pos[0] = courtyardLights.pt1Pos[0]; scb.pt1Pos[1] = courtyardLights.pt1Pos[1]; scb.pt1Pos[2] = courtyardLights.pt1Pos[2];
+        scb.pt1Col[0] = courtyardLights.pt1Color[0]; scb.pt1Col[1] = courtyardLights.pt1Color[1]; scb.pt1Col[2] = courtyardLights.pt1Color[2];
+        scb.fogCol[0] = courtyardLights.fogColor[0]; scb.fogCol[1] = courtyardLights.fogColor[1]; scb.fogCol[2] = courtyardLights.fogColor[2];
+        ctx->UpdateSubresource(sceneCb, 0, nullptr, &scb, 0, 0);
+
+        const bool hasShadow = (shadowDsv != nullptr && shadowSrv != nullptr && shadowVs != nullptr);
+        if (hasShadow) {
+            ID3D11ShaderResourceView* nullSh = nullptr;
+            ctx->PSSetShaderResources(2, 1, &nullSh); // detach SRV before binding DSV
+            D3D11_VIEWPORT svp{ 0.0f, 0.0f, (float)kDx11ShadowSize, (float)kDx11ShadowSize, 0.0f, 1.0f };
+            ctx->RSSetViewports(1, &svp);
+            ctx->RSSetState(rsShadow);
+            ctx->OMSetRenderTargets(0, nullptr, shadowDsv);
+            ctx->ClearDepthStencilView(shadowDsv, D3D11_CLEAR_DEPTH, 1.0f, 0);
+            ctx->VSSetShader(shadowVs, nullptr, 0);
+            ctx->VSSetConstantBuffers(1, 1, &objCb);
+            ctx->PSSetShader(nullptr, nullptr, 0);
+
+            for (const auto& d : courtyardDraws) {
+                if (!d.castShadow) continue;
+                float lmvp[16];
+                bcn::MatMul(d.model, lightVP, lmvp);
+                Dx11ObjCB ocb{};
+                bcn::MatTranspose(lmvp, ocb.lightMvp);
+                ctx->UpdateSubresource(objCb, 0, nullptr, &ocb, 0, 0);
+                ctx->DrawIndexed(d.indexCount, d.indexOffset, 0);
+            }
+        }
+
+        // Main Forward Pass
+        D3D11_VIEWPORT vp{ 0.0f, 0.0f, (float)targetW, (float)targetH, 0.0f, 1.0f };
+        ctx->RSSetViewports(1, &vp);
+        ctx->RSSetState(nullptr);
+        ctx->OMSetRenderTargets(1, &targetRtv, targetDsv);
+
+        const float clearCol[4] = { 0.043f, 0.055f, 0.078f, 1.0f };
+        ctx->ClearRenderTargetView(targetRtv, clearCol);
+        ctx->ClearDepthStencilView(targetDsv, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
+
         ctx->VSSetShader(vs, nullptr, 0);
-        ctx->VSSetConstantBuffers(0, 1, &cb);
+        ctx->VSSetConstantBuffers(0, 1, &sceneCb);
+        ctx->VSSetConstantBuffers(1, 1, &objCb);
         ctx->PSSetShader(ps, nullptr, 0);
-        ctx->PSSetConstantBuffers(0, 1, &cb);
-        ctx->PSSetSamplers(0, 1, &samp);
+        ctx->PSSetConstantBuffers(0, 1, &sceneCb);
+        ctx->PSSetConstantBuffers(1, 1, &objCb);
 
-        ID3D11ShaderResourceView* diffSrv = srvs[activeMode] ? srvs[activeMode] : srvs[bcn::MODE_RAW];
-        ID3D11ShaderResourceView* normSrv = srvs[bcn::MODE_BC5] ? srvs[bcn::MODE_BC5] : srvs[bcn::MODE_RAW];
-        ID3D11ShaderResourceView* pair[2] = { diffSrv, normSrv };
-        ctx->PSSetShaderResources(0, 2, pair);
+        ID3D11SamplerState* samps[2] = { samp, sampPoint ? sampPoint : samp };
+        ctx->PSSetSamplers(0, 2, samps);
+        if (hasShadow) ctx->PSSetShaderResources(2, 1, &shadowSrv);
 
-        ctx->DrawIndexed(36, 0, 0);
-        sc->Present(0, 0);
+        int mIdx = (activeMode >= 0 && activeMode < bcn::MODE_INTERACTIVE_COUNT) ? (int)activeMode : 0;
+        for (const auto& d : courtyardDraws) {
+            float mvp[16], lmvp[16];
+            bcn::MatMul(d.model, vpMat, mvp);
+            bcn::MatMul(d.model, lightVP, lmvp);
+            Dx11ObjCB ocb{};
+            bcn::MatTranspose(mvp, ocb.mvp);
+            bcn::MatTranspose(d.model, ocb.model);
+            bcn::MatTranspose(lmvp, ocb.lightMvp);
+            ocb.matParam[0] = d.roughness;
+            ocb.matParam[1] = d.metallic;
+            ocb.matParam[2] = (float)kDx11ShadowSize;
+            ocb.matParam[3] = hasShadow ? 1.0f : 0.0f;
+            ocb.tintEmissive[0] = d.tint[0];
+            ocb.tintEmissive[1] = d.tint[1];
+            ocb.tintEmissive[2] = d.tint[2];
+            ocb.tintEmissive[3] = d.emissive;
+            ctx->UpdateSubresource(objCb, 0, nullptr, &ocb, 0, 0);
+
+            ID3D11ShaderResourceView* diffSrv = (mIdx == bcn::MODE_BC5)
+                ? ctDiff[d.mat][bcn::MODE_RAW]
+                : (ctDiff[d.mat][mIdx] ? ctDiff[d.mat][mIdx] : ctDiff[d.mat][bcn::MODE_RAW]);
+            ID3D11ShaderResourceView* normSrv = (mIdx == bcn::MODE_BC5 && ctNorm[d.mat][bcn::MODE_BC5])
+                ? ctNorm[d.mat][bcn::MODE_BC5]
+                : ctNorm[d.mat][bcn::MODE_RAW];
+            ID3D11ShaderResourceView* pair[2] = { diffSrv, normSrv };
+            ctx->PSSetShaderResources(0, 2, pair);
+
+            ctx->DrawIndexed(d.indexCount, d.indexOffset, 0);
+        }
+
+        if (hasShadow) {
+            ID3D11ShaderResourceView* nullSh = nullptr;
+            ctx->PSSetShaderResources(2, 1, &nullSh);
+        }
+    }
+
+    void RenderFrame(float /*dt*/, float angle, float sceneTimeSec, bcn::TexMode activeMode) {
+        if (!rtv || !dsv || !ctx || !sc) return;
+        RenderSceneToTargets(rtv, dsv, width, height, angle, sceneTimeSec, activeMode);
+        sc->Present(presentInterval ? 1u : 0u, 0u);
+    }
+
+    bool CaptureCameraChecksum(float cameraTimeSec, bcn::TexMode activeMode,
+                               std::string* outToken, const char* optionalPngPath = nullptr) {
+        if (!dev || !ctx || !dsv || !outToken) return false;
+        const UINT cw = (UINT)std::max(1, width);
+        const UINT ch = (UINT)std::max(1, height);
+
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = cw; td.Height = ch; td.MipLevels = 1; td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET;
+        ID3D11Texture2D* offTex = nullptr;
+        ID3D11RenderTargetView* offRtv = nullptr;
+        if (FAILED(dev->CreateTexture2D(&td, nullptr, &offTex)) || !offTex) return false;
+        if (FAILED(dev->CreateRenderTargetView(offTex, nullptr, &offRtv)) || !offRtv) {
+            offTex->Release();
+            return false;
+        }
+
+        D3D11_TEXTURE2D_DESC sd = td;
+        sd.Usage = D3D11_USAGE_STAGING;
+        sd.BindFlags = 0;
+        sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        ID3D11Texture2D* stgTex = nullptr;
+        if (FAILED(dev->CreateTexture2D(&sd, nullptr, &stgTex)) || !stgTex) {
+            offRtv->Release();
+            offTex->Release();
+            return false;
+        }
+
+        RenderSceneToTargets(offRtv, dsv, (int)cw, (int)ch, cameraTimeSec * 0.75f, cameraTimeSec, activeMode);
+        ctx->OMSetRenderTargets(0, nullptr, nullptr);
+        ctx->CopyResource(stgTex, offTex);
+
+        bool ok = false;
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (SUCCEEDED(ctx->Map(stgTex, 0, D3D11_MAP_READ, 0, &mapped)) && mapped.pData) {
+            std::vector<uint8_t> rgba((size_t)cw * (size_t)ch * 4u);
+            const uint8_t* src = static_cast<const uint8_t*>(mapped.pData);
+            for (UINT y = 0; y < ch; y++) {
+                const uint8_t* srow = src + (size_t)y * mapped.RowPitch;
+                uint8_t* drow = rgba.data() + (size_t)y * cw * 4u;
+                std::memcpy(drow, srow, (size_t)cw * 4u);
+                for (UINT x = 0; x < cw; x++) drow[x * 4 + 3] = 255u;
+            }
+            ctx->Unmap(stgTex, 0);
+
+            bcn::RgbaChecksum cs = bcn::ComputeRgba8Checksum(rgba.data(), (int)cw, (int)ch);
+            char prefix[64];
+            std::snprintf(prefix, sizeof(prefix), "t=%.2fs (%s): ", cameraTimeSec, bcn::kModeNames[activeMode]);
+            *outToken = std::string(prefix) + bcn::FormatRgbaChecksumToken(cs);
+            if (optionalPngPath && optionalPngPath[0]) {
+                bcn::WritePngBytes(optionalPngPath, rgba.data(), (int)cw, (int)ch, 4);
+            }
+            ok = true;
+        }
+
+        stgTex->Release();
+        offRtv->Release();
+        offTex->Release();
+        return ok;
     }
 
     void Shutdown() {
         for (int i = 0; i < bcn::MODE_INTERACTIVE_COUNT; i++) {
             if (srvs[i]) { srvs[i]->Release(); srvs[i] = nullptr; }
             vramBytes[i] = 0;
+            ctDiffVram[i] = 0;
+            ctNormVram[i] = 0;
+            for (int mat = 0; mat < bcn::MAT_COUNT; mat++) {
+                if (ctDiff[mat][i]) { ctDiff[mat][i]->Release(); ctDiff[mat][i] = nullptr; }
+                if (ctNorm[mat][i]) { ctNorm[mat][i]->Release(); ctNorm[mat][i] = nullptr; }
+            }
         }
+        if (shadowSrv) { shadowSrv->Release(); shadowSrv = nullptr; }
+        if (shadowDsv) { shadowDsv->Release(); shadowDsv = nullptr; }
+        if (rsShadow) { rsShadow->Release(); rsShadow = nullptr; }
+        if (sampPoint) { sampPoint->Release(); sampPoint = nullptr; }
         if (samp) { samp->Release(); samp = nullptr; }
+        if (objCb) { objCb->Release(); objCb = nullptr; }
+        if (sceneCb) { sceneCb->Release(); sceneCb = nullptr; }
         if (cb) { cb->Release(); cb = nullptr; }
         if (ib) { ib->Release(); ib = nullptr; }
         if (vb) { vb->Release(); vb = nullptr; }
         if (il) { il->Release(); il = nullptr; }
+        if (shadowVs) { shadowVs->Release(); shadowVs = nullptr; }
         if (ps) { ps->Release(); ps = nullptr; }
         if (vs) { vs->Release(); vs = nullptr; }
         if (dsv) { dsv->Release(); dsv = nullptr; }
@@ -579,7 +1139,9 @@ enum ControlIds {
     ID_LAUNCH_COPY_CAPS = 207,
     ID_CHK_FORCE_BC     = 208,
     ID_COMBO_RT         = 209,
-    ID_CHK_DUMP_PNG     = 210
+    ID_CHK_DUMP_PNG     = 210,
+    ID_COMBO_SCENE      = 211,
+    ID_COMBO_VSYNC      = 212
 };
 
 static constexpr int kSidebarW = 304;
@@ -615,7 +1177,9 @@ struct AppState {
 
     std::vector<HWND> launcherCtrls;
     HWND comboApi = nullptr;
+    HWND comboScene = nullptr;
     HWND comboRes = nullptr;
+    HWND comboVsync = nullptr;
     HWND comboRt = nullptr;
     HWND chkForceBc = nullptr;
     HWND chkDumpPng = nullptr;
@@ -638,18 +1202,28 @@ struct AppState {
     bcn::Dx12BenchContext dx12Bench;
 
     AppViewState viewState = STATE_LAUNCHER;
+    bcn::BenchScene selectedScene = bcn::SCENE_CUBE;
     bcn::TexPreset selectedPreset = bcn::PRESET_MASONRY;
     int selectedResolution = 256;
+    int presentInterval = 0;
+    uint32_t texSeed = bcn::kDefaultTexSeed;
     bcn::TexMode activeMode = bcn::MODE_BC7;
     float angle = 0.0f;
+    float sceneTimeSec = 0.0f;
+    float lastLoopElapsed = 0.0f;
     double currentFps = 0.0;
     double lastFrameMs = 0.0;
 
     bool benchRunning = false;
     int benchStep = 0;
-    int benchFrames = 0;
     double benchStepStart = 0.0;
     double benchFps[bcn::MODE_INTERACTIVE_COUNT]{};
+    bcn::FormatTelemetrySummary benchResults[bcn::MODE_INTERACTIVE_COUNT]{};
+    bcn::TelemetryTracker telemetry;
+    std::string sceneChecksum;
+    std::string activeShaderModel;
+    int activeDraws = 1;
+    int activeTris = 12;
     bool benchDone = false;
 
     bool verifyRunning = false;
@@ -682,7 +1256,9 @@ static void SyncLauncherButtons() {
     if (gApp.btnLaunchCopyCaps) EnableWindow(gApp.btnLaunchCopyCaps, gApp.verifyRunning ? FALSE : TRUE);
     if (gApp.btnLaunchSave)     EnableWindow(gApp.btnLaunchSave, gApp.verifyRunning ? FALSE : TRUE);
     if (gApp.comboApi)          EnableWindow(gApp.comboApi, gApp.verifyRunning ? FALSE : TRUE);
+    if (gApp.comboScene)        EnableWindow(gApp.comboScene, gApp.verifyRunning ? FALSE : TRUE);
     if (gApp.comboRes)          EnableWindow(gApp.comboRes, gApp.verifyRunning ? FALSE : TRUE);
+    if (gApp.comboVsync)        EnableWindow(gApp.comboVsync, gApp.verifyRunning ? FALSE : TRUE);
     if (gApp.comboRt)           EnableWindow(gApp.comboRt, gApp.verifyRunning ? FALSE : TRUE);
     if (gApp.chkForceBc)        EnableWindow(gApp.chkForceBc, gApp.verifyRunning ? FALSE : TRUE);
     if (gApp.chkDumpPng)        EnableWindow(gApp.chkDumpPng, gApp.verifyRunning ? FALSE : TRUE);
@@ -694,10 +1270,73 @@ static bool BenchHasMode(bcn::TexMode m) {
     return gApp.dx11Bench.HasMode(m);
 }
 
+static size_t BenchModeDiffVram(bcn::TexMode m) {
+    if (gApp.activeApi == bcn::API_DX9) return gApp.dx9Bench.ModeDiffVramBytes(m);
+    if (gApp.activeApi == bcn::API_DX12) return gApp.dx12Bench.ModeDiffVramBytes(m);
+    return gApp.dx11Bench.ModeDiffVramBytes(m);
+}
+
+static size_t BenchModeNormVram(bcn::TexMode m) {
+    if (gApp.activeApi == bcn::API_DX9) return gApp.dx9Bench.ModeNormVramBytes(m);
+    if (gApp.activeApi == bcn::API_DX12) return gApp.dx12Bench.ModeNormVramBytes(m);
+    return gApp.dx11Bench.ModeNormVramBytes(m);
+}
+
 static size_t BenchModeVram(bcn::TexMode m) {
     if (gApp.activeApi == bcn::API_DX9) return gApp.dx9Bench.ModeVramBytes(m);
     if (gApp.activeApi == bcn::API_DX12) return gApp.dx12Bench.ModeVramBytes(m);
     return gApp.dx11Bench.ModeVramBytes(m);
+}
+
+static const char* BenchActiveShaderModel() {
+    if (gApp.activeApi == bcn::API_DX9) return gApp.dx9Bench.ActiveShaderModel();
+    if (gApp.activeApi == bcn::API_DX12) return gApp.dx12Bench.ActiveShaderModel();
+    return gApp.dx11Bench.ActiveShaderModel();
+}
+
+static int BenchDrawCalls() {
+    if (gApp.activeApi == bcn::API_DX9) return gApp.dx9Bench.DrawCallsPerFrame();
+    if (gApp.activeApi == bcn::API_DX12) return gApp.dx12Bench.DrawCallsPerFrame();
+    return gApp.dx11Bench.DrawCallsPerFrame();
+}
+
+static int BenchTriangles() {
+    if (gApp.activeApi == bcn::API_DX9) return gApp.dx9Bench.TriangleCount();
+    if (gApp.activeApi == bcn::API_DX12) return gApp.dx12Bench.TriangleCount();
+    return gApp.dx11Bench.TriangleCount();
+}
+
+static bool BenchCaptureChecksum(float tSec, bcn::TexMode m, std::string* outToken, const char* optionalPngPath) {
+    if (gApp.activeApi == bcn::API_DX9) return gApp.dx9Bench.CaptureCameraChecksum(tSec, m, outToken, optionalPngPath);
+    if (gApp.activeApi == bcn::API_DX12) return gApp.dx12Bench.CaptureCameraChecksum(tSec, m, outToken, optionalPngPath);
+    return gApp.dx11Bench.CaptureCameraChecksum(tSec, m, outToken, optionalPngPath);
+}
+
+static void FillFormatTelemetryMeta(bcn::FormatTelemetrySummary* sum, int modeIdx) {
+    if (!sum) return;
+    bcn::TexMode m = (bcn::TexMode)modeIdx;
+    sum->diffuseVramBytes = BenchModeDiffVram(m);
+    sum->normalVramBytes = BenchModeNormVram(m);
+    sum->totalVramBytes = sum->diffuseVramBytes + sum->normalVramBytes;
+    if (gApp.selectedScene == bcn::SCENE_CUBE) {
+        if (m == bcn::MODE_BC5) {
+            sum->diffuseFmtLabel = "Normal Diag";
+            sum->normalFmtLabel = "BC5";
+        } else {
+            sum->diffuseFmtLabel = (m == bcn::MODE_RAW) ? "RGBA8" :
+                                   (m == bcn::MODE_BC1 ? "BC1" : (m == bcn::MODE_BC3 ? "BC3" : "BC7"));
+            sum->normalFmtLabel = "--";
+        }
+    } else {
+        if (m == bcn::MODE_BC5) {
+            sum->diffuseFmtLabel = "RGBA8";
+            sum->normalFmtLabel = "BC5";
+        } else {
+            sum->diffuseFmtLabel = (m == bcn::MODE_RAW) ? "RGBA8" :
+                                   (m == bcn::MODE_BC1 ? "BC1" : (m == bcn::MODE_BC3 ? "BC3" : "BC7"));
+            sum->normalFmtLabel = "RGBA8";
+        }
+    }
 }
 
 static void ShutdownActiveBench() {
@@ -713,22 +1352,31 @@ static void ShutdownActiveBench() {
 static void UpdateHudText() {
     if (!gApp.hudLabel) return;
     const bcn::ApiCapabilities& c = gApp.caps[gApp.activeApi];
-    const char* benchTag = gApp.benchRunning ? " [BENCHMARKING...]" : (gApp.benchDone ? " [COMPLETE]" : "");
+    const bcn::FormatTelemetrySummary& h = gApp.telemetry.cachedHud;
+    double dispFps = h.valid ? h.avgFps : (gApp.benchResults[gApp.activeMode].valid ? gApp.benchResults[gApp.activeMode].avgFps : gApp.currentFps);
+    double dispLow = h.valid ? h.onePercentLowFps : (gApp.benchResults[gApp.activeMode].valid ? gApp.benchResults[gApp.activeMode].onePercentLowFps : 0.0);
+    double dispMs  = h.valid ? h.avgMs : gApp.lastFrameMs;
+    const char* benchTag = gApp.benchRunning
+        ? (gApp.telemetry.samples.empty() ? " [WARMUP]" : " [MEASURING]")
+        : (gApp.benchDone ? " [COMPLETE]" : "");
     char buf[512];
     std::snprintf(buf, sizeof(buf),
-        "%s %s | GPU: %s | %s (%dx%d) | %s (%s) | %.1f FPS (%.2f ms) | VRAM: %.1f KB%s",
+        "%s %s | %s (%dx%d) | %s | Avg %.1f FPS (1%% Low %.1f, %.2f ms) | Draws %d Tris %d | VRAM %.1f KB | PInt %d%s | GPU: %s",
         bcn::ApiDisplayName(gApp.activeApi),
         bcn::VariantArchTag(),
-        c.gpuName.c_str(),
-        bcn::kPresetNames[gApp.selectedPreset],
+        bcn::SceneTag(gApp.selectedScene),
         gApp.selectedResolution,
         gApp.selectedResolution,
         bcn::kModeNames[gApp.activeMode],
-        BenchHasMode(gApp.activeMode) ? "HW" : "N/A",
-        gApp.currentFps,
-        gApp.lastFrameMs,
+        dispFps,
+        dispLow,
+        dispMs,
+        gApp.activeDraws,
+        gApp.activeTris,
         (double)BenchModeVram(gApp.activeMode) / 1024.0,
-        benchTag);
+        gApp.presentInterval,
+        benchTag,
+        c.gpuName.c_str());
     SetWindowTextA(gApp.hudLabel, buf);
 }
 
@@ -740,6 +1388,12 @@ static void SaveReport() {
     rep.platformLabel = plat;
     rep.gpuName = c.gpuName;
     rep.driverDetail = c.apiDetail.empty() ? bcn::ApiDisplayName(gApp.activeApi) : c.apiDetail;
+    rep.driverVersion = c.driverVersion;
+    rep.sceneName = bcn::SceneDisplayName(gApp.selectedScene);
+    rep.shaderModel = gApp.activeShaderModel;
+    rep.presentInterval = gApp.presentInterval;
+    rep.textureSeed = gApp.texSeed;
+    rep.sceneChecksum = gApp.sceneChecksum;
     rep.supBC1 = c.fmtSupported[bcn::DIAG_BC1];
     rep.supBC3 = c.fmtSupported[bcn::DIAG_BC3];
     rep.supBC4 = c.fmtSupported[bcn::DIAG_BC4];
@@ -749,9 +1403,13 @@ static void SaveReport() {
     rep.preset = gApp.selectedPreset;
     rep.resolution = gApp.selectedResolution;
     rep.activeMode = gApp.activeMode;
-    rep.liveFps = gApp.currentFps;
+    rep.liveFps = gApp.telemetry.cachedHud.valid ? gApp.telemetry.cachedHud.avgFps : gApp.currentFps;
+    rep.liveOnePercentLowFps = gApp.telemetry.cachedHud.valid ? gApp.telemetry.cachedHud.onePercentLowFps : 0.0;
     rep.benchDone = gApp.benchDone;
-    for (int i = 0; i < bcn::MODE_INTERACTIVE_COUNT; i++) rep.benchFps[i] = gApp.benchFps[i];
+    for (int i = 0; i < bcn::MODE_INTERACTIVE_COUNT; i++) {
+        rep.benchFps[i] = gApp.benchFps[i];
+        rep.benchTelemetry[i] = gApp.benchResults[i];
+    }
     rep.diagError = gApp.lastBenchDiagErr;
     rep.diagLines = gApp.lastBenchDiagLines;
 
@@ -906,10 +1564,17 @@ static void StartBenchmarkFromLauncher() {
     EnsureApiProbed(api);
     if (!gApp.caps[api].available) return;
 
-    int resIdx = (int)SendMessageA(gApp.comboRes, CB_GETCURSEL, 0, 0);
+    int sceneIdx = gApp.comboScene ? (int)SendMessageA(gApp.comboScene, CB_GETCURSEL, 0, 0) : 0;
+    gApp.selectedScene = (sceneIdx == 1) ? bcn::SCENE_COURTYARD : bcn::SCENE_CUBE;
+
+    int resIdx = gApp.comboRes ? (int)SendMessageA(gApp.comboRes, CB_GETCURSEL, 0, 0) : 0;
     if (resIdx >= 0 && resIdx < 3) gApp.selectedResolution = bcn::kResolutions[resIdx];
 
-    gApp.statusText = std::string("Initializing ") + bcn::ApiDisplayName(api) + " 3D viewport & encoding BCn textures...";
+    int vsIdx = gApp.comboVsync ? (int)SendMessageA(gApp.comboVsync, CB_GETCURSEL, 0, 0) : 0;
+    gApp.presentInterval = (vsIdx == 1) ? 1 : 0;
+
+    gApp.statusText = std::string("Initializing ") + bcn::ApiDisplayName(api) + " (" +
+                      bcn::SceneDisplayName(gApp.selectedScene) + ") & encoding BCn textures...";
     InvalidateRect(gApp.hwnd, nullptr, FALSE);
     UpdateWindow(gApp.hwnd);
 
@@ -931,14 +1596,17 @@ static void StartBenchmarkFromLauncher() {
     bool initOk = false;
     if (gApp.renderHwnd) {
         if (api == bcn::API_DX9) {
-            initOk = gApp.dx9Bench.Init(gApp.renderHwnd, cw, ch, gApp.selectedPreset,
-                                        gApp.selectedResolution, gApp.caps[api], &err, &benchDiag);
+            initOk = gApp.dx9Bench.Init(gApp.renderHwnd, cw, ch, gApp.selectedScene, gApp.selectedPreset,
+                                        gApp.selectedResolution, gApp.presentInterval, gApp.texSeed,
+                                        gApp.caps[api], &err, &benchDiag);
         } else if (api == bcn::API_DX12) {
-            initOk = gApp.dx12Bench.Init(gApp.renderHwnd, cw, ch, gApp.selectedPreset,
-                                         gApp.selectedResolution, gApp.caps[api], &err, &benchDiag);
+            initOk = gApp.dx12Bench.Init(gApp.renderHwnd, cw, ch, gApp.selectedScene, gApp.selectedPreset,
+                                         gApp.selectedResolution, gApp.presentInterval, gApp.texSeed,
+                                         gApp.caps[api], &err, &benchDiag);
         } else {
-            initOk = gApp.dx11Bench.Init(gApp.renderHwnd, cw, ch, gApp.selectedPreset,
-                                         gApp.selectedResolution, gApp.caps[api], &err, &benchDiag);
+            initOk = gApp.dx11Bench.Init(gApp.renderHwnd, cw, ch, gApp.selectedScene, gApp.selectedPreset,
+                                         gApp.selectedResolution, gApp.presentInterval, gApp.texSeed,
+                                         gApp.caps[api], &err, &benchDiag);
         }
     } else {
         err = "Failed to create child viewport HWND";
@@ -958,9 +1626,14 @@ static void StartBenchmarkFromLauncher() {
     }
     gApp.lastBenchDiagErr.clear();
     gApp.lastBenchDiagLines.clear();
+    gApp.activeShaderModel = BenchActiveShaderModel();
+    gApp.activeDraws = BenchDrawCalls();
+    gApp.activeTris = BenchTriangles();
+    gApp.sceneChecksum.clear();
 
     for (int i = 0; i < bcn::MODE_INTERACTIVE_COUNT; i++) {
         gApp.benchFps[i] = 0.0;
+        gApp.benchResults[i] = bcn::FormatTelemetrySummary{};
         if (gApp.btnModes[i]) {
             EnableWindow(gApp.btnModes[i], BenchHasMode((bcn::TexMode)i) ? TRUE : FALSE);
         }
@@ -970,8 +1643,11 @@ static void StartBenchmarkFromLauncher() {
     gApp.benchRunning = true;
     gApp.benchStep = 0;
     gApp.activeMode = bcn::MODE_RAW;
-    gApp.benchFrames = 0;
+    gApp.angle = 0.0f;
+    gApp.sceneTimeSec = 0.0f;
+    gApp.lastLoopElapsed = 0.0f;
     gApp.benchStepStart = NowMs();
+    gApp.telemetry.ResetPass(gApp.benchStepStart);
     gApp.currentFps = 0.0;
     gApp.lastFrameMs = 0.0;
 
@@ -985,8 +1661,9 @@ static void ReturnToLauncher() {
     if (gApp.benchDone) {
         char sbuf[256];
         std::snprintf(sbuf, sizeof(sbuf),
-            "Last 3D Bench (%s %dx%d): RGBA8 %.1f | BC1 %.1f | BC3 %.1f | BC5 %.1f | BC7 %.1f FPS",
+            "Last 3D Bench (%s %s %dx%d): RGBA8 %.1f | BC1 %.1f | BC3 %.1f | BC5 %.1f | BC7 %.1f FPS",
             bcn::ApiDisplayName(gApp.activeApi),
+            bcn::SceneTag(gApp.selectedScene),
             gApp.selectedResolution, gApp.selectedResolution,
             gApp.benchFps[0], gApp.benchFps[1], gApp.benchFps[2], gApp.benchFps[3], gApp.benchFps[4]);
         gApp.statusText = sbuf;
@@ -997,15 +1674,23 @@ static void ReturnToLauncher() {
     SyncLauncherButtons();
 }
 
-static void RenderBenchmarkFrame(float dt) {
+static bool RenderBenchmarkFrame(float dt) {
+    float prevT = gApp.lastLoopElapsed;
     gApp.angle += dt * 0.75f;
+    gApp.sceneTimeSec += dt;
+    float curT = std::fmod(gApp.sceneTimeSec, bcn::kCourtyardLoopSeconds);
+    bool isSeam = (gApp.selectedScene == bcn::SCENE_COURTYARD) &&
+                  ((prevT + dt >= bcn::kCourtyardLoopSeconds) || (curT < prevT));
+    gApp.lastLoopElapsed = curT;
+
     if (gApp.activeApi == bcn::API_DX9) {
-        gApp.dx9Bench.RenderFrame(dt, gApp.angle, gApp.activeMode);
+        gApp.dx9Bench.RenderFrame(dt, gApp.angle, gApp.sceneTimeSec, gApp.activeMode);
     } else if (gApp.activeApi == bcn::API_DX12) {
-        gApp.dx12Bench.RenderFrame(dt, gApp.angle, gApp.activeMode);
+        gApp.dx12Bench.RenderFrame(dt, gApp.angle, gApp.sceneTimeSec, gApp.activeMode);
     } else {
-        gApp.dx11Bench.RenderFrame(dt, gApp.angle, gApp.activeMode);
+        gApp.dx11Bench.RenderFrame(dt, gApp.angle, gApp.sceneTimeSec, gApp.activeMode);
     }
+    return isSeam;
 }
 
 static void DrawSolidBorderRect(HDC hdc, int x, int y, int w, int h, COLORREF fillCol, COLORREF borderCol) {
@@ -1060,52 +1745,56 @@ static void PaintSceneOffscreen(HDC hdc, int cw, int ch) {
     // --- Left Sidebar Labels (light surface, high-contrast dark slate ink) ---
     SelectObject(hdc, gApp.titleFont);
     SetTextColor(hdc, RGB(15, 23, 42));
-    RECT brandR{ 18, 16, kSidebarW - 18, 42 };
+    RECT brandR{ 18, 14, kSidebarW - 18, 40 };
     DrawTextA(hdc, bcn::VariantAppTitle(), -1, &brandR, DT_LEFT | DT_SINGLELINE);
 
     SelectObject(hdc, gApp.uiBoldFont);
     SetTextColor(hdc, RGB(71, 85, 105));
-    RECT apiLbl{ 18, 48, kSidebarW - 18, 66 };
+    RECT apiLbl{ 18, 46, kSidebarW - 18, 62 };
     DrawTextA(hdc, "Graphics API", -1, &apiLbl, DT_LEFT | DT_SINGLELINE);
-
-    // (comboApi positioned at y=68..94)
 
     SelectObject(hdc, gApp.uiBoldFont);
     SetTextColor(hdc, RGB(71, 85, 105));
-    RECT gpuHdr{ 18, 100, kSidebarW - 18, 118 };
+    RECT gpuHdr{ 18, 94, kSidebarW - 18, 110 };
     DrawTextA(hdc, "Detected GPU", -1, &gpuHdr, DT_LEFT | DT_SINGLELINE);
 
     SelectObject(hdc, gApp.uiFont);
     SetTextColor(hdc, c.available ? RGB(15, 23, 42) : RGB(185, 28, 28));
-    char gpuBlock[384];
+    char gpuBlock[448];
     if (c.available) {
         std::snprintf(gpuBlock, sizeof(gpuBlock),
-            "%s\n%s\nVendor: 0x%04X  Dev: 0x%04X",
-            c.gpuName.c_str(), c.apiDetail.c_str(), c.vendorId, c.deviceId);
+            "%s\n%s\nDrv: %s (0x%04X/0x%04X)",
+            c.gpuName.c_str(), c.apiDetail.c_str(),
+            c.driverVersion.empty() ? "--" : c.driverVersion.c_str(),
+            c.vendorId, c.deviceId);
     } else {
         std::snprintf(gpuBlock, sizeof(gpuBlock),
             "%s\n%s",
             bcn::ApiDisplayName(gApp.activeApi),
             c.unavailableReason.c_str());
     }
-    RECT gpuBody{ 18, 120, kSidebarW - 18, 182 };
+    RECT gpuBody{ 18, 112, kSidebarW - 18, 170 };
     DrawTextA(hdc, gpuBlock, -1, &gpuBody, DT_LEFT | DT_WORDBREAK);
 
     SelectObject(hdc, gApp.uiBoldFont);
     SetTextColor(hdc, RGB(71, 85, 105));
-    RECT resLbl{ 18, 186, kSidebarW - 18, 204 };
+    RECT scnLbl{ 18, 176, kSidebarW - 18, 192 };
+    DrawTextA(hdc, "Benchmark Scene", -1, &scnLbl, DT_LEFT | DT_SINGLELINE);
+
+    RECT resLbl{ 18, 224, kSidebarW - 18, 240 };
     DrawTextA(hdc, "Texture Resolution", -1, &resLbl, DT_LEFT | DT_SINGLELINE);
 
-    RECT rtLbl{ 18, 238, kSidebarW - 18, 256 };
-    DrawTextA(hdc, "Render Target", -1, &rtLbl, DT_LEFT | DT_SINGLELINE);
+    RECT vsLbl{ 18, 272, kSidebarW - 18, 288 };
+    DrawTextA(hdc, "Present Interval", -1, &vsLbl, DT_LEFT | DT_SINGLELINE);
 
-    // (comboRes positioned at y=218..244, buttons at y=262..392)
+    RECT rtLbl{ 18, 320, kSidebarW - 18, 336 };
+    DrawTextA(hdc, "Render Target", -1, &rtLbl, DT_LEFT | DT_SINGLELINE);
 
     SelectObject(hdc, gApp.monoFont);
     SetTextColor(hdc, RGB(100, 116, 139));
     char outNote[128];
     std::snprintf(outNote, sizeof(outNote), "Out: %s", bcn::VariantResultFilename(gApp.activeApi));
-    RECT outR{ 18, ch - 30, kSidebarW - 14, ch - 10 };
+    RECT outR{ 18, ch - 26, kSidebarW - 14, ch - 8 };
     DrawTextA(hdc, outNote, -1, &outR, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     // --- Right Main Panel: Clean White BC1-BC7 6-Column Diagnostic Table ---
@@ -1298,18 +1987,21 @@ static void PaintWindow(HWND hWnd) {
 }
 
 static void LayoutLauncherControls(int ch) {
-    int yChkForce = (ch < 540) ? 286 : 292;
+    (void)ch;
+    int yChkForce = 370;
     int yBtn1 = yChkForce + 52;
-    int yBtn2 = yBtn1 + 42;
-    int yBtn3 = yBtn2 + 42;
+    int yBtn2 = yBtn1 + 40;
+    int yBtn3 = yBtn2 + 40;
     int halfW = (kSidebarW - 36 - 8) / 2;
-    if (gApp.comboApi)          MoveWindow(gApp.comboApi,          18, 68,        kSidebarW - 36, 160, TRUE);
-    if (gApp.comboRes)          MoveWindow(gApp.comboRes,          18, 206,       kSidebarW - 36, 160, TRUE);
-    if (gApp.comboRt)           MoveWindow(gApp.comboRt,           18, 258,       kSidebarW - 36, 160, TRUE);
+    if (gApp.comboApi)          MoveWindow(gApp.comboApi,          18, 64,        kSidebarW - 36, 160, TRUE);
+    if (gApp.comboScene)        MoveWindow(gApp.comboScene,        18, 194,       kSidebarW - 36, 160, TRUE);
+    if (gApp.comboRes)          MoveWindow(gApp.comboRes,          18, 242,       kSidebarW - 36, 160, TRUE);
+    if (gApp.comboVsync)        MoveWindow(gApp.comboVsync,        18, 290,       kSidebarW - 36, 160, TRUE);
+    if (gApp.comboRt)           MoveWindow(gApp.comboRt,           18, 338,       kSidebarW - 36, 160, TRUE);
     if (gApp.chkForceBc)        MoveWindow(gApp.chkForceBc,        18, yChkForce,      kSidebarW - 36, 20,  TRUE);
     if (gApp.chkDumpPng)        MoveWindow(gApp.chkDumpPng,        18, yChkForce + 24, kSidebarW - 36, 20,  TRUE);
-    if (gApp.btnLaunchVerify)   MoveWindow(gApp.btnLaunchVerify,   18, yBtn1,          kSidebarW - 36, 36,  TRUE);
-    if (gApp.btnLaunchRun)      MoveWindow(gApp.btnLaunchRun,      18, yBtn2,     kSidebarW - 36, 36,  TRUE);
+    if (gApp.btnLaunchVerify)   MoveWindow(gApp.btnLaunchVerify,   18, yBtn1,          kSidebarW - 36, 34,  TRUE);
+    if (gApp.btnLaunchRun)      MoveWindow(gApp.btnLaunchRun,      18, yBtn2,     kSidebarW - 36, 34,  TRUE);
     if (gApp.btnLaunchCopyCaps) MoveWindow(gApp.btnLaunchCopyCaps, 18, yBtn3,     halfW,          32,  TRUE);
     if (gApp.btnLaunchSave)     MoveWindow(gApp.btnLaunchSave,     18 + halfW + 8, yBtn3, halfW,   32,  TRUE);
 }
@@ -1337,25 +2029,41 @@ static void CreateUIControls(HWND hWnd, HINSTANCE hInst) {
     // Standard Classic Light Win32 ComboBoxes and PushButtons (zero BS_OWNERDRAW glitches on Wine/Win7)
     gApp.comboApi = CreateWindowA("COMBOBOX", "",
         WS_CHILD | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
-        18, 68, kSidebarW - 36, 160, hWnd, (HMENU)(intptr_t)ID_COMBO_API, hInst, nullptr);
+        18, 64, kSidebarW - 36, 160, hWnd, (HMENU)(intptr_t)ID_COMBO_API, hInst, nullptr);
     SendMessageA(gApp.comboApi, CB_ADDSTRING, 0, (LPARAM)"Direct3D 11");
     SendMessageA(gApp.comboApi, CB_ADDSTRING, 0, (LPARAM)"Direct3D 9");
     SendMessageA(gApp.comboApi, CB_ADDSTRING, 0, (LPARAM)"Direct3D 12");
     SendMessageA(gApp.comboApi, CB_SETCURSEL, ApiToComboIdx(gApp.activeApi), 0);
     SendMessageA(gApp.comboApi, WM_SETFONT, (WPARAM)gApp.uiFont, TRUE);
 
+    gApp.comboScene = CreateWindowA("COMBOBOX", "",
+        WS_CHILD | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+        18, 194, kSidebarW - 36, 160, hWnd, (HMENU)(intptr_t)ID_COMBO_SCENE, hInst, nullptr);
+    SendMessageA(gApp.comboScene, CB_ADDSTRING, 0, (LPARAM)"Classic Cube (PBR Test)");
+    SendMessageA(gApp.comboScene, CB_ADDSTRING, 0, (LPARAM)"Temple Courtyard (Game Scene)");
+    SendMessageA(gApp.comboScene, CB_SETCURSEL, (gApp.selectedScene == bcn::SCENE_COURTYARD) ? 1 : 0, 0);
+    SendMessageA(gApp.comboScene, WM_SETFONT, (WPARAM)gApp.uiFont, TRUE);
+
     gApp.comboRes = CreateWindowA("COMBOBOX", "",
         WS_CHILD | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
-        18, 206, kSidebarW - 36, 160, hWnd, (HMENU)(intptr_t)ID_COMBO_RES, hInst, nullptr);
+        18, 242, kSidebarW - 36, 160, hWnd, (HMENU)(intptr_t)ID_COMBO_RES, hInst, nullptr);
     SendMessageA(gApp.comboRes, CB_ADDSTRING, 0, (LPARAM)"256 x 256 px");
     SendMessageA(gApp.comboRes, CB_ADDSTRING, 0, (LPARAM)"512 x 512 px");
     SendMessageA(gApp.comboRes, CB_ADDSTRING, 0, (LPARAM)"1024 x 1024 px");
     SendMessageA(gApp.comboRes, CB_SETCURSEL, 0, 0);
     SendMessageA(gApp.comboRes, WM_SETFONT, (WPARAM)gApp.uiFont, TRUE);
 
+    gApp.comboVsync = CreateWindowA("COMBOBOX", "",
+        WS_CHILD | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+        18, 290, kSidebarW - 36, 160, hWnd, (HMENU)(intptr_t)ID_COMBO_VSYNC, hInst, nullptr);
+    SendMessageA(gApp.comboVsync, CB_ADDSTRING, 0, (LPARAM)"0: Immediate (Uncapped)");
+    SendMessageA(gApp.comboVsync, CB_ADDSTRING, 0, (LPARAM)"1: VSync On");
+    SendMessageA(gApp.comboVsync, CB_SETCURSEL, (gApp.presentInterval != 0) ? 1 : 0, 0);
+    SendMessageA(gApp.comboVsync, WM_SETFONT, (WPARAM)gApp.uiFont, TRUE);
+
     gApp.comboRt = CreateWindowA("COMBOBOX", "",
         WS_CHILD | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
-        18, 258, kSidebarW - 36, 160, hWnd, (HMENU)(intptr_t)ID_COMBO_RT, hInst, nullptr);
+        18, 338, kSidebarW - 36, 160, hWnd, (HMENU)(intptr_t)ID_COMBO_RT, hInst, nullptr);
     SendMessageA(gApp.comboRt, CB_ADDSTRING, 0, (LPARAM)"Auto (f32 > f16 > b8)");
     SendMessageA(gApp.comboRt, CB_ADDSTRING, 0, (LPARAM)"f32 (R32G32B32A32_FLOAT)");
     SendMessageA(gApp.comboRt, CB_ADDSTRING, 0, (LPARAM)"f16 (R16G16B16A16_FLOAT)");
@@ -1365,37 +2073,38 @@ static void CreateUIControls(HWND hWnd, HINSTANCE hInst) {
 
     gApp.chkForceBc = CreateWindowA("BUTTON", "Force BC (bypass caps)",
         WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX,
-        18, 292, kSidebarW - 36, 20, hWnd, (HMENU)(intptr_t)ID_CHK_FORCE_BC, hInst, nullptr);
+        18, 370, kSidebarW - 36, 20, hWnd, (HMENU)(intptr_t)ID_CHK_FORCE_BC, hInst, nullptr);
     SendMessageA(gApp.chkForceBc, WM_SETFONT, (WPARAM)gApp.uiFont, TRUE);
 
     gApp.chkDumpPng = CreateWindowA("BUTTON", "Dump PNG on fail",
         WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX,
-        18, 316, kSidebarW - 36, 20, hWnd, (HMENU)(intptr_t)ID_CHK_DUMP_PNG, hInst, nullptr);
+        18, 394, kSidebarW - 36, 20, hWnd, (HMENU)(intptr_t)ID_CHK_DUMP_PNG, hInst, nullptr);
     SendMessageA(gApp.chkDumpPng, WM_SETFONT, (WPARAM)gApp.uiFont, TRUE);
 
     gApp.btnLaunchVerify = CreateWindowA("BUTTON", "Run Verification",
         WS_CHILD | WS_TABSTOP | BS_DEFPUSHBUTTON,
-        18, 344, kSidebarW - 36, 36, hWnd, (HMENU)(intptr_t)ID_LAUNCH_VERIFY, hInst, nullptr);
+        18, 422, kSidebarW - 36, 34, hWnd, (HMENU)(intptr_t)ID_LAUNCH_VERIFY, hInst, nullptr);
     SendMessageA(gApp.btnLaunchVerify, WM_SETFONT, (WPARAM)gApp.uiBoldFont, TRUE);
 
     gApp.btnLaunchRun = CreateWindowA("BUTTON", "Run 3D Benchmark",
         WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
-        18, 386, kSidebarW - 36, 36, hWnd, (HMENU)(intptr_t)ID_LAUNCH_RUN, hInst, nullptr);
+        18, 462, kSidebarW - 36, 34, hWnd, (HMENU)(intptr_t)ID_LAUNCH_RUN, hInst, nullptr);
     SendMessageA(gApp.btnLaunchRun, WM_SETFONT, (WPARAM)gApp.uiFont, TRUE);
 
     int halfW = (kSidebarW - 36 - 8) / 2;
     gApp.btnLaunchCopyCaps = CreateWindowA("BUTTON", "Copy Caps",
         WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
-        18, 428, halfW, 32, hWnd, (HMENU)(intptr_t)ID_LAUNCH_COPY_CAPS, hInst, nullptr);
+        18, 502, halfW, 32, hWnd, (HMENU)(intptr_t)ID_LAUNCH_COPY_CAPS, hInst, nullptr);
     SendMessageA(gApp.btnLaunchCopyCaps, WM_SETFONT, (WPARAM)gApp.uiFont, TRUE);
 
     gApp.btnLaunchSave = CreateWindowA("BUTTON", "Save Report",
         WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
-        18 + halfW + 8, 428, halfW, 32, hWnd, (HMENU)(intptr_t)ID_LAUNCH_SAVE, hInst, nullptr);
+        18 + halfW + 8, 502, halfW, 32, hWnd, (HMENU)(intptr_t)ID_LAUNCH_SAVE, hInst, nullptr);
     SendMessageA(gApp.btnLaunchSave, WM_SETFONT, (WPARAM)gApp.uiFont, TRUE);
 
     gApp.launcherCtrls = {
-        gApp.comboApi, gApp.comboRes, gApp.comboRt, gApp.chkForceBc, gApp.chkDumpPng,
+        gApp.comboApi, gApp.comboScene, gApp.comboRes, gApp.comboVsync, gApp.comboRt,
+        gApp.chkForceBc, gApp.chkDumpPng,
         gApp.btnLaunchVerify, gApp.btnLaunchRun, gApp.btnLaunchCopyCaps, gApp.btnLaunchSave
     };
 
@@ -1442,7 +2151,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_GETMINMAXINFO: {
             auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
             mmi->ptMinTrackSize.x = 920;
-            mmi->ptMinTrackSize.y = 550;
+            mmi->ptMinTrackSize.y = 620;
             return 0;
         }
         case WM_CTLCOLORSTATIC: {
@@ -1457,6 +2166,12 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (id == ID_COMBO_API && code == CBN_SELCHANGE) {
                 int idx = (int)SendMessageA(gApp.comboApi, CB_GETCURSEL, 0, 0);
                 SwitchSelectedApi(ComboIdxToApi(idx));
+            } else if (id == ID_COMBO_SCENE && code == CBN_SELCHANGE) {
+                int idx = (int)SendMessageA(gApp.comboScene, CB_GETCURSEL, 0, 0);
+                gApp.selectedScene = (idx == 1) ? bcn::SCENE_COURTYARD : bcn::SCENE_CUBE;
+            } else if (id == ID_COMBO_VSYNC && code == CBN_SELCHANGE) {
+                int idx = (int)SendMessageA(gApp.comboVsync, CB_GETCURSEL, 0, 0);
+                gApp.presentInterval = (idx == 1) ? 1 : 0;
             } else if (id == ID_LAUNCH_RUN) {
                 StartBenchmarkFromLauncher();
             } else if (id == ID_LAUNCH_VERIFY) {
@@ -1475,10 +2190,17 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
                 gApp.benchRunning = true;
                 gApp.benchDone = false;
                 gApp.benchStep = 0;
-                gApp.benchFrames = 0;
+                gApp.angle = 0.0f;
+                gApp.sceneTimeSec = 0.0f;
+                gApp.lastLoopElapsed = 0.0f;
+                gApp.sceneChecksum.clear();
                 gApp.benchStepStart = NowMs();
+                gApp.telemetry.ResetPass(gApp.benchStepStart);
                 gApp.activeMode = bcn::MODE_RAW;
-                for (int i = 0; i < bcn::MODE_INTERACTIVE_COUNT; i++) gApp.benchFps[i] = 0.0;
+                for (int i = 0; i < bcn::MODE_INTERACTIVE_COUNT; i++) {
+                    gApp.benchFps[i] = 0.0;
+                    gApp.benchResults[i] = bcn::FormatTelemetrySummary{};
+                }
                 UpdateHudText();
             }
             return 0;
@@ -1557,6 +2279,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
 
     gApp.hInst = hInst;
     gApp.activeApi = cliOpt.api;
+    gApp.selectedScene = cliOpt.scene;
+    gApp.presentInterval = cliOpt.present_interval;
 
     // Register viewport child window class (no swapchain until Run 3D Benchmark is clicked)
     WNDCLASSA vwc{};
@@ -1581,7 +2305,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
 
     gApp.hwnd = CreateWindowA(wc.lpszClassName, bcn::VariantWindowTitle(gApp.activeApi),
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-        CW_USEDEFAULT, CW_USEDEFAULT, 1060, 600, nullptr, nullptr, hInst, nullptr);
+        CW_USEDEFAULT, CW_USEDEFAULT, 1060, 650, nullptr, nullptr, hInst, nullptr);
 
     CreateUIControls(gApp.hwnd, hInst);
     SwitchSelectedApi(gApp.activeApi);
@@ -1589,8 +2313,6 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
 
     MSG msg{};
     double lastTime = NowMs();
-    double fpsTimer = lastTime;
-    int fpsFrames = 0;
 
     while (true) {
         if (gApp.viewState == STATE_LAUNCHER) {
@@ -1599,8 +2321,6 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
             TranslateMessage(&msg);
             DispatchMessageA(&msg);
             lastTime = NowMs();
-            fpsTimer = lastTime;
-            fpsFrames = 0;
             continue;
         }
 
@@ -1610,51 +2330,85 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
             DispatchMessageA(&msg);
         } else {
             double now = NowMs();
-            float dt = (float)std::max(0.0001, (now - lastTime) / 1000.0);
-            gApp.lastFrameMs = now - lastTime;
+            double frameMs = std::max(0.05, now - lastTime);
+            float dt = (float)(frameMs / 1000.0);
+            gApp.lastFrameMs = frameMs;
+            gApp.currentFps = 1000.0 / frameMs;
             lastTime = now;
 
-            RenderBenchmarkFrame(dt);
-            fpsFrames++;
+            bool isSeam = RenderBenchmarkFrame(dt);
 
             if (gApp.benchRunning) {
-                gApp.benchFrames++;
-                if (now - gApp.benchStepStart >= 1200.0 && gApp.benchFrames >= 10) {
-                    gApp.benchFps[gApp.benchStep] = (double)gApp.benchFrames * 1000.0 / (now - gApp.benchStepStart);
+                bool hudRefresh = gApp.telemetry.RecordFrame(now, frameMs, isSeam);
+                if (hudRefresh) UpdateHudText();
+            } else if ((now - gApp.telemetry.lastHudRefreshMs) >= bcn::kHudUpdateIntervalMs) {
+                gApp.telemetry.lastHudRefreshMs = now;
+                UpdateHudText();
+            }
+
+            if (gApp.benchRunning) {
+                double elapsedStep = now - gApp.benchStepStart;
+                if (elapsedStep >= (bcn::kBenchmarkWarmupMs + bcn::kBenchmarkMeasureMs) &&
+                    gApp.telemetry.samples.size() >= 10) {
+                    bcn::FormatTelemetrySummary fin = gApp.telemetry.FinalizePass();
+                    FillFormatTelemetryMeta(&fin, gApp.benchStep);
+                    gApp.benchResults[gApp.benchStep] = fin;
+                    gApp.benchFps[gApp.benchStep] = fin.avgFps;
+
                     gApp.benchStep++;
                     while (gApp.benchStep < bcn::MODE_INTERACTIVE_COUNT && !BenchHasMode((bcn::TexMode)gApp.benchStep)) {
                         gApp.benchFps[gApp.benchStep] = 0.0;
+                        gApp.benchResults[gApp.benchStep] = bcn::FormatTelemetrySummary{};
                         gApp.benchStep++;
                     }
                     if (gApp.benchStep >= bcn::MODE_INTERACTIVE_COUNT) {
                         gApp.benchRunning = false;
                         gApp.benchDone = true;
+
+                        // Deterministic camera-time (t=10.0s) checksum & optional PNG dump
+                        std::string pngPath;
+                        if (gApp.chkDumpPng && SendMessageA(gApp.chkDumpPng, BM_GETCHECK, 0, 0) == BST_CHECKED) {
+                            CreateDirectoryA("BCnBench_Dumps", nullptr);
+                            pngPath = std::string("BCnBench_Dumps/") + bcn::ApiTag(gApp.activeApi) + "_" +
+                                      bcn::VariantArchTag() + "_" + bcn::SceneTag(gApp.selectedScene) + "_t10s.png";
+                        }
+                        BenchCaptureChecksum(bcn::kVerifyCameraTimeSec, bcn::MODE_RAW, &gApp.sceneChecksum,
+                                             pngPath.empty() ? nullptr : pngPath.c_str());
+
                         UpdateHudText();
                         const bcn::ApiCapabilities& c = gApp.caps[gApp.activeApi];
-                        char summary[512];
+                        const auto* br = gApp.benchResults;
+                        char summary[1024];
                         std::snprintf(summary, sizeof(summary),
-                            "3D Benchmark Complete (%s %s - %s)\n%s (%dx%d)\n\nRGBA8: %.1f FPS\nBC1: %.1f FPS\nBC3: %.1f FPS\nBC5: %.1f FPS\nBC7: %.1f FPS",
+                            "3D Benchmark Complete (%s %s - %s)\n%s (%dx%d | PInt %d | Draws %d | Tris %d)\n\n"
+                            "RGBA8: Avg %.1f FPS (%.2f ms) | 1%% Low %.1f FPS | VRAM %.1f KB\n"
+                            "BC1  : Avg %.1f FPS (%.2f ms) | 1%% Low %.1f FPS | VRAM %.1f KB\n"
+                            "BC3  : Avg %.1f FPS (%.2f ms) | 1%% Low %.1f FPS | VRAM %.1f KB\n"
+                            "BC5  : Avg %.1f FPS (%.2f ms) | 1%% Low %.1f FPS | VRAM %.1f KB\n"
+                            "BC7  : Avg %.1f FPS (%.2f ms) | 1%% Low %.1f FPS | VRAM %.1f KB\n\n"
+                            "Checksum: %s",
                             bcn::ApiDisplayName(gApp.activeApi),
                             bcn::VariantArchTag(),
                             c.gpuName.c_str(),
-                            bcn::kPresetNames[gApp.selectedPreset],
+                            bcn::SceneDisplayName(gApp.selectedScene),
                             gApp.selectedResolution, gApp.selectedResolution,
-                            gApp.benchFps[0], gApp.benchFps[1], gApp.benchFps[2], gApp.benchFps[3], gApp.benchFps[4]);
+                            gApp.presentInterval,
+                            gApp.activeDraws,
+                            gApp.activeTris,
+                            br[0].avgFps, br[0].avgMs, br[0].onePercentLowFps, (double)br[0].totalVramBytes / 1024.0,
+                            br[1].avgFps, br[1].avgMs, br[1].onePercentLowFps, (double)br[1].totalVramBytes / 1024.0,
+                            br[2].avgFps, br[2].avgMs, br[2].onePercentLowFps, (double)br[2].totalVramBytes / 1024.0,
+                            br[3].avgFps, br[3].avgMs, br[3].onePercentLowFps, (double)br[3].totalVramBytes / 1024.0,
+                            br[4].avgFps, br[4].avgMs, br[4].onePercentLowFps, (double)br[4].totalVramBytes / 1024.0,
+                            gApp.sceneChecksum.empty() ? "N/A" : gApp.sceneChecksum.c_str());
                         MessageBoxA(gApp.hwnd, summary, bcn::VariantWindowTitle(gApp.activeApi), MB_OK | MB_ICONINFORMATION);
                     } else {
                         gApp.activeMode = (bcn::TexMode)gApp.benchStep;
-                        gApp.benchFrames = 0;
                         gApp.benchStepStart = now;
+                        gApp.telemetry.ResetPass(now);
                         UpdateHudText();
                     }
                 }
-            }
-
-            if (now - fpsTimer >= 400.0) {
-                gApp.currentFps = (double)fpsFrames * 1000.0 / (now - fpsTimer);
-                fpsFrames = 0;
-                fpsTimer = now;
-                UpdateHudText();
             }
         }
     }
