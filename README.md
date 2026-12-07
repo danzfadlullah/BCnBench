@@ -9,6 +9,8 @@
 
 [![Build](https://github.com/danzfadlullah/BCnBench/actions/workflows/build-native.yml/badge.svg)](https://github.com/danzfadlullah/BCnBench/actions/workflows/build-native.yml)
 
+**English** · [Bahasa Indonesia](README.id.md) · [中文](README.zh.md) · [العربية](README.ar.md) · [Русский](README.ru.md)
+
 Native benchmark and verification suite for BCn texture compression (BC1, BC2, BC3, BC4, BC5, BC6H, BC7) on Windows (Direct3D 9, 11 and 12, x64 and x32) and Linux (OpenGL/GLX, x64).
 
 Both desktop builds open in a launcher console that sits idle at 0% 3D load. The Windows launcher uses classic light Win32 controls and a deferred child viewport for the 3D view, so it starts cleanly on older Windows versions and under Wine, including Winlator and DXVK containers, with no swapchain conflicts at startup.
