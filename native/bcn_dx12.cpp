@@ -492,7 +492,7 @@ struct Dx12VerifyRuntime {
             return false;
         }
         D3D_FEATURE_LEVEL maxFl = D3D_FEATURE_LEVEL_11_0;
-        if (!CreateDx12DeviceAndAdapter(ldr, nullptr, &dev, nullptr, nullptr, nullptr, nullptr, &maxFl)) {
+        if (!CreateDx12DeviceAndAdapter(ldr, nullptr, &dev, nullptr, nullptr, nullptr, nullptr, nullptr, &maxFl)) {
             rec("create_device", "FL_11_0", (HRESULT)E_FAIL, "D3D12CreateDevice failed");
             return false;
         }
@@ -911,7 +911,7 @@ int RunVerificationDx12(const Options& opt, const char* out_path, VerifySummary*
     D3D_FEATURE_LEVEL maxFl = D3D_FEATURE_LEVEL_11_0;
     {
         ID3D12Device* probeDev = nullptr;
-        if (CreateDx12DeviceAndAdapter(ldr, nullptr, &probeDev, &adapterName, &vid, &did, &vram, &maxFl)) {
+        if (CreateDx12DeviceAndAdapter(ldr, nullptr, &probeDev, &adapterName, nullptr, &vid, &did, &vram, &maxFl)) {
             probeDev->Release();
         }
     }
