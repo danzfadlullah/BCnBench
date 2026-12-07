@@ -82,3 +82,54 @@ jobs:
         with:
           name: BCnBench-Linux-x64
           path: release/linux/BCnBench_linux_x64
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-linux]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: bcnbench-release
+      cancel-in-progress: false
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: BCnBench-*
+          merge-multiple: true
+          path: dist
+
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum BCnBench_x64.exe BCnBench_x32.exe BCnBench_linux_x64 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          TAG="build-${{ github.run_number }}"
+          NOTES="Automated build from commit ${SHA} (run ${{ github.run_number }}, attempt ${{ github.run_attempt }}).
+          Workflow run: ${RUN_URL}
+
+          Binaries:
+          - BCnBench_x64.exe (Windows x64, Direct3D 9/11/12)
+          - BCnBench_x32.exe (Windows x32, Direct3D 9/11/12)
+          - BCnBench_linux_x64 (Linux x64, OpenGL/GLX)
+
+          Verify a download with: sha256sum -c SHA256SUMS.txt"
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            echo "Release $TAG exists, updating assets"
+            gh release upload "$TAG" dist/* --repo "$REPO" --clobber
+          else
+            gh release create "$TAG" dist/* --repo "$REPO" \
+              --title "BCnBench build $TAG" \
+              --notes "$NOTES" \
+              --target "$SHA" --prerelease
+          fi
