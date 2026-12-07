@@ -37,11 +37,16 @@ vt_get() { # url outfile -> http code
 }
 
 stats_row() { # response.json sha label -> markdown row (or error row)
-  local resp="$1" sha="$2" label="$3" mal sus und
+  local resp="$1" sha="$2" label="$3" mal sus und engines
   mal=$(jq -r '.data.attributes.last_analysis_stats.malicious // "?"' "$resp")
   sus=$(jq -r '.data.attributes.last_analysis_stats.suspicious // "?"' "$resp")
   und=$(jq -r '.data.attributes.last_analysis_stats.undetected // "?"' "$resp")
-  echo "| $label | $mal | $sus | $und | [report](https://www.virustotal.com/gui/file/$sha) |"
+  engines=$(jq -r '[.data.attributes.last_analysis_results
+      | to_entries[]
+      | select(.value.category == "malicious" or .value.category == "suspicious")
+      | "\(.key) (\(.value.category))"] | join(", ")' "$resp")
+  [ -z "$engines" ] && engines="-"
+  echo "| $label | $mal | $sus | $und | $engines | [report](https://www.virustotal.com/gui/file/$sha) |"
 }
 
 {
@@ -49,8 +54,8 @@ stats_row() { # response.json sha label -> markdown row (or error row)
   echo
   echo "Scanned with the VirusTotal API (v3) after the build. Undetected engines mean no detection at scan time, not a safety guarantee. Unsigned fresh builds can occasionally be flagged by a heuristics engine; check the linked report before downloading."
   echo
-  echo "| File | Malicious | Suspicious | Undetected | Link |"
-  echo "|---|---|---|---|---|"
+  echo "| File | Malicious | Suspicious | Undetected | Flagged by | Link |"
+  echo "|---|---|---|---|---|---|"
 } > "$REPORT"
 
 work="$(mktemp -d)"
@@ -67,7 +72,7 @@ for name in BCnBench_x64.exe BCnBench_x32.exe BCnBench_linux_x64; do
     code="$(curl -s -o "$work/upload.json" -w '%{http_code}' \
       -X POST -H "x-apikey: $VIRUSTOTAL_API_KEY" -F "file=@$file" "$API_BASE/files")"
     if [ "$code" != "200" ]; then
-      echo "| $name | upload failed (HTTP $code) | | | |" >> "$REPORT"
+      echo "| $name | upload failed (HTTP $code) | | | | |" >> "$REPORT"
       continue
     fi
     analysis_id="$(jq -r '.data.id // empty' "$work/upload.json")"
@@ -84,8 +89,8 @@ for name in BCnBench_x64.exe BCnBench_x32.exe BCnBench_linux_x64; do
 
   case "$code" in
     200) stats_row "$work/file.json" "$sha" "$name" >> "$REPORT" ;;
-    429) echo "| $name | rate limited by VirusTotal, scan skipped | | | |" >> "$REPORT" ;;
-    *)   echo "| $name | lookup failed (HTTP $code) | | | |" >> "$REPORT" ;;
+    429) echo "| $name | rate limited by VirusTotal, scan skipped | | | | |" >> "$REPORT" ;;
+    *)   echo "| $name | lookup failed (HTTP $code) | | | | |" >> "$REPORT" ;;
   esac
   sleep 2
 done
