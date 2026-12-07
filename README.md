@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-light.svg">
-    <img src="assets/logo.svg" width="120" height="120" alt="BCnBench logo">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-light.svg?v=2">
+    <img src="assets/logo.svg?v=2" width="120" height="120" alt="BCnBench logo">
   </picture>
 </p>
 
