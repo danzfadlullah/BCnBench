@@ -44,7 +44,7 @@
 
 ## Быстрый старт
 
-1. Скачайте сборку для своей платформы из [прогонов workflow Actions](https://github.com/danzfadlullah/BCnBench/actions/workflows/build-native.yml) (откройте последний прогон и возьмите его артефакты) или соберите из исходников ниже.
+1. Скачайте последнюю сборку из [Releases](https://github.com/danzfadlullah/BCnBench/releases) (каждый пуш в main публикует там бинари сборки) или соберите из исходников ниже.
 2. Запустите `BCnBench_x64.exe`, `BCnBench_x32.exe` или `./BCnBench_linux_x64`.
 3. Выберите Graphics API, Texture Resolution и Render Target. Отметьте Force BC или Dump PNG on fail, если нужны.
 4. Нажмите Run Verification для проверок readback, Copy Caps чтобы забрать маски возможностей, или Run 3D Benchmark для интерактивного вьюпорта.

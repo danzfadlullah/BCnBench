@@ -44,7 +44,7 @@ Kedua build desktop terbuka di konsol launcher yang diam pada beban 3D 0%. Launc
 
 ## Mulai cepat
 
-1. Unduh build untuk platformmu dari [run workflow Actions](https://github.com/danzfadlullah/BCnBench/actions/workflows/build-native.yml) (buka run terbaru dan ambil artefaknya), atau bangun dari source di bawah ini.
+1. Unduh build terbaru dari [Releases](https://github.com/danzfadlullah/BCnBench/releases) (setiap push ke main mempublikasikan binary build di sana), atau bangun dari source di bawah ini.
 2. Jalankan `BCnBench_x64.exe`, `BCnBench_x32.exe`, atau `./BCnBench_linux_x64`.
 3. Pilih Graphics API, Texture Resolution dan Render Target. Centang Force BC atau Dump PNG on fail bila perlu.
 4. Jalankan Run Verification untuk pemeriksaan readback, Copy Caps untuk mengambil bitmask kapabilitas, atau Run 3D Benchmark untuk viewport interaktif.

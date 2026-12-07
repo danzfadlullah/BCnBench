@@ -44,7 +44,7 @@
 
 ## البدء السريع
 
-1. نزّل البناء الخاص بمنصتك من [تشغيلات سير عمل Actions](https://github.com/danzfadlullah/BCnBench/actions/workflows/build-native.yml) (افتح أحدث تشغيل وخذ artifact الخاص به)، أو ابنِ من المصدر أدناه.
+1. نزّل أحدث بناء من [Releases](https://github.com/danzfadlullah/BCnBench/releases) (كل دفع إلى main ينشر فيه ثنائيات البناء)، أو ابنِ من المصدر أدناه.
 2. شغّل `BCnBench_x64.exe` أو `BCnBench_x32.exe` أو `./BCnBench_linux_x64`.
 3. اختر Graphics API وTexture Resolution وRender Target. ضع علامة على Force BC أو Dump PNG on fail عند الحاجة.
 4. شغّل Run Verification لفحوص القراءة، أو Copy Caps لأخذ أقنعة القدرة، أو Run 3D Benchmark لمنفذ العرض التفاعلي.

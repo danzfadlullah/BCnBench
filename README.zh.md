@@ -44,7 +44,7 @@
 
 ## 快速开始
 
-1. 从 [Actions 工作流运行](https://github.com/danzfadlullah/BCnBench/actions/workflows/build-native.yml) 下载适合你平台的构建（打开最新一次运行并取其工件），或在下方从源码构建。
+1. 从 [Releases](https://github.com/danzfadlullah/BCnBench/releases) 下载最新构建（每次推送到 main 都会在此发布构建的二进制文件），或在下方从源码构建。
 2. 启动 `BCnBench_x64.exe`、`BCnBench_x32.exe` 或 `./BCnBench_linux_x64`。
 3. 选择 Graphics API、Texture Resolution 和 Render Target。需要时勾选 Force BC 或 Dump PNG on fail。
 4. 运行 Run Verification 进行回读检查，Copy Caps 获取能力位掩码，或 Run 3D Benchmark 打开交互式视口。

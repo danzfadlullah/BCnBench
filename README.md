@@ -44,7 +44,7 @@ Both desktop builds open in a launcher console that sits idle at 0% 3D load. The
 
 ## Quick start
 
-1. Download the build for your platform from the [Actions workflow runs](https://github.com/danzfadlullah/BCnBench/actions/workflows/build-native.yml) (open the latest run and take its artifacts), or build from source below.
+1. Download the latest build from [Releases](https://github.com/danzfadlullah/BCnBench/releases) (every push to main publishes its binaries there), or build from source below.
 2. Launch `BCnBench_x64.exe`, `BCnBench_x32.exe`, or `./BCnBench_linux_x64`.
 3. Pick Graphics API, Texture Resolution and Render Target. Tick Force BC or Dump PNG on fail if you need them.
 4. Run Verification for readback checks, Copy Caps to grab the capability bitmasks, or Run 3D Benchmark for the interactive viewport.
