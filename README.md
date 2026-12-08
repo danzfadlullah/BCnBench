@@ -15,6 +15,16 @@ Native benchmark and verification suite for BCn texture compression (BC1, BC2, B
 
 Both desktop builds open in a launcher console that sits idle at 0% 3D load. The Windows launcher uses classic light Win32 controls and a deferred child viewport for the 3D view, so it starts cleanly on older Windows versions and under Wine, including Winlator and DXVK containers, with no swapchain conflicts at startup.
 
+## Screenshots
+
+| Launcher | Classic Cube |
+|---|---|
+| ![BCnBench launcher, Direct3D 11 tab](assets/screenshots/launcher-dx11.jpg) | ![Classic Cube benchmark running a BC1 texture](assets/screenshots/benchmark-classic-cube.jpg) |
+
+![Temple Courtyard benchmark running a BC1 texture](assets/screenshots/benchmark-temple-courtyard.jpg)
+
+Temple Courtyard scene (Direct3D 11, BC1 texture).
+
 ## What it does
 
 - **Verification:** uploads BCn textures, reads them back from the GPU, and compares them against a CPU reference with per-format error thresholds.

@@ -15,6 +15,16 @@
 
 يفتح كلا إصداري سطح المكتب في وحدة تحكم مشغّل خاملة عند حمل ثلاثي الأبعاد 0%. ويستخدم مشغّل Windows عناصر تحكم Win32 فاتحة كلاسيكية ومنفذ عرض ثلاثي الأبعاد فرعي مؤجل، لذا يبدأ بنظافة على إصدارات Windows القديمة وتحت Wine، بما في ذلك حاويات Winlator وDXVK، دون أي تعارض في سلسلة المبادلة عند بدء التشغيل.
 
+## لقطات الشاشة
+
+| Launcher | Classic Cube |
+|---|---|
+| ![مشغّل BCnBench، علامة Direct3D 11](assets/screenshots/launcher-dx11.jpg) | ![قياس Classic Cube بنسيج BC1](assets/screenshots/benchmark-classic-cube.jpg) |
+
+![قياس Temple Courtyard بنسيج BC1](assets/screenshots/benchmark-temple-courtyard.jpg)
+
+مشهد Temple Courtyard‏ (Direct3D 11، نسيج BC1).
+
 ## ما يفعله
 
 - **التحقق:** يرفع نسج BCn ويقرأها مرة أخرى من GPU ويقارنها بمرجع CPU باستخدام عتبات خطأ لكل صيغة.

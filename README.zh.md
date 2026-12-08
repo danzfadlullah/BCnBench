@@ -15,6 +15,16 @@
 
 两个桌面版本都以闲置在 0% 3D 负载的启动器控制台打开。Windows 启动器使用经典的浅色 Win32 控件和一个延迟创建的子窗口 3D 视口，因此在旧版 Windows 和 Wine（包括 Winlator 与 DXVK 容器）下都能干净启动，启动时不会产生交换链冲突。
 
+## 截图
+
+| Launcher | Classic Cube |
+|---|---|
+| ![BCnBench 启动器（Direct3D 11 标签页）](assets/screenshots/launcher-dx11.jpg) | ![经典立方体基准测试（BC1 纹理）](assets/screenshots/benchmark-classic-cube.jpg) |
+
+![Temple Courtyard 基准测试（BC1 纹理）](assets/screenshots/benchmark-temple-courtyard.jpg)
+
+Temple Courtyard 场景（Direct3D 11，BC1 纹理）。
+
 ## 功能
 
 - **验证：**上传 BCn 纹理，从 GPU 读回，并按每种格式的误差阈值与 CPU 参考数据比较。

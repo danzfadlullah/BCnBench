@@ -15,6 +15,16 @@ Suite benchmark dan verifikasi native untuk kompresi tekstur BCn (BC1, BC2, BC3,
 
 Kedua build desktop terbuka di konsol launcher yang diam pada beban 3D 0%. Launcher Windows memakai kontrol Win32 terang klasik dan viewport 3D anak yang ditunda, sehingga berjalan bersih di versi Windows lama dan di bawah Wine, termasuk kontainer Winlator dan DXVK, tanpa konflik swapchain saat startup.
 
+## Tangkapan layar
+
+| Launcher | Classic Cube |
+|---|---|
+| ![Launcher BCnBench, tab Direct3D 11](assets/screenshots/launcher-dx11.jpg) | ![Benchmark Classic Cube berjalan dengan tekstur BC1](assets/screenshots/benchmark-classic-cube.jpg) |
+
+![Benchmark Temple Courtyard berjalan dengan tekstur BC1](assets/screenshots/benchmark-temple-courtyard.jpg)
+
+Scene Temple Courtyard (Direct3D 11, tekstur BC1).
+
 ## Fungsinya
 
 - **Verifikasi:** mengunggah tekstur BCn, membacanya kembali dari GPU, dan membandingkannya dengan referensi CPU memakai threshold error per format.

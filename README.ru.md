@@ -15,6 +15,16 @@
 
 Обе настольные сборки открываются в лаунчере-консоли, которая простаивает при 0% нагрузки 3D. Лаунчер в Windows использует классические светлые элементы управления Win32 и отложенный дочерний вьюпорт 3D, поэтому чисто запускается на старых версиях Windows и под Wine, включая контейнеры Winlator и DXVK, без конфликтов свапчейна при старте.
 
+## Скриншоты
+
+| Launcher | Classic Cube |
+|---|---|
+| ![Лаунчер BCnBench, вкладка Direct3D 11](assets/screenshots/launcher-dx11.jpg) | ![Бенчмарк Classic Cube с текстурой BC1](assets/screenshots/benchmark-classic-cube.jpg) |
+
+![Бенчмарк Temple Courtyard с текстурой BC1](assets/screenshots/benchmark-temple-courtyard.jpg)
+
+Сцена Temple Courtyard (Direct3D 11, текстура BC1).
+
 ## Что умеет
 
 - **Верификация:** загружает текстуры BCn, читает их обратно с ГП и сравнивает с эталоном на CPU по порогам ошибок для каждого формата.
