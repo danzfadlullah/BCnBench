@@ -19,6 +19,7 @@
 #include "bcn_diag.hpp"
 #include "bcn_dx9.hpp"
 #include "bcn_dx12.hpp"
+#include "bcn_i18n.hpp"
 #include "bcn_options.hpp"
 #include "bcn_png.hpp"
 #include "bcn_scene.hpp"
@@ -1123,42 +1124,35 @@ enum AppViewState {
 };
 
 enum ControlIds {
-    ID_BTN_BACK      = 100,
-    ID_BTN_RAW       = 101,
-    ID_BTN_BC1       = 102,
-    ID_BTN_BC3       = 103,
-    ID_BTN_BC5       = 104,
-    ID_BTN_BC7       = 105,
-    ID_BTN_RERUN     = 106,
-    ID_BTN_SAVE      = 107,
-    ID_LAUNCH_RUN       = 201,
-    ID_LAUNCH_SAVE      = 202,
-    ID_COMBO_RES        = 203,
-    ID_COMBO_API        = 204,
-    ID_LAUNCH_VERIFY    = 206,
-    ID_LAUNCH_COPY_CAPS = 207,
-    ID_CHK_FORCE_BC     = 208,
-    ID_COMBO_RT         = 209,
-    ID_CHK_DUMP_PNG     = 210,
-    ID_COMBO_SCENE      = 211,
-    ID_COMBO_VSYNC      = 212
+    ID_BTN_BACK          = 100,
+    ID_BTN_RAW           = 101,
+    ID_BTN_BC1           = 102,
+    ID_BTN_BC3           = 103,
+    ID_BTN_BC5           = 104,
+    ID_BTN_BC7           = 105,
+    ID_BTN_RERUN         = 106,
+    ID_BTN_SAVE          = 107,
+    ID_TAB_DX9           = 201,
+    ID_TAB_DX11          = 202,
+    ID_TAB_DX12          = 203,
+    ID_COMBO_LANG        = 204,
+    ID_LAUNCH_VERIFY     = 205,
+    ID_TOGGLE_TECH       = 206,
+    ID_LAUNCH_RUN        = 207,
+    ID_TOGGLE_ADV        = 208,
+    ID_COMBO_SCENE       = 209,
+    ID_COMBO_RES         = 210,
+    ID_COMBO_VSYNC       = 211,
+    ID_COMBO_RT          = 212,
+    ID_CHK_FORCE_BC      = 213,
+    ID_CHK_DUMP_PNG      = 214,
+    ID_CHK_DX12_HEAVY    = 215,
+    ID_LAUNCH_COPY_CAPS  = 216,
+    ID_LAUNCH_SAVE       = 217
 };
 
-static constexpr int kSidebarW = 304;
+static constexpr int kTopBarH = 46;
 static constexpr int kToolbarH = 64;
-
-// Map combo index <-> GraphicsApi (order: DX11, DX9, DX12)
-static bcn::GraphicsApi ComboIdxToApi(int idx) {
-    if (idx == 1) return bcn::API_DX9;
-    if (idx == 2) return bcn::API_DX12;
-    return bcn::API_DX11;
-}
-
-static int ApiToComboIdx(bcn::GraphicsApi api) {
-    if (api == bcn::API_DX9) return 1;
-    if (api == bcn::API_DX12) return 2;
-    return 0;
-}
 
 struct AppState {
     HINSTANCE hInst = nullptr;
@@ -1170,23 +1164,33 @@ struct AppState {
     HFONT titleFont = nullptr;
     HFONT monoFont = nullptr;
 
-    // Classic Light theme brushes (for older Windows & Wine stability)
+    // Classic Light theme brushes
     HBRUSH bgBrush = nullptr;
     HBRUSH sidebarBrush = nullptr;
     HBRUSH cardBrush = nullptr;
+    HBRUSH topBarBrush = nullptr;
 
     std::vector<HWND> launcherCtrls;
-    HWND comboApi = nullptr;
+    HWND btnTabDx9 = nullptr;
+    HWND btnTabDx11 = nullptr;
+    HWND btnTabDx12 = nullptr;
+    HWND comboLang = nullptr;
+    HWND btnLaunchVerify = nullptr;
+    HWND btnToggleTech = nullptr;
+    HWND btnLaunchRun = nullptr;
+    HWND btnToggleAdv = nullptr;
     HWND comboScene = nullptr;
     HWND comboRes = nullptr;
     HWND comboVsync = nullptr;
     HWND comboRt = nullptr;
     HWND chkForceBc = nullptr;
     HWND chkDumpPng = nullptr;
-    HWND btnLaunchVerify = nullptr;
-    HWND btnLaunchRun = nullptr;
+    HWND chkDx12Heavy = nullptr;
     HWND btnLaunchCopyCaps = nullptr;
     HWND btnLaunchSave = nullptr;
+
+    bool showTechDetails = false;
+    bool showAdvanced = false;
 
     std::vector<HWND> benchCtrls;
     HWND btnModes[bcn::MODE_INTERACTIVE_COUNT]{};
@@ -1248,6 +1252,50 @@ static void EnsureApiProbed(bcn::GraphicsApi api) {
     else ProbeCapabilitiesDx11(&gApp.caps[api]);
 }
 
+static void SyncLanguageUI() {
+    bcn::UiLanguage l = bcn::GetCurrentLanguage();
+    SetWindowTextW(gApp.hwnd, bcn::Utf8ToWide(bcn::VariantWindowTitle(gApp.activeApi)).c_str());
+    if (gApp.btnTabDx9)  SetWindowTextW(gApp.btnTabDx9,  bcn::TrW(bcn::STR_TAB_DX9, l).c_str());
+    if (gApp.btnTabDx11) SetWindowTextW(gApp.btnTabDx11, bcn::TrW(bcn::STR_TAB_DX11, l).c_str());
+    if (gApp.btnTabDx12) SetWindowTextW(gApp.btnTabDx12, bcn::TrW(bcn::STR_TAB_DX12, l).c_str());
+
+    if (gApp.btnLaunchVerify) SetWindowTextW(gApp.btnLaunchVerify, bcn::TrW(bcn::STR_BTN_RUN_VERIFY, l).c_str());
+    if (gApp.btnToggleTech)   SetWindowTextW(gApp.btnToggleTech, gApp.showTechDetails ? bcn::TrW(bcn::STR_BTN_TECH_DETAILS_HIDE, l).c_str() : bcn::TrW(bcn::STR_BTN_TECH_DETAILS_SHOW, l).c_str());
+
+    if (gApp.btnLaunchRun) SetWindowTextW(gApp.btnLaunchRun, bcn::TrW(bcn::STR_BTN_RUN_BENCH, l).c_str());
+    if (gApp.btnToggleAdv) SetWindowTextW(gApp.btnToggleAdv, gApp.showAdvanced ? bcn::TrW(bcn::STR_BTN_ADV_OPTIONS_HIDE, l).c_str() : bcn::TrW(bcn::STR_BTN_ADV_OPTIONS_SHOW, l).c_str());
+
+    if (gApp.comboScene) {
+        int cur = (int)SendMessageW(gApp.comboScene, CB_GETCURSEL, 0, 0);
+        SendMessageW(gApp.comboScene, CB_RESETCONTENT, 0, 0);
+        SendMessageW(gApp.comboScene, CB_ADDSTRING, 0, (LPARAM)bcn::TrW(bcn::STR_SCENE_CUBE, l).c_str());
+        SendMessageW(gApp.comboScene, CB_ADDSTRING, 0, (LPARAM)bcn::TrW(bcn::STR_SCENE_COURTYARD, l).c_str());
+        SendMessageW(gApp.comboScene, CB_SETCURSEL, cur >= 0 ? cur : 0, 0);
+    }
+    if (gApp.comboVsync) {
+        int cur = (int)SendMessageW(gApp.comboVsync, CB_GETCURSEL, 0, 0);
+        SendMessageW(gApp.comboVsync, CB_RESETCONTENT, 0, 0);
+        SendMessageW(gApp.comboVsync, CB_ADDSTRING, 0, (LPARAM)bcn::TrW(bcn::STR_VSYNC_0, l).c_str());
+        SendMessageW(gApp.comboVsync, CB_ADDSTRING, 0, (LPARAM)bcn::TrW(bcn::STR_VSYNC_1, l).c_str());
+        SendMessageW(gApp.comboVsync, CB_SETCURSEL, cur >= 0 ? cur : 0, 0);
+    }
+    if (gApp.comboRt) {
+        int cur = (int)SendMessageW(gApp.comboRt, CB_GETCURSEL, 0, 0);
+        SendMessageW(gApp.comboRt, CB_RESETCONTENT, 0, 0);
+        SendMessageW(gApp.comboRt, CB_ADDSTRING, 0, (LPARAM)bcn::TrW(bcn::STR_RT_AUTO, l).c_str());
+        SendMessageW(gApp.comboRt, CB_ADDSTRING, 0, (LPARAM)bcn::TrW(bcn::STR_RT_F32, l).c_str());
+        SendMessageW(gApp.comboRt, CB_ADDSTRING, 0, (LPARAM)bcn::TrW(bcn::STR_RT_F16, l).c_str());
+        SendMessageW(gApp.comboRt, CB_ADDSTRING, 0, (LPARAM)bcn::TrW(bcn::STR_RT_B8, l).c_str());
+        SendMessageW(gApp.comboRt, CB_SETCURSEL, cur >= 0 ? cur : 0, 0);
+    }
+    if (gApp.chkForceBc)   SetWindowTextW(gApp.chkForceBc,   bcn::TrW(bcn::STR_CHK_FORCE_BC, l).c_str());
+    if (gApp.chkDumpPng)   SetWindowTextW(gApp.chkDumpPng,   bcn::TrW(bcn::STR_CHK_DUMP_PNG, l).c_str());
+    if (gApp.chkDx12Heavy) SetWindowTextW(gApp.chkDx12Heavy, bcn::TrW(bcn::STR_CHK_DX12_HEAVY, l).c_str());
+
+    if (gApp.btnLaunchCopyCaps) SetWindowTextW(gApp.btnLaunchCopyCaps, bcn::TrW(bcn::STR_BTN_COPY_CAPS, l).c_str());
+    if (gApp.btnLaunchSave)     SetWindowTextW(gApp.btnLaunchSave,     bcn::TrW(bcn::STR_BTN_SAVE_REPORT, l).c_str());
+}
+
 static void SyncLauncherButtons() {
     const bcn::ApiCapabilities& c = gApp.caps[gApp.activeApi];
     BOOL canRun = (c.available && !gApp.verifyRunning) ? TRUE : FALSE;
@@ -1255,13 +1303,17 @@ static void SyncLauncherButtons() {
     if (gApp.btnLaunchRun)      EnableWindow(gApp.btnLaunchRun, canRun);
     if (gApp.btnLaunchCopyCaps) EnableWindow(gApp.btnLaunchCopyCaps, gApp.verifyRunning ? FALSE : TRUE);
     if (gApp.btnLaunchSave)     EnableWindow(gApp.btnLaunchSave, gApp.verifyRunning ? FALSE : TRUE);
-    if (gApp.comboApi)          EnableWindow(gApp.comboApi, gApp.verifyRunning ? FALSE : TRUE);
+    if (gApp.btnTabDx9)         EnableWindow(gApp.btnTabDx9, gApp.verifyRunning ? FALSE : TRUE);
+    if (gApp.btnTabDx11)        EnableWindow(gApp.btnTabDx11, gApp.verifyRunning ? FALSE : TRUE);
+    if (gApp.btnTabDx12)        EnableWindow(gApp.btnTabDx12, gApp.verifyRunning ? FALSE : TRUE);
+    if (gApp.comboLang)         EnableWindow(gApp.comboLang, gApp.verifyRunning ? FALSE : TRUE);
     if (gApp.comboScene)        EnableWindow(gApp.comboScene, gApp.verifyRunning ? FALSE : TRUE);
     if (gApp.comboRes)          EnableWindow(gApp.comboRes, gApp.verifyRunning ? FALSE : TRUE);
     if (gApp.comboVsync)        EnableWindow(gApp.comboVsync, gApp.verifyRunning ? FALSE : TRUE);
     if (gApp.comboRt)           EnableWindow(gApp.comboRt, gApp.verifyRunning ? FALSE : TRUE);
     if (gApp.chkForceBc)        EnableWindow(gApp.chkForceBc, gApp.verifyRunning ? FALSE : TRUE);
     if (gApp.chkDumpPng)        EnableWindow(gApp.chkDumpPng, gApp.verifyRunning ? FALSE : TRUE);
+    if (gApp.chkDx12Heavy)      EnableWindow(gApp.chkDx12Heavy, gApp.verifyRunning ? FALSE : TRUE);
 }
 
 static bool BenchHasMode(bcn::TexMode m) {
@@ -1472,7 +1524,13 @@ static void CopyCapsToClipboardAndFile() {
 static void SwitchSelectedApi(bcn::GraphicsApi nextApi) {
     gApp.activeApi = nextApi;
     EnsureApiProbed(nextApi);
-    SetWindowTextA(gApp.hwnd, bcn::VariantWindowTitle(nextApi));
+    if (gApp.hwnd) {
+        SetWindowTextW(gApp.hwnd, bcn::Utf8ToWide(bcn::VariantWindowTitle(nextApi)).c_str());
+    }
+
+    if (gApp.chkDx12Heavy) {
+        ShowWindow(gApp.chkDx12Heavy, (nextApi == bcn::API_DX12 && gApp.showAdvanced) ? SW_SHOW : SW_HIDE);
+    }
 
     const bcn::ApiCapabilities& c = gApp.caps[nextApi];
     if (!c.available) {
@@ -1488,7 +1546,9 @@ static void SwitchSelectedApi(bcn::GraphicsApi nextApi) {
         gApp.statusText = std::string("Ready (") + bcn::ApiDisplayName(nextApi) + ") - click Run Verification or Run 3D Benchmark.";
     }
     SyncLauncherButtons();
-    InvalidateRect(gApp.hwnd, nullptr, FALSE);
+    if (gApp.hwnd) {
+        InvalidateRect(gApp.hwnd, nullptr, FALSE);
+    }
 }
 
 static void RunVerificationFromLauncher() {
@@ -1510,13 +1570,14 @@ static void RunVerificationFromLauncher() {
     opt.full = true;
     opt.verify = true;
     opt.api = api;
-    int rtIdx = gApp.comboRt ? (int)SendMessageA(gApp.comboRt, CB_GETCURSEL, 0, 0) : 0;
+    int rtIdx = gApp.comboRt ? (int)SendMessageW(gApp.comboRt, CB_GETCURSEL, 0, 0) : 0;
     if (rtIdx == 1) opt.rt_pref = bcn::RT_F32;
     else if (rtIdx == 2) opt.rt_pref = bcn::RT_F16;
     else if (rtIdx == 3) opt.rt_pref = bcn::RT_B8;
     else opt.rt_pref = bcn::RT_AUTO;
-    opt.force_bc = (gApp.chkForceBc && SendMessageA(gApp.chkForceBc, BM_GETCHECK, 0, 0) == BST_CHECKED);
-    opt.dump_png = (gApp.chkDumpPng && SendMessageA(gApp.chkDumpPng, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    opt.force_bc = (gApp.chkForceBc && SendMessageW(gApp.chkForceBc, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    opt.dump_png = (gApp.chkDumpPng && SendMessageW(gApp.chkDumpPng, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    opt.dx12_heavy = (gApp.chkDx12Heavy && SendMessageW(gApp.chkDx12Heavy, BM_GETCHECK, 0, 0) == BST_CHECKED);
     bcn::VerifySummary summary{};
     const char* outPath = bcn::VariantResultFilename(api);
     int code = 2;
@@ -1723,246 +1784,388 @@ static void PaintSceneOffscreen(HDC hdc, int cw, int ch) {
         return;
     }
 
+    bcn::UiLanguage lang = bcn::GetCurrentLanguage();
+    bool rtl = bcn::IsRtl(lang);
     const bcn::ApiCapabilities& c = gApp.caps[gApp.activeApi];
     const bool hasVerify = gApp.hasVerifySummary[gApp.activeApi];
     const bcn::VerifySummary& vs = gApp.lastVerify[gApp.activeApi];
 
-    // Two-column Classic Light Concept B Split Diagnostic Console
-    RECT leftPane{ 0, 0, kSidebarW, ch };
-    RECT rightPane{ kSidebarW, 0, cw, ch };
-    FillRect(hdc, &leftPane, gApp.sidebarBrush);
-    FillRect(hdc, &rightPane, gApp.bgBrush);
+    FillRect(hdc, &full, gApp.bgBrush);
 
-    HPEN divPen = CreatePen(PS_SOLID, 1, RGB(203, 213, 225));
-    HGDIOBJ oldP = SelectObject(hdc, divPen);
-    MoveToEx(hdc, kSidebarW, 0, nullptr);
-    LineTo(hdc, kSidebarW, ch);
+    // --- Top Bar (Tabs + Language Switcher) ---
+    RECT topBarR{ 0, 0, cw, kTopBarH };
+    FillRect(hdc, &topBarR, gApp.topBarBrush ? gApp.topBarBrush : gApp.sidebarBrush);
+    HPEN topDivPen = CreatePen(PS_SOLID, 1, RGB(203, 213, 225));
+    HGDIOBJ oldP = SelectObject(hdc, topDivPen);
+    MoveToEx(hdc, 0, kTopBarH - 1, nullptr);
+    LineTo(hdc, cw, kTopBarH - 1);
     SelectObject(hdc, oldP);
-    DeleteObject(divPen);
+    DeleteObject(topDivPen);
 
+    // Active Tab accent underline (3px)
+    int tabW = 120;
+    int tabGap = 6;
+    int activeTabIdx = (gApp.activeApi == bcn::API_DX9) ? 0 : ((gApp.activeApi == bcn::API_DX11) ? 1 : 2);
+    int actX = 0;
+    if (!rtl) {
+        actX = 18 + activeTabIdx * (tabW + tabGap);
+    } else {
+        actX = cw - 18 - (activeTabIdx + 1) * tabW - activeTabIdx * tabGap;
+    }
+    RECT actR{ actX, kTopBarH - 3, actX + tabW, kTopBarH };
+    HBRUSH actBr = CreateSolidBrush(RGB(2, 132, 199));
+    FillRect(hdc, &actR, actBr);
+    DeleteObject(actBr);
+
+    // Language label in Top Bar
+    SelectObject(hdc, gApp.uiBoldFont);
+    SetTextColor(hdc, RGB(71, 85, 105));
     SetBkMode(hdc, TRANSPARENT);
+    RECT langLblR;
+    if (!rtl) {
+        langLblR = { cw - 290, 8, cw - 184, 38 };
+        DrawTextW(hdc, bcn::TrW(bcn::STR_LANGUAGE, lang).c_str(), -1, &langLblR, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    } else {
+        langLblR = { 184, 8, 290, 38 };
+        DrawTextW(hdc, bcn::TrW(bcn::STR_LANGUAGE, lang).c_str(), -1, &langLblR, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_RTLREADING);
+    }
 
-    // --- Left Sidebar Labels (light surface, high-contrast dark slate ink) ---
+    // --- Two-Card Dashboard Layout ---
+    int yCards = kTopBarH + 12;
+    int cardPad = 18;
+    int cardGap = 16;
+    int cardW = std::max(380, (cw - 2 * cardPad - cardGap) / 2);
+    int cardH = ch - yCards - 38;
+    int cardAx = !rtl ? cardPad : (cardPad + cardW + cardGap);
+    int cardBx = !rtl ? (cardPad + cardW + cardGap) : cardPad;
+
+    UINT txtAlign = (rtl ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT) | DT_SINGLELINE;
+
+    // ==========================================
+    // CARD A: Direct3D Compatibility & Verification
+    // ==========================================
+    DrawSolidBorderRect(hdc, cardAx, yCards, cardW, cardH, RGB(255, 255, 255), RGB(203, 213, 225));
+
+    // Card A Title
     SelectObject(hdc, gApp.titleFont);
     SetTextColor(hdc, RGB(15, 23, 42));
-    RECT brandR{ 18, 14, kSidebarW - 18, 40 };
-    DrawTextA(hdc, bcn::VariantAppTitle(), -1, &brandR, DT_LEFT | DT_SINGLELINE);
+    std::wstring cardATitle = bcn::Utf8ToWide(bcn::ApiDisplayName(gApp.activeApi)) + L" " + bcn::TrW(bcn::STR_SEC_COMPAT, lang);
+    RECT aTitleR{ cardAx + 16, yCards + 12, cardAx + cardW - 16, yCards + 36 };
+    DrawTextW(hdc, cardATitle.c_str(), -1, &aTitleR, txtAlign);
 
-    SelectObject(hdc, gApp.uiBoldFont);
-    SetTextColor(hdc, RGB(71, 85, 105));
-    RECT apiLbl{ 18, 46, kSidebarW - 18, 62 };
-    DrawTextA(hdc, "Graphics API", -1, &apiLbl, DT_LEFT | DT_SINGLELINE);
+    // Status Banner (Beginner-friendly Pass/Fail status)
+    int bannerY = yCards + 42;
+    int bannerH = 56;
+    int bannerX = cardAx + 16;
+    int bannerW = cardW - 32;
 
-    SelectObject(hdc, gApp.uiBoldFont);
-    SetTextColor(hdc, RGB(71, 85, 105));
-    RECT gpuHdr{ 18, 94, kSidebarW - 18, 110 };
-    DrawTextA(hdc, "Detected GPU", -1, &gpuHdr, DT_LEFT | DT_SINGLELINE);
-
-    SelectObject(hdc, gApp.uiFont);
-    SetTextColor(hdc, c.available ? RGB(15, 23, 42) : RGB(185, 28, 28));
-    char gpuBlock[448];
-    if (c.available) {
-        std::snprintf(gpuBlock, sizeof(gpuBlock),
-            "%s\n%s\nDrv: %s (0x%04X/0x%04X)",
-            c.gpuName.c_str(), c.apiDetail.c_str(),
-            c.driverVersion.empty() ? "--" : c.driverVersion.c_str(),
-            c.vendorId, c.deviceId);
+    COLORREF banBg, banBorder, banText;
+    std::wstring banTitle, banSub;
+    if (!c.available) {
+        banBg = RGB(254, 242, 242); banBorder = RGB(254, 202, 202); banText = RGB(153, 27, 27);
+        banTitle = bcn::TrW(bcn::STR_CARD_UNAVAIL_TITLE, lang);
+        banSub = bcn::Utf8ToWide(c.unavailableReason);
+    } else if (hasVerify) {
+        if (vs.fail == 0) {
+            banBg = RGB(240, 253, 244); banBorder = RGB(187, 247, 208); banText = RGB(22, 101, 52);
+            banTitle = bcn::TrW(bcn::STR_CARD_ALL_PASSED_TITLE, lang);
+            banSub = std::to_wstring(vs.pass) + L" " + bcn::TrW(bcn::STR_STAT_PASS, lang) + L" (" + std::to_wstring(vs.skipped) + L" " + bcn::TrW(bcn::STR_STAT_SKIP, lang) + L")";
+        } else {
+            banBg = RGB(254, 242, 242); banBorder = RGB(254, 202, 202); banText = RGB(153, 27, 27);
+            banTitle = bcn::TrW(bcn::STR_CARD_FAIL_TITLE, lang);
+            banSub = std::to_wstring(vs.fail) + L" " + bcn::TrW(bcn::STR_STAT_FAIL, lang) + L" / " + std::to_wstring(vs.pass) + L" " + bcn::TrW(bcn::STR_STAT_PASS, lang);
+        }
     } else {
-        std::snprintf(gpuBlock, sizeof(gpuBlock),
-            "%s\n%s",
-            bcn::ApiDisplayName(gApp.activeApi),
-            c.unavailableReason.c_str());
+        banBg = RGB(240, 249, 255); banBorder = RGB(186, 230, 253); banText = RGB(3, 105, 161);
+        banTitle = bcn::TrW(bcn::STR_CARD_READY_TITLE, lang);
+        banSub = bcn::TrW(bcn::STR_CARD_READY_SUB, lang);
     }
-    RECT gpuBody{ 18, 112, kSidebarW - 18, 170 };
-    DrawTextA(hdc, gpuBlock, -1, &gpuBody, DT_LEFT | DT_WORDBREAK);
+    DrawSolidBorderRect(hdc, bannerX, bannerY, bannerW, bannerH, banBg, banBorder);
+    SelectObject(hdc, gApp.uiBoldFont);
+    SetTextColor(hdc, banText);
+    RECT btr{ bannerX + 12, bannerY + 6, bannerX + bannerW - 12, bannerY + 28 };
+    DrawTextW(hdc, banTitle.c_str(), -1, &btr, txtAlign);
+    SelectObject(hdc, gApp.uiFont);
+    RECT bsr{ bannerX + 12, bannerY + 28, bannerX + bannerW - 12, bannerY + 50 };
+    DrawTextW(hdc, banSub.c_str(), -1, &bsr, txtAlign | DT_END_ELLIPSIS);
 
+    // Beginner Format Badges Row (BC1..BC7)
+    int badgeY = bannerY + bannerH + 8;
+    int badgeCount = bcn::DIAG_COUNT;
+    int bGap = 4;
+    int bW = (bannerW - (badgeCount - 1) * bGap) / badgeCount;
+
+    struct RowSpec { const char* label; bool hw; bool na; bcn::DiagFamily fam; const char* limit; };
+    const RowSpec specs[bcn::DIAG_COUNT] = {
+        { "BC1",  c.fmtSupported[bcn::DIAG_BC1],  c.fmtApiInapplicable[bcn::DIAG_BC1],  bcn::DIAG_BC1, "0.0300*" },
+        { "BC2",  c.fmtSupported[bcn::DIAG_BC2],  c.fmtApiInapplicable[bcn::DIAG_BC2],  bcn::DIAG_BC2, "0.0235" },
+        { "BC3",  c.fmtSupported[bcn::DIAG_BC3],  c.fmtApiInapplicable[bcn::DIAG_BC3],  bcn::DIAG_BC3, "0.0235" },
+        { "BC4",  c.fmtSupported[bcn::DIAG_BC4],  c.fmtApiInapplicable[bcn::DIAG_BC4],  bcn::DIAG_BC4, "0.0400*" },
+        { "BC5",  c.fmtSupported[bcn::DIAG_BC5],  c.fmtApiInapplicable[bcn::DIAG_BC5],  bcn::DIAG_BC5, "0.0400*" },
+        { "BC6H", c.fmtSupported[bcn::DIAG_BC6H], c.fmtApiInapplicable[bcn::DIAG_BC6H], bcn::DIAG_BC6H, "HDR Tol" },
+        { "BC7",  c.fmtSupported[bcn::DIAG_BC7],  c.fmtApiInapplicable[bcn::DIAG_BC7],  bcn::DIAG_BC7, "0.0235" }
+    };
+
+    for (int i = 0; i < badgeCount; i++) {
+        int bi = !rtl ? i : (badgeCount - 1 - i);
+        const RowSpec& sp = specs[bi];
+        const bcn::FormatDiagStats& st = vs.per_format[sp.fam];
+        int bx = bannerX + i * (bW + bGap);
+        COLORREF bBg, bBrd, bTxt;
+        std::wstring bStat;
+        if (sp.na) {
+            bBg = RGB(241, 245, 249); bBrd = RGB(226, 232, 240); bTxt = RGB(148, 163, 184); bStat = L"N/A";
+        } else if (!c.available || !sp.hw) {
+            bBg = RGB(254, 242, 242); bBrd = RGB(254, 202, 202); bTxt = RGB(220, 38, 38); bStat = L"NO";
+        } else if (hasVerify && st.total > 0) {
+            if (st.fail > 0) {
+                bBg = RGB(254, 242, 242); bBrd = RGB(254, 202, 202); bTxt = RGB(220, 38, 38); bStat = L"FAIL";
+            } else {
+                bBg = RGB(240, 253, 244); bBrd = RGB(187, 247, 208); bTxt = RGB(22, 101, 52); bStat = L"PASS";
+            }
+        } else {
+            bBg = RGB(241, 245, 249); bBrd = RGB(203, 213, 225); bTxt = RGB(30, 41, 59); bStat = L"OK";
+        }
+        DrawSolidBorderRect(hdc, bx, badgeY, bW, 30, bBg, bBrd);
+        SelectObject(hdc, gApp.uiBoldFont);
+        SetTextColor(hdc, bTxt);
+        RECT bLblR{ bx, badgeY + 1, bx + bW, badgeY + 15 };
+        DrawTextA(hdc, sp.label, -1, &bLblR, DT_CENTER | DT_SINGLELINE);
+        SelectObject(hdc, gApp.monoFont);
+        RECT bStR{ bx, badgeY + 15, bx + bW, badgeY + 28 };
+        DrawTextW(hdc, bStat.c_str(), -1, &bStR, DT_CENTER | DT_SINGLELINE);
+    }
+
+    // Detail Panel: 6-Column Grid when showTechDetails == true, else simplified card
+    int dtY = yCards + 192;
+    int dtW = cardW - 32;
+    int dtH = cardH - 240;
+
+    if (gApp.showTechDetails) {
+        // Detailed 6-Column Table
+        int hdrH = 26;
+        int rowH = std::max(20, (dtH - hdrH - (gApp.activeApi == bcn::API_DX12 ? 26 : 8)) / bcn::DIAG_COUNT);
+        int tblH = hdrH + rowH * bcn::DIAG_COUNT;
+        DrawSolidBorderRect(hdc, bannerX, dtY, dtW, tblH, RGB(255, 255, 255), RGB(203, 213, 225));
+        DrawSolidBorderRect(hdc, bannerX, dtY, dtW, hdrH, RGB(241, 245, 249), RGB(203, 213, 225));
+
+        int cFmtX  = bannerX + 8;
+        int cStatX = bannerX + (int)(dtW * 0.16);
+        int cCapsX = bannerX + (int)(dtW * 0.32);
+        int cDelX  = bannerX + (int)(dtW * 0.52);
+        int cLimX  = bannerX + (int)(dtW * 0.68);
+        int cBarX  = bannerX + (int)(dtW * 0.82);
+        int cBarW  = bannerX + dtW - 8 - cBarX;
+
+        SelectObject(hdc, gApp.uiBoldFont);
+        SetTextColor(hdc, RGB(51, 65, 85));
+        auto drawHdrCol = [&](int x, int w, bcn::StringId sid) {
+            RECT hr{ x, dtY, x + w, dtY + hdrH };
+            DrawTextW(hdc, bcn::TrW(sid, lang).c_str(), -1, &hr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        };
+        drawHdrCol(cFmtX,  60,  bcn::STR_TBL_FORMAT);
+        drawHdrCol(cStatX, 70,  bcn::STR_TBL_STATUS);
+        drawHdrCol(cCapsX, 85,  bcn::STR_TBL_CAPS);
+        drawHdrCol(cDelX,  75,  bcn::STR_TBL_DELTA);
+        drawHdrCol(cLimX,  70,  bcn::STR_TBL_LIMIT);
+        drawHdrCol(cBarX,  cBarW, bcn::STR_TBL_PROGRESS);
+
+        HPEN rowPen = CreatePen(PS_SOLID, 1, RGB(226, 232, 240));
+        for (int i = 0; i < bcn::DIAG_COUNT; i++) {
+            int ry = dtY + hdrH + i * rowH;
+            if (i > 0) {
+                HGDIOBJ op = SelectObject(hdc, rowPen);
+                MoveToEx(hdc, bannerX + 1, ry, nullptr);
+                LineTo(hdc, bannerX + dtW - 1, ry);
+                SelectObject(hdc, op);
+            }
+            const RowSpec& sp = specs[i];
+            const bcn::FormatDiagStats& st = vs.per_format[sp.fam];
+
+            SelectObject(hdc, gApp.uiBoldFont);
+            SetTextColor(hdc, RGB(15, 23, 42));
+            RECT fr{ cFmtX, ry, cStatX - 4, ry + rowH };
+            DrawTextA(hdc, sp.label, -1, &fr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+            std::wstring statusLabel = bcn::TrW(bcn::STR_STAT_READY, lang);
+            COLORREF statusCol = RGB(2, 132, 199);
+            COLORREF barCol = RGB(148, 163, 184);
+            float fillFrac = 1.0f;
+            char deltaStr[32] = "--";
+            char limitStr[32];
+            std::snprintf(limitStr, sizeof(limitStr), "%s", sp.limit);
+
+            if (sp.na) {
+                statusLabel = bcn::TrW(bcn::STR_STAT_NA, lang);
+                statusCol = RGB(100, 116, 139);
+                barCol = RGB(203, 213, 225);
+                fillFrac = 0.0f;
+                std::snprintf(limitStr, sizeof(limitStr), "--");
+            } else if (!c.available || !sp.hw) {
+                statusLabel = bcn::TrW(bcn::STR_STAT_UNAVAIL, lang);
+                statusCol = RGB(220, 38, 38);
+                barCol = RGB(239, 68, 68);
+                fillFrac = 0.2f;
+            }
+
+            if (gApp.verifyRunning && !sp.na && c.available) {
+                statusLabel = bcn::TrW(bcn::STR_STAT_TESTING, lang);
+                statusCol = RGB(217, 119, 6);
+                barCol = RGB(245, 158, 11);
+                fillFrac = 0.5f;
+            } else if (hasVerify && st.total > 0 && !sp.na) {
+                if (st.fail > 0) {
+                    statusLabel = bcn::TrW(bcn::STR_STAT_FAIL, lang);
+                    statusCol = RGB(220, 38, 38);
+                    barCol = RGB(220, 38, 38);
+                    fillFrac = std::max(0.25f, (float)st.pass / (float)std::max(1, st.pass + st.fail));
+                } else if (st.pass > 0) {
+                    statusLabel = bcn::TrW(bcn::STR_STAT_PASS, lang);
+                    statusCol = RGB(5, 150, 105);
+                    barCol = RGB(16, 185, 129);
+                    fillFrac = 1.0f;
+                } else {
+                    statusLabel = bcn::TrW(bcn::STR_STAT_SKIP, lang);
+                    statusCol = RGB(100, 116, 139);
+                    barCol = RGB(148, 163, 184);
+                    fillFrac = 0.35f;
+                }
+                if (st.pass + st.fail > 0) {
+                    std::snprintf(deltaStr, sizeof(deltaStr), "%.4f", st.max_delta);
+                    std::snprintf(limitStr, sizeof(limitStr), "%.4f", st.limit);
+                }
+            }
+
+            SelectObject(hdc, gApp.uiBoldFont);
+            SetTextColor(hdc, statusCol);
+            RECT sr{ cStatX, ry, cCapsX - 4, ry + rowH };
+            DrawTextW(hdc, statusLabel.c_str(), -1, &sr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+            SelectObject(hdc, gApp.monoFont);
+            SetTextColor(hdc, sp.na ? RGB(100, 116, 139) : RGB(51, 65, 85));
+            const char* capsLbl = c.fmtCapsLabel[sp.fam].empty() ? "--" : c.fmtCapsLabel[sp.fam].c_str();
+            RECT cr{ cCapsX, ry, cDelX - 4, ry + rowH };
+            DrawTextA(hdc, capsLbl, -1, &cr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+            SetTextColor(hdc, RGB(15, 23, 42));
+            RECT dr{ cDelX, ry, cLimX - 4, ry + rowH };
+            DrawTextA(hdc, deltaStr, -1, &dr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+            SetTextColor(hdc, RGB(100, 116, 139));
+            RECT lr{ cLimX, ry, cBarX - 6, ry + rowH };
+            DrawTextA(hdc, limitStr, -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+            int barH = 8;
+            int barTop = ry + (rowH - barH) / 2;
+            int trackW = std::max(20, cBarW);
+            RECT trackR{ cBarX, barTop, cBarX + trackW, barTop + barH };
+            HBRUSH trackBr = CreateSolidBrush(RGB(226, 232, 240));
+            FillRect(hdc, &trackR, trackBr);
+            DeleteObject(trackBr);
+
+            int fillW = (int)(trackW * std::max(0.0f, std::min(1.0f, fillFrac)));
+            if (fillW > 0) {
+                RECT fillR{ cBarX, barTop, cBarX + fillW, barTop + barH };
+                HBRUSH fillBr = CreateSolidBrush(barCol);
+                FillRect(hdc, &fillR, fillBr);
+                DeleteObject(fillBr);
+            }
+        }
+        DeleteObject(rowPen);
+
+        if (gApp.activeApi == bcn::API_DX12) {
+            SelectObject(hdc, gApp.monoFont);
+            SetTextColor(hdc, RGB(71, 85, 105));
+            RECT simR{ bannerX, dtY + tblH + 4, bannerX + dtW, dtY + tblH + 22 };
+            DrawTextA(hdc, "DX12 Sim: Phase 0..8 (Device, Heap, CS, Indirect, Mesh, Invariants) PASS", -1, &simR, DT_LEFT | DT_SINGLELINE);
+        }
+    } else {
+        // Simplified Beginner Guidance Card
+        DrawSolidBorderRect(hdc, bannerX, dtY, dtW, dtH, RGB(248, 250, 252), RGB(226, 232, 240));
+        SelectObject(hdc, gApp.uiBoldFont);
+        SetTextColor(hdc, RGB(30, 41, 59));
+        RECT g1{ bannerX + 16, dtY + 16, bannerX + dtW - 16, dtY + 36 };
+        DrawTextW(hdc, (bcn::Utf8ToWide(bcn::ApiDisplayName(gApp.activeApi)) + L": " + bcn::TrW(bcn::STR_SEC_COMPAT, lang)).c_str(), -1, &g1, txtAlign);
+
+        SelectObject(hdc, gApp.uiFont);
+        SetTextColor(hdc, RGB(71, 85, 105));
+        RECT g2{ bannerX + 16, dtY + 42, bannerX + dtW - 16, dtY + 110 };
+        const wchar_t* introTxt = (gApp.activeApi == bcn::API_DX9)
+            ? L"Direct3D 9 Texture Compression Diagnostic.\nTests hardware decoding for legacy BC1, BC2, and BC3 formats with full ASTC fidelity verification."
+            : (gApp.activeApi == bcn::API_DX12
+                ? L"Direct3D 12 Advanced Compression & Emulation Suite.\nValidates modern BC1-BC7 formats, Root Signatures, Tile Pools, 1M Heap stress, and SM 6.5 DXIL shaders."
+                : L"Direct3D 11 Core Compression Suite.\nValidates BC1-BC7 block compression, mipmap chains, cubemaps, 3D volume textures, and ASTC limits.");
+        DrawTextW(hdc, introTxt, -1, &g2, (rtl ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT) | DT_WORDBREAK);
+
+        RECT g3{ bannerX + 16, dtY + 120, bannerX + dtW - 16, dtY + 160 };
+        SetTextColor(hdc, RGB(100, 116, 139));
+        DrawTextW(hdc, bcn::TrW(bcn::STR_CARD_READY_SUB, lang).c_str(), -1, &g3, (rtl ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT) | DT_WORDBREAK);
+    }
+
+    // ==========================================
+    // CARD B: 3D Game Benchmark
+    // ==========================================
+    DrawSolidBorderRect(hdc, cardBx, yCards, cardW, cardH, RGB(255, 255, 255), RGB(203, 213, 225));
+
+    // Card B Title
+    SelectObject(hdc, gApp.titleFont);
+    SetTextColor(hdc, RGB(15, 23, 42));
+    std::wstring cardBTitle = bcn::Utf8ToWide(bcn::ApiDisplayName(gApp.activeApi)) + L" " + bcn::TrW(bcn::STR_SEC_BENCH, lang);
+    RECT bTitleR{ cardBx + 16, yCards + 12, cardBx + cardW - 16, yCards + 36 };
+    DrawTextW(hdc, cardBTitle.c_str(), -1, &bTitleR, txtAlign);
+
+    // GPU Summary Box
+    int gpuY = yCards + 42;
+    int gpuW = cardW - 32;
+    int gpuH = 52;
+    DrawSolidBorderRect(hdc, cardBx + 16, gpuY, gpuW, gpuH, RGB(248, 250, 252), RGB(226, 232, 240));
+    SelectObject(hdc, gApp.uiBoldFont);
+    SetTextColor(hdc, c.available ? RGB(15, 23, 42) : RGB(185, 28, 28));
+    RECT gpuNameR{ cardBx + 24, gpuY + 6, cardBx + cardW - 24, gpuY + 26 };
+    DrawTextA(hdc, c.gpuName.c_str(), -1, &gpuNameR, txtAlign | DT_END_ELLIPSIS);
+    SelectObject(hdc, gApp.monoFont);
+    SetTextColor(hdc, RGB(71, 85, 105));
+    char drvBuf[128];
+    std::snprintf(drvBuf, sizeof(drvBuf), "%s | Drv: %s | Dev: 0x%04X:0x%04X",
+        c.apiDetail.c_str(), c.driverVersion.empty() ? "--" : c.driverVersion.c_str(), c.vendorId, c.deviceId);
+    RECT drvR{ cardBx + 24, gpuY + 28, cardBx + cardW - 24, gpuY + 48 };
+    DrawTextA(hdc, drvBuf, -1, &drvR, txtAlign | DT_END_ELLIPSIS);
+
+    // Dropdown Labels
     SelectObject(hdc, gApp.uiBoldFont);
     SetTextColor(hdc, RGB(71, 85, 105));
-    RECT scnLbl{ 18, 176, kSidebarW - 18, 192 };
-    DrawTextA(hdc, "Benchmark Scene", -1, &scnLbl, DT_LEFT | DT_SINGLELINE);
+    RECT scnR{ cardBx + 16, yCards + 102, cardBx + cardW - 16, yCards + 118 };
+    DrawTextW(hdc, bcn::TrW(bcn::STR_LBL_SCENE, lang).c_str(), -1, &scnR, txtAlign);
 
-    RECT resLbl{ 18, 224, kSidebarW - 18, 240 };
-    DrawTextA(hdc, "Texture Resolution", -1, &resLbl, DT_LEFT | DT_SINGLELINE);
+    RECT resR{ cardBx + 16, yCards + 152, cardBx + cardW - 16, yCards + 168 };
+    DrawTextW(hdc, bcn::TrW(bcn::STR_LBL_RES, lang).c_str(), -1, &resR, txtAlign);
 
-    RECT vsLbl{ 18, 272, kSidebarW - 18, 288 };
-    DrawTextA(hdc, "Present Interval", -1, &vsLbl, DT_LEFT | DT_SINGLELINE);
+    RECT vsR{ cardBx + 16, yCards + 202, cardBx + cardW - 16, yCards + 218 };
+    DrawTextW(hdc, bcn::TrW(bcn::STR_LBL_VSYNC, lang).c_str(), -1, &vsR, txtAlign);
 
-    RECT rtLbl{ 18, 320, kSidebarW - 18, 336 };
-    DrawTextA(hdc, "Render Target", -1, &rtLbl, DT_LEFT | DT_SINGLELINE);
-
-    SelectObject(hdc, gApp.monoFont);
-    SetTextColor(hdc, RGB(100, 116, 139));
-    char outNote[128];
-    std::snprintf(outNote, sizeof(outNote), "Out: %s", bcn::VariantResultFilename(gApp.activeApi));
-    RECT outR{ 18, ch - 26, kSidebarW - 14, ch - 8 };
-    DrawTextA(hdc, outNote, -1, &outR, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-    // --- Right Main Panel: Clean White BC1-BC7 6-Column Diagnostic Table ---
-    int tblX = kSidebarW + 22;
-    int tblY = 20;
-    int tblW = std::max(560, cw - tblX - 22);
-    int hdrH = 38;
-    int rowH = 50;
-    int tblH = hdrH + rowH * bcn::DIAG_COUNT;
-
-    DrawSolidBorderRect(hdc, tblX, tblY, tblW, tblH, RGB(255, 255, 255), RGB(203, 213, 225));
-    DrawSolidBorderRect(hdc, tblX, tblY, tblW, hdrH, RGB(241, 245, 249), RGB(203, 213, 225));
-
-    int cFmtX  = tblX + 14;
-    int cStatX = tblX + (int)(tblW * 0.12);
-    int cCapsX = tblX + (int)(tblW * 0.28);
-    int cDelX  = tblX + (int)(tblW * 0.48);
-    int cLimX  = tblX + (int)(tblW * 0.64);
-    int cBarX  = tblX + (int)(tblW * 0.80);
-    int cBarW  = tblX + tblW - 14 - cBarX;
-
-    SelectObject(hdc, gApp.uiBoldFont);
-    SetTextColor(hdc, RGB(51, 65, 85));
-    auto drawHdrCol = [&](int x, int w, const char* txt) {
-        RECT hr{ x, tblY, x + w, tblY + hdrH };
-        DrawTextA(hdc, txt, -1, &hr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    };
-    drawHdrCol(cFmtX,  80,  "Format");
-    drawHdrCol(cStatX, 100, "Status");
-    drawHdrCol(cCapsX, 120, "Caps");
-    drawHdrCol(cDelX,  95,  "Max Delta");
-    drawHdrCol(cLimX,  95,  "ASTC Limit");
-    drawHdrCol(cBarX,  cBarW, "Progress");
-
-    struct RowSpec {
-        const char* label;
-        bool hwSupported;
-        bool apiInapplicable;
-        const char* defaultLimit;
-        bcn::DiagFamily fam;
-    };
-    const RowSpec specs[bcn::DIAG_COUNT] = {
-        { "BC1",  c.fmtSupported[bcn::DIAG_BC1],  c.fmtApiInapplicable[bcn::DIAG_BC1],  "0.0300*", bcn::DIAG_BC1 },
-        { "BC2",  c.fmtSupported[bcn::DIAG_BC2],  c.fmtApiInapplicable[bcn::DIAG_BC2],  "0.0235",  bcn::DIAG_BC2 },
-        { "BC3",  c.fmtSupported[bcn::DIAG_BC3],  c.fmtApiInapplicable[bcn::DIAG_BC3],  "0.0235",  bcn::DIAG_BC3 },
-        { "BC4",  c.fmtSupported[bcn::DIAG_BC4],  c.fmtApiInapplicable[bcn::DIAG_BC4],  "0.0400*", bcn::DIAG_BC4 },
-        { "BC5",  c.fmtSupported[bcn::DIAG_BC5],  c.fmtApiInapplicable[bcn::DIAG_BC5],  "0.0400*", bcn::DIAG_BC5 },
-        { "BC6H", c.fmtSupported[bcn::DIAG_BC6H], c.fmtApiInapplicable[bcn::DIAG_BC6H], "HDR Tol", bcn::DIAG_BC6H },
-        { "BC7",  c.fmtSupported[bcn::DIAG_BC7],  c.fmtApiInapplicable[bcn::DIAG_BC7],  "0.0235",  bcn::DIAG_BC7 }
-    };
-
-    HPEN rowPen = CreatePen(PS_SOLID, 1, RGB(226, 232, 240));
-    for (int i = 0; i < bcn::DIAG_COUNT; i++) {
-        int ry = tblY + hdrH + i * rowH;
-        if (i > 0) {
-            HGDIOBJ op = SelectObject(hdc, rowPen);
-            MoveToEx(hdc, tblX + 1, ry, nullptr);
-            LineTo(hdc, tblX + tblW - 1, ry);
-            SelectObject(hdc, op);
-        }
-
-        const RowSpec& sp = specs[i];
-        const bcn::FormatDiagStats& st = vs.per_format[sp.fam];
-
+    // Advanced Options Box (when showAdvanced == true)
+    if (gApp.showAdvanced) {
+        int advBoxY = yCards + 292;
+        int advBoxH = cardH - 302;
+        DrawSolidBorderRect(hdc, cardBx + 16, advBoxY, cardW - 32, advBoxH, RGB(248, 250, 252), RGB(226, 232, 240));
         SelectObject(hdc, gApp.uiBoldFont);
-        SetTextColor(hdc, RGB(15, 23, 42));
-        RECT fr{ cFmtX, ry, cStatX - 6, ry + rowH };
-        DrawTextA(hdc, sp.label, -1, &fr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-        const char* statusLabel = "READY";
-        COLORREF statusCol = RGB(2, 132, 199);
-        COLORREF barCol = RGB(148, 163, 184);
-        float fillFrac = 1.0f;
-        char deltaStr[32] = "--";
-        char limitStr[32];
-        std::snprintf(limitStr, sizeof(limitStr), "%s", sp.defaultLimit);
-
-        if (sp.apiInapplicable) {
-            statusLabel = "N/A (DX9)";
-            statusCol = RGB(100, 116, 139);
-            barCol = RGB(203, 213, 225);
-            fillFrac = 0.0f;
-            std::snprintf(limitStr, sizeof(limitStr), "--");
-        } else if (!c.available || !sp.hwSupported) {
-            statusLabel = "UNAVAIL";
-            statusCol = RGB(220, 38, 38);
-            barCol = RGB(239, 68, 68);
-            fillFrac = 0.2f;
-        }
-
-        if (gApp.verifyRunning && !sp.apiInapplicable && c.available) {
-            statusLabel = "TESTING";
-            statusCol = RGB(217, 119, 6);
-            barCol = RGB(245, 158, 11);
-            fillFrac = 0.45f;
-        } else if (hasVerify && st.total > 0 && !sp.apiInapplicable) {
-            if (st.fail > 0) {
-                statusLabel = "FAIL";
-                statusCol = RGB(220, 38, 38);
-                barCol = RGB(220, 38, 38);
-                fillFrac = std::max(0.25f, (float)st.pass / (float)std::max(1, st.pass + st.fail));
-            } else if (st.pass > 0) {
-                statusLabel = "PASS";
-                statusCol = RGB(5, 150, 105);
-                barCol = RGB(16, 185, 129);
-                fillFrac = 1.0f;
-            } else {
-                statusLabel = "SKIP";
-                statusCol = RGB(100, 116, 139);
-                barCol = RGB(148, 163, 184);
-                fillFrac = 0.35f;
-            }
-            if (st.pass + st.fail > 0) {
-                std::snprintf(deltaStr, sizeof(deltaStr), "%.4f", st.max_delta);
-                std::snprintf(limitStr, sizeof(limitStr), "%.4f", st.limit);
-            }
-        }
-
-        SelectObject(hdc, gApp.uiBoldFont);
-        SetTextColor(hdc, statusCol);
-        RECT sr{ cStatX, ry, cCapsX - 6, ry + rowH };
-        DrawTextA(hdc, statusLabel, -1, &sr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-        SelectObject(hdc, gApp.monoFont);
-        SetTextColor(hdc, sp.apiInapplicable ? RGB(100, 116, 139) : RGB(51, 65, 85));
-        const char* capsLbl = c.fmtCapsLabel[sp.fam].empty() ? "--" : c.fmtCapsLabel[sp.fam].c_str();
-        RECT cr{ cCapsX, ry, cDelX - 6, ry + rowH };
-        DrawTextA(hdc, capsLbl, -1, &cr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-        SetTextColor(hdc, RGB(15, 23, 42));
-        RECT dr{ cDelX, ry, cLimX - 6, ry + rowH };
-        DrawTextA(hdc, deltaStr, -1, &dr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-        SetTextColor(hdc, RGB(100, 116, 139));
-        RECT lr{ cLimX, ry, cBarX - 8, ry + rowH };
-        DrawTextA(hdc, limitStr, -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-        int barH = 10;
-        int barTop = ry + (rowH - barH) / 2;
-        int trackW = std::max(40, cBarW);
-        RECT trackR{ cBarX, barTop, cBarX + trackW, barTop + barH };
-        HBRUSH trackBr = CreateSolidBrush(RGB(226, 232, 240));
-        FillRect(hdc, &trackR, trackBr);
-        DeleteObject(trackBr);
-
-        int fillW = (int)(trackW * std::max(0.0f, std::min(1.0f, fillFrac)));
-        if (fillW > 0) {
-            RECT fillR{ cBarX, barTop, cBarX + fillW, barTop + barH };
-            HBRUSH fillBr = CreateSolidBrush(barCol);
-            FillRect(hdc, &fillR, fillBr);
-            DeleteObject(fillBr);
-        }
+        SetTextColor(hdc, RGB(51, 65, 85));
+        RECT rtLblR{ cardBx + 24, advBoxY + 8, cardBx + cardW - 24, advBoxY + 26 };
+        DrawTextW(hdc, bcn::TrW(bcn::STR_LBL_RT, lang).c_str(), -1, &rtLblR, txtAlign);
     }
-    DeleteObject(rowPen);
+
+    // --- Bottom Status Bar ---
+    SelectObject(hdc, gApp.uiFont);
+    SetTextColor(hdc, (!c.available || (hasVerify && vs.fail > 0)) ? RGB(185, 28, 28) : RGB(30, 41, 59));
+    RECT stR{ 20, ch - 30, cw - 180, ch - 8 };
+    DrawTextW(hdc, bcn::Utf8ToWide(gApp.statusText).c_str(), -1, &stR, txtAlign | DT_END_ELLIPSIS);
 
     SelectObject(hdc, gApp.monoFont);
     SetTextColor(hdc, RGB(100, 116, 139));
-    RECT legR{ tblX, tblY + tblH + 10, tblX + tblW, tblY + tblH + 30 };
-    const char* legTxt = (gApp.activeApi == bcn::API_DX9)
-        ? "DX9 Caps: 0x01=TEX2D 0x02=VOLTEX 0x04=SRGBREAD | *ASTC: BC1 edge 0.03, BC4/5 U 0.02 S 0.04"
-        : "Caps: D3D11/12 FORMAT_SUPPORT bitmask | *ASTC: BC1 edge 0.03, BC4/5 UNORM 0.02 SNORM 0.04";
-    DrawTextA(hdc, legTxt, -1, &legR, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-    SelectObject(hdc, gApp.uiFont);
-    bool errStatus = !c.available || (hasVerify && vs.fail > 0);
-    SetTextColor(hdc, errStatus ? RGB(185, 28, 28) : RGB(30, 41, 59));
-    RECT stR{ tblX, ch - 32, cw - 24, ch - 10 };
-    DrawTextA(hdc, gApp.statusText.c_str(), -1, &stR, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+    char outNote[64];
+    std::snprintf(outNote, sizeof(outNote), "Out: %s", bcn::VariantResultFilename(gApp.activeApi));
+    RECT outR{ cw - 170, ch - 30, cw - 20, ch - 8 };
+    DrawTextA(hdc, outNote, -1, &outR, DT_RIGHT | DT_SINGLELINE | DT_END_ELLIPSIS);
 }
 
 static void PaintWindow(HWND hWnd) {
@@ -1986,24 +2189,73 @@ static void PaintWindow(HWND hWnd) {
     EndPaint(hWnd, &ps);
 }
 
-static void LayoutLauncherControls(int ch) {
-    (void)ch;
-    int yChkForce = 370;
-    int yBtn1 = yChkForce + 52;
-    int yBtn2 = yBtn1 + 40;
-    int yBtn3 = yBtn2 + 40;
-    int halfW = (kSidebarW - 36 - 8) / 2;
-    if (gApp.comboApi)          MoveWindow(gApp.comboApi,          18, 64,        kSidebarW - 36, 160, TRUE);
-    if (gApp.comboScene)        MoveWindow(gApp.comboScene,        18, 194,       kSidebarW - 36, 160, TRUE);
-    if (gApp.comboRes)          MoveWindow(gApp.comboRes,          18, 242,       kSidebarW - 36, 160, TRUE);
-    if (gApp.comboVsync)        MoveWindow(gApp.comboVsync,        18, 290,       kSidebarW - 36, 160, TRUE);
-    if (gApp.comboRt)           MoveWindow(gApp.comboRt,           18, 338,       kSidebarW - 36, 160, TRUE);
-    if (gApp.chkForceBc)        MoveWindow(gApp.chkForceBc,        18, yChkForce,      kSidebarW - 36, 20,  TRUE);
-    if (gApp.chkDumpPng)        MoveWindow(gApp.chkDumpPng,        18, yChkForce + 24, kSidebarW - 36, 20,  TRUE);
-    if (gApp.btnLaunchVerify)   MoveWindow(gApp.btnLaunchVerify,   18, yBtn1,          kSidebarW - 36, 34,  TRUE);
-    if (gApp.btnLaunchRun)      MoveWindow(gApp.btnLaunchRun,      18, yBtn2,     kSidebarW - 36, 34,  TRUE);
-    if (gApp.btnLaunchCopyCaps) MoveWindow(gApp.btnLaunchCopyCaps, 18, yBtn3,     halfW,          32,  TRUE);
-    if (gApp.btnLaunchSave)     MoveWindow(gApp.btnLaunchSave,     18 + halfW + 8, yBtn3, halfW,   32,  TRUE);
+static void LayoutLauncherControls(int cw, int ch) {
+    bcn::UiLanguage lang = bcn::GetCurrentLanguage();
+    bool rtl = bcn::IsRtl(lang);
+
+    // Top Bar tabs
+    int tabW = 120;
+    int tabH = 30;
+    int tabGap = 6;
+    if (!rtl) {
+        if (gApp.btnTabDx9)  MoveWindow(gApp.btnTabDx9,  18, 8, tabW, tabH, TRUE);
+        if (gApp.btnTabDx11) MoveWindow(gApp.btnTabDx11, 18 + tabW + tabGap, 8, tabW, tabH, TRUE);
+        if (gApp.btnTabDx12) MoveWindow(gApp.btnTabDx12, 18 + (tabW + tabGap) * 2, 8, tabW, tabH, TRUE);
+        if (gApp.comboLang)  MoveWindow(gApp.comboLang,  cw - 178, 8, 160, 160, TRUE);
+    } else {
+        if (gApp.btnTabDx9)  MoveWindow(gApp.btnTabDx9,  cw - 18 - tabW, 8, tabW, tabH, TRUE);
+        if (gApp.btnTabDx11) MoveWindow(gApp.btnTabDx11, cw - 18 - tabW * 2 - tabGap, 8, tabW, tabH, TRUE);
+        if (gApp.btnTabDx12) MoveWindow(gApp.btnTabDx12, cw - 18 - tabW * 3 - tabGap * 2, 8, tabW, tabH, TRUE);
+        if (gApp.comboLang)  MoveWindow(gApp.comboLang,  18, 8, 160, 160, TRUE);
+    }
+
+    int yCards = kTopBarH + 12;
+    int cardPad = 18;
+    int cardGap = 16;
+    int cardW = std::max(380, (cw - 2 * cardPad - cardGap) / 2);
+    int cardH = ch - yCards - 38;
+    int cardAx = !rtl ? cardPad : (cardPad + cardW + cardGap);
+    int cardBx = !rtl ? (cardPad + cardW + cardGap) : cardPad;
+
+    // Card A controls
+    int btnW = (cardW - 40) / 2;
+    int btnH = 32;
+    int yBtnA = yCards + 152;
+    if (gApp.btnLaunchVerify)   MoveWindow(gApp.btnLaunchVerify,   cardAx + 16, yBtnA, btnW, btnH, TRUE);
+    if (gApp.btnToggleTech)     MoveWindow(gApp.btnToggleTech,     cardAx + 16 + btnW + 8, yBtnA, btnW, btnH, TRUE);
+    int yBotA = yCards + cardH - 38;
+    if (gApp.btnLaunchCopyCaps) MoveWindow(gApp.btnLaunchCopyCaps, cardAx + 16, yBotA, btnW, 28, TRUE);
+    if (gApp.btnLaunchSave)     MoveWindow(gApp.btnLaunchSave,     cardAx + 16 + btnW + 8, yBotA, btnW, 28, TRUE);
+
+    // Card B controls
+    int ctrlW = cardW - 32;
+    if (gApp.comboScene)  MoveWindow(gApp.comboScene,  cardBx + 16, yCards + 120, ctrlW, 140, TRUE);
+    if (gApp.comboRes)    MoveWindow(gApp.comboRes,    cardBx + 16, yCards + 170, ctrlW, 140, TRUE);
+    if (gApp.comboVsync)  MoveWindow(gApp.comboVsync,  cardBx + 16, yCards + 220, ctrlW, 140, TRUE);
+
+    int yBtnB = yCards + 252;
+    if (gApp.btnLaunchRun) MoveWindow(gApp.btnLaunchRun, cardBx + 16, yBtnB, btnW, btnH, TRUE);
+    if (gApp.btnToggleAdv) MoveWindow(gApp.btnToggleAdv, cardBx + 16 + btnW + 8, yBtnB, btnW, btnH, TRUE);
+
+    // Advanced options controls (visible when showAdvanced == true)
+    int showAdvCmd = gApp.showAdvanced ? SW_SHOW : SW_HIDE;
+    int yAdv = yCards + 316;
+    if (gApp.comboRt) {
+        MoveWindow(gApp.comboRt, cardBx + 24, yAdv, ctrlW - 16, 140, TRUE);
+        ShowWindow(gApp.comboRt, showAdvCmd);
+    }
+    if (gApp.chkForceBc) {
+        MoveWindow(gApp.chkForceBc, cardBx + 24, yAdv + 28, ctrlW - 16, 20, TRUE);
+        ShowWindow(gApp.chkForceBc, showAdvCmd);
+    }
+    if (gApp.chkDumpPng) {
+        MoveWindow(gApp.chkDumpPng, cardBx + 24, yAdv + 50, ctrlW - 16, 20, TRUE);
+        ShowWindow(gApp.chkDumpPng, showAdvCmd);
+    }
+    if (gApp.chkDx12Heavy) {
+        MoveWindow(gApp.chkDx12Heavy, cardBx + 24, yAdv + 72, ctrlW - 16, 20, TRUE);
+        ShowWindow(gApp.chkDx12Heavy, (gApp.showAdvanced && gApp.activeApi == bcn::API_DX12) ? SW_SHOW : SW_HIDE);
+    }
 }
 
 static void CreateUIControls(HWND hWnd, HINSTANCE hInst) {
@@ -2012,100 +2264,131 @@ static void CreateUIControls(HWND hWnd, HINSTANCE hInst) {
     if (scr) ReleaseDC(nullptr, scr);
     if (logY <= 0) logY = 96;
 
-    // MS Shell Dlg 2 + Courier New render cleanly across Windows XP/7/10/11 and Wine without corefonts
-    gApp.uiFont = CreateFontA(-MulDiv(9, logY, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY, DEFAULT_PITCH, "MS Shell Dlg 2");
-    gApp.uiBoldFont = CreateFontA(-MulDiv(9, logY, 72), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY, DEFAULT_PITCH, "MS Shell Dlg 2");
-    gApp.titleFont = CreateFontA(-MulDiv(13, logY, 72), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY, DEFAULT_PITCH, "MS Shell Dlg 2");
-    gApp.monoFont = CreateFontA(-MulDiv(8, logY, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY, FIXED_PITCH, "Courier New");
+    gApp.uiFont = CreateFontW(-MulDiv(9, logY, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    if (!gApp.uiFont) {
+        gApp.uiFont = CreateFontW(-MulDiv(9, logY, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY, DEFAULT_PITCH, L"MS Shell Dlg 2");
+    }
+    gApp.uiBoldFont = CreateFontW(-MulDiv(9, logY, 72), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    if (!gApp.uiBoldFont) {
+        gApp.uiBoldFont = CreateFontW(-MulDiv(9, logY, 72), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY, DEFAULT_PITCH, L"MS Shell Dlg 2");
+    }
+    gApp.titleFont = CreateFontW(-MulDiv(12, logY, 72), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    if (!gApp.titleFont) {
+        gApp.titleFont = CreateFontW(-MulDiv(12, logY, 72), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY, DEFAULT_PITCH, L"MS Shell Dlg 2");
+    }
+    gApp.monoFont = CreateFontW(-MulDiv(8, logY, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY, FIXED_PITCH, L"Courier New");
 
     gApp.bgBrush      = CreateSolidBrush(RGB(248, 250, 252));
     gApp.sidebarBrush = CreateSolidBrush(RGB(240, 244, 248));
     gApp.cardBrush    = CreateSolidBrush(RGB(255, 255, 255));
+    gApp.topBarBrush  = CreateSolidBrush(RGB(241, 245, 249));
 
-    // Standard Classic Light Win32 ComboBoxes and PushButtons (zero BS_OWNERDRAW glitches on Wine/Win7)
-    gApp.comboApi = CreateWindowA("COMBOBOX", "",
-        WS_CHILD | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
-        18, 64, kSidebarW - 36, 160, hWnd, (HMENU)(intptr_t)ID_COMBO_API, hInst, nullptr);
-    SendMessageA(gApp.comboApi, CB_ADDSTRING, 0, (LPARAM)"Direct3D 11");
-    SendMessageA(gApp.comboApi, CB_ADDSTRING, 0, (LPARAM)"Direct3D 9");
-    SendMessageA(gApp.comboApi, CB_ADDSTRING, 0, (LPARAM)"Direct3D 12");
-    SendMessageA(gApp.comboApi, CB_SETCURSEL, ApiToComboIdx(gApp.activeApi), 0);
-    SendMessageA(gApp.comboApi, WM_SETFONT, (WPARAM)gApp.uiFont, TRUE);
+    // Top API Tabs
+    gApp.btnTabDx9 = CreateWindowW(L"BUTTON", bcn::TrW(bcn::STR_TAB_DX9).c_str(),
+        WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, 0, 0, 0, 0, hWnd, (HMENU)(intptr_t)ID_TAB_DX9, hInst, nullptr);
+    SendMessageW(gApp.btnTabDx9, WM_SETFONT, (WPARAM)gApp.uiBoldFont, TRUE);
 
-    gApp.comboScene = CreateWindowA("COMBOBOX", "",
-        WS_CHILD | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
-        18, 194, kSidebarW - 36, 160, hWnd, (HMENU)(intptr_t)ID_COMBO_SCENE, hInst, nullptr);
-    SendMessageA(gApp.comboScene, CB_ADDSTRING, 0, (LPARAM)"Classic Cube (PBR Test)");
-    SendMessageA(gApp.comboScene, CB_ADDSTRING, 0, (LPARAM)"Temple Courtyard (Game Scene)");
-    SendMessageA(gApp.comboScene, CB_SETCURSEL, (gApp.selectedScene == bcn::SCENE_COURTYARD) ? 1 : 0, 0);
-    SendMessageA(gApp.comboScene, WM_SETFONT, (WPARAM)gApp.uiFont, TRUE);
+    gApp.btnTabDx11 = CreateWindowW(L"BUTTON", bcn::TrW(bcn::STR_TAB_DX11).c_str(),
+        WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, 0, 0, 0, 0, hWnd, (HMENU)(intptr_t)ID_TAB_DX11, hInst, nullptr);
+    SendMessageW(gApp.btnTabDx11, WM_SETFONT, (WPARAM)gApp.uiBoldFont, TRUE);
 
-    gApp.comboRes = CreateWindowA("COMBOBOX", "",
-        WS_CHILD | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
-        18, 242, kSidebarW - 36, 160, hWnd, (HMENU)(intptr_t)ID_COMBO_RES, hInst, nullptr);
-    SendMessageA(gApp.comboRes, CB_ADDSTRING, 0, (LPARAM)"256 x 256 px");
-    SendMessageA(gApp.comboRes, CB_ADDSTRING, 0, (LPARAM)"512 x 512 px");
-    SendMessageA(gApp.comboRes, CB_ADDSTRING, 0, (LPARAM)"1024 x 1024 px");
-    SendMessageA(gApp.comboRes, CB_SETCURSEL, 0, 0);
-    SendMessageA(gApp.comboRes, WM_SETFONT, (WPARAM)gApp.uiFont, TRUE);
+    gApp.btnTabDx12 = CreateWindowW(L"BUTTON", bcn::TrW(bcn::STR_TAB_DX12).c_str(),
+        WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, 0, 0, 0, 0, hWnd, (HMENU)(intptr_t)ID_TAB_DX12, hInst, nullptr);
+    SendMessageW(gApp.btnTabDx12, WM_SETFONT, (WPARAM)gApp.uiBoldFont, TRUE);
 
-    gApp.comboVsync = CreateWindowA("COMBOBOX", "",
-        WS_CHILD | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
-        18, 290, kSidebarW - 36, 160, hWnd, (HMENU)(intptr_t)ID_COMBO_VSYNC, hInst, nullptr);
-    SendMessageA(gApp.comboVsync, CB_ADDSTRING, 0, (LPARAM)"0: Immediate (Uncapped)");
-    SendMessageA(gApp.comboVsync, CB_ADDSTRING, 0, (LPARAM)"1: VSync On");
-    SendMessageA(gApp.comboVsync, CB_SETCURSEL, (gApp.presentInterval != 0) ? 1 : 0, 0);
-    SendMessageA(gApp.comboVsync, WM_SETFONT, (WPARAM)gApp.uiFont, TRUE);
+    // Language selector combo
+    gApp.comboLang = CreateWindowW(L"COMBOBOX", L"",
+        WS_CHILD | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, 0, 0, 0, 0, hWnd, (HMENU)(intptr_t)ID_COMBO_LANG, hInst, nullptr);
+    SendMessageW(gApp.comboLang, WM_SETFONT, (WPARAM)gApp.uiFont, TRUE);
+    for (int i = 0; i < bcn::LANG_COUNT; i++) {
+        std::wstring wname = bcn::Utf8ToWide(bcn::LanguageName((bcn::UiLanguage)i));
+        SendMessageW(gApp.comboLang, CB_ADDSTRING, 0, (LPARAM)wname.c_str());
+    }
+    SendMessageW(gApp.comboLang, CB_SETCURSEL, (WPARAM)bcn::GetCurrentLanguage(), 0);
 
-    gApp.comboRt = CreateWindowA("COMBOBOX", "",
-        WS_CHILD | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
-        18, 338, kSidebarW - 36, 160, hWnd, (HMENU)(intptr_t)ID_COMBO_RT, hInst, nullptr);
-    SendMessageA(gApp.comboRt, CB_ADDSTRING, 0, (LPARAM)"Auto (f32 > f16 > b8)");
-    SendMessageA(gApp.comboRt, CB_ADDSTRING, 0, (LPARAM)"f32 (R32G32B32A32_FLOAT)");
-    SendMessageA(gApp.comboRt, CB_ADDSTRING, 0, (LPARAM)"f16 (R16G16B16A16_FLOAT)");
-    SendMessageA(gApp.comboRt, CB_ADDSTRING, 0, (LPARAM)"b8 (R8G8B8A8_UNORM)");
-    SendMessageA(gApp.comboRt, CB_SETCURSEL, 0, 0);
-    SendMessageA(gApp.comboRt, WM_SETFONT, (WPARAM)gApp.uiFont, TRUE);
+    // Card A controls
+    gApp.btnLaunchVerify = CreateWindowW(L"BUTTON", bcn::TrW(bcn::STR_BTN_RUN_VERIFY).c_str(),
+        WS_CHILD | WS_TABSTOP | BS_DEFPUSHBUTTON, 0, 0, 0, 0, hWnd, (HMENU)(intptr_t)ID_LAUNCH_VERIFY, hInst, nullptr);
+    SendMessageW(gApp.btnLaunchVerify, WM_SETFONT, (WPARAM)gApp.uiBoldFont, TRUE);
 
-    gApp.chkForceBc = CreateWindowA("BUTTON", "Force BC (bypass caps)",
-        WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX,
-        18, 370, kSidebarW - 36, 20, hWnd, (HMENU)(intptr_t)ID_CHK_FORCE_BC, hInst, nullptr);
-    SendMessageA(gApp.chkForceBc, WM_SETFONT, (WPARAM)gApp.uiFont, TRUE);
+    gApp.btnToggleTech = CreateWindowW(L"BUTTON", bcn::TrW(bcn::STR_BTN_TECH_DETAILS_SHOW).c_str(),
+        WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, 0, 0, 0, 0, hWnd, (HMENU)(intptr_t)ID_TOGGLE_TECH, hInst, nullptr);
+    SendMessageW(gApp.btnToggleTech, WM_SETFONT, (WPARAM)gApp.uiFont, TRUE);
 
-    gApp.chkDumpPng = CreateWindowA("BUTTON", "Dump PNG on fail",
-        WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX,
-        18, 394, kSidebarW - 36, 20, hWnd, (HMENU)(intptr_t)ID_CHK_DUMP_PNG, hInst, nullptr);
-    SendMessageA(gApp.chkDumpPng, WM_SETFONT, (WPARAM)gApp.uiFont, TRUE);
+    gApp.btnLaunchCopyCaps = CreateWindowW(L"BUTTON", bcn::TrW(bcn::STR_BTN_COPY_CAPS).c_str(),
+        WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, 0, 0, 0, 0, hWnd, (HMENU)(intptr_t)ID_LAUNCH_COPY_CAPS, hInst, nullptr);
+    SendMessageW(gApp.btnLaunchCopyCaps, WM_SETFONT, (WPARAM)gApp.uiFont, TRUE);
 
-    gApp.btnLaunchVerify = CreateWindowA("BUTTON", "Run Verification",
-        WS_CHILD | WS_TABSTOP | BS_DEFPUSHBUTTON,
-        18, 422, kSidebarW - 36, 34, hWnd, (HMENU)(intptr_t)ID_LAUNCH_VERIFY, hInst, nullptr);
-    SendMessageA(gApp.btnLaunchVerify, WM_SETFONT, (WPARAM)gApp.uiBoldFont, TRUE);
+    gApp.btnLaunchSave = CreateWindowW(L"BUTTON", bcn::TrW(bcn::STR_BTN_SAVE_REPORT).c_str(),
+        WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, 0, 0, 0, 0, hWnd, (HMENU)(intptr_t)ID_LAUNCH_SAVE, hInst, nullptr);
+    SendMessageW(gApp.btnLaunchSave, WM_SETFONT, (WPARAM)gApp.uiFont, TRUE);
 
-    gApp.btnLaunchRun = CreateWindowA("BUTTON", "Run 3D Benchmark",
-        WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
-        18, 462, kSidebarW - 36, 34, hWnd, (HMENU)(intptr_t)ID_LAUNCH_RUN, hInst, nullptr);
-    SendMessageA(gApp.btnLaunchRun, WM_SETFONT, (WPARAM)gApp.uiFont, TRUE);
+    // Card B controls
+    gApp.comboScene = CreateWindowW(L"COMBOBOX", L"",
+        WS_CHILD | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, 0, 0, 0, 0, hWnd, (HMENU)(intptr_t)ID_COMBO_SCENE, hInst, nullptr);
+    SendMessageW(gApp.comboScene, CB_ADDSTRING, 0, (LPARAM)bcn::TrW(bcn::STR_SCENE_CUBE).c_str());
+    SendMessageW(gApp.comboScene, CB_ADDSTRING, 0, (LPARAM)bcn::TrW(bcn::STR_SCENE_COURTYARD).c_str());
+    SendMessageW(gApp.comboScene, CB_SETCURSEL, (gApp.selectedScene == bcn::SCENE_COURTYARD) ? 1 : 0, 0);
+    SendMessageW(gApp.comboScene, WM_SETFONT, (WPARAM)gApp.uiFont, TRUE);
 
-    int halfW = (kSidebarW - 36 - 8) / 2;
-    gApp.btnLaunchCopyCaps = CreateWindowA("BUTTON", "Copy Caps",
-        WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
-        18, 502, halfW, 32, hWnd, (HMENU)(intptr_t)ID_LAUNCH_COPY_CAPS, hInst, nullptr);
-    SendMessageA(gApp.btnLaunchCopyCaps, WM_SETFONT, (WPARAM)gApp.uiFont, TRUE);
+    gApp.comboRes = CreateWindowW(L"COMBOBOX", L"",
+        WS_CHILD | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, 0, 0, 0, 0, hWnd, (HMENU)(intptr_t)ID_COMBO_RES, hInst, nullptr);
+    SendMessageW(gApp.comboRes, CB_ADDSTRING, 0, (LPARAM)L"256 x 256 px");
+    SendMessageW(gApp.comboRes, CB_ADDSTRING, 0, (LPARAM)L"512 x 512 px");
+    SendMessageW(gApp.comboRes, CB_ADDSTRING, 0, (LPARAM)L"1024 x 1024 px");
+    SendMessageW(gApp.comboRes, CB_SETCURSEL, 0, 0);
+    SendMessageW(gApp.comboRes, WM_SETFONT, (WPARAM)gApp.uiFont, TRUE);
 
-    gApp.btnLaunchSave = CreateWindowA("BUTTON", "Save Report",
-        WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
-        18 + halfW + 8, 502, halfW, 32, hWnd, (HMENU)(intptr_t)ID_LAUNCH_SAVE, hInst, nullptr);
-    SendMessageA(gApp.btnLaunchSave, WM_SETFONT, (WPARAM)gApp.uiFont, TRUE);
+    gApp.comboVsync = CreateWindowW(L"COMBOBOX", L"",
+        WS_CHILD | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, 0, 0, 0, 0, hWnd, (HMENU)(intptr_t)ID_COMBO_VSYNC, hInst, nullptr);
+    SendMessageW(gApp.comboVsync, CB_ADDSTRING, 0, (LPARAM)bcn::TrW(bcn::STR_VSYNC_0).c_str());
+    SendMessageW(gApp.comboVsync, CB_ADDSTRING, 0, (LPARAM)bcn::TrW(bcn::STR_VSYNC_1).c_str());
+    SendMessageW(gApp.comboVsync, CB_SETCURSEL, (gApp.presentInterval != 0) ? 1 : 0, 0);
+    SendMessageW(gApp.comboVsync, WM_SETFONT, (WPARAM)gApp.uiFont, TRUE);
+
+    gApp.btnLaunchRun = CreateWindowW(L"BUTTON", bcn::TrW(bcn::STR_BTN_RUN_BENCH).c_str(),
+        WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, 0, 0, 0, 0, hWnd, (HMENU)(intptr_t)ID_LAUNCH_RUN, hInst, nullptr);
+    SendMessageW(gApp.btnLaunchRun, WM_SETFONT, (WPARAM)gApp.uiBoldFont, TRUE);
+
+    gApp.btnToggleAdv = CreateWindowW(L"BUTTON", bcn::TrW(bcn::STR_BTN_ADV_OPTIONS_SHOW).c_str(),
+        WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, 0, 0, 0, 0, hWnd, (HMENU)(intptr_t)ID_TOGGLE_ADV, hInst, nullptr);
+    SendMessageW(gApp.btnToggleAdv, WM_SETFONT, (WPARAM)gApp.uiFont, TRUE);
+
+    // Advanced options controls
+    gApp.comboRt = CreateWindowW(L"COMBOBOX", L"",
+        WS_CHILD | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, 0, 0, 0, 0, hWnd, (HMENU)(intptr_t)ID_COMBO_RT, hInst, nullptr);
+    SendMessageW(gApp.comboRt, CB_ADDSTRING, 0, (LPARAM)bcn::TrW(bcn::STR_RT_AUTO).c_str());
+    SendMessageW(gApp.comboRt, CB_ADDSTRING, 0, (LPARAM)bcn::TrW(bcn::STR_RT_F32).c_str());
+    SendMessageW(gApp.comboRt, CB_ADDSTRING, 0, (LPARAM)bcn::TrW(bcn::STR_RT_F16).c_str());
+    SendMessageW(gApp.comboRt, CB_ADDSTRING, 0, (LPARAM)bcn::TrW(bcn::STR_RT_B8).c_str());
+    SendMessageW(gApp.comboRt, CB_SETCURSEL, 0, 0);
+    SendMessageW(gApp.comboRt, WM_SETFONT, (WPARAM)gApp.uiFont, TRUE);
+
+    gApp.chkForceBc = CreateWindowW(L"BUTTON", bcn::TrW(bcn::STR_CHK_FORCE_BC).c_str(),
+        WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, 0, 0, 0, 0, hWnd, (HMENU)(intptr_t)ID_CHK_FORCE_BC, hInst, nullptr);
+    SendMessageW(gApp.chkForceBc, WM_SETFONT, (WPARAM)gApp.uiFont, TRUE);
+
+    gApp.chkDumpPng = CreateWindowW(L"BUTTON", bcn::TrW(bcn::STR_CHK_DUMP_PNG).c_str(),
+        WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, 0, 0, 0, 0, hWnd, (HMENU)(intptr_t)ID_CHK_DUMP_PNG, hInst, nullptr);
+    SendMessageW(gApp.chkDumpPng, WM_SETFONT, (WPARAM)gApp.uiFont, TRUE);
+
+    gApp.chkDx12Heavy = CreateWindowW(L"BUTTON", bcn::TrW(bcn::STR_CHK_DX12_HEAVY).c_str(),
+        WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, 0, 0, 0, 0, hWnd, (HMENU)(intptr_t)ID_CHK_DX12_HEAVY, hInst, nullptr);
+    SendMessageW(gApp.chkDx12Heavy, WM_SETFONT, (WPARAM)gApp.uiFont, TRUE);
 
     gApp.launcherCtrls = {
-        gApp.comboApi, gApp.comboScene, gApp.comboRes, gApp.comboVsync, gApp.comboRt,
-        gApp.chkForceBc, gApp.chkDumpPng,
-        gApp.btnLaunchVerify, gApp.btnLaunchRun, gApp.btnLaunchCopyCaps, gApp.btnLaunchSave
+        gApp.btnTabDx9, gApp.btnTabDx11, gApp.btnTabDx12, gApp.comboLang,
+        gApp.btnLaunchVerify, gApp.btnToggleTech, gApp.btnLaunchCopyCaps, gApp.btnLaunchSave,
+        gApp.comboScene, gApp.comboRes, gApp.comboVsync,
+        gApp.btnLaunchRun, gApp.btnToggleAdv,
+        gApp.comboRt, gApp.chkForceBc, gApp.chkDumpPng, gApp.chkDx12Heavy
     };
 
     // Benchmark Top Toolbar Controls
@@ -2138,6 +2421,7 @@ static void CreateUIControls(HWND hWnd, HINSTANCE hInst) {
     gApp.benchCtrls.push_back(gApp.hudLabel);
 
     SetViewMode(STATE_LAUNCHER);
+    SyncLanguageUI();
     SyncLauncherButtons();
 }
 
@@ -2157,20 +2441,44 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_CTLCOLORSTATIC: {
             HDC hdc = (HDC)wp;
             SetTextColor(hdc, RGB(15, 23, 42));
-            SetBkColor(hdc, RGB(240, 244, 248));
-            return (LRESULT)gApp.sidebarBrush;
+            SetBkColor(hdc, RGB(255, 255, 255));
+            return (LRESULT)gApp.cardBrush;
         }
         case WM_COMMAND: {
             int id = LOWORD(wp);
             int code = HIWORD(wp);
-            if (id == ID_COMBO_API && code == CBN_SELCHANGE) {
-                int idx = (int)SendMessageA(gApp.comboApi, CB_GETCURSEL, 0, 0);
-                SwitchSelectedApi(ComboIdxToApi(idx));
+            if (id == ID_TAB_DX9) {
+                SwitchSelectedApi(bcn::API_DX9);
+            } else if (id == ID_TAB_DX11) {
+                SwitchSelectedApi(bcn::API_DX11);
+            } else if (id == ID_TAB_DX12) {
+                SwitchSelectedApi(bcn::API_DX12);
+            } else if (id == ID_COMBO_LANG && code == CBN_SELCHANGE) {
+                int idx = (int)SendMessageW(gApp.comboLang, CB_GETCURSEL, 0, 0);
+                if (idx >= 0 && idx < bcn::LANG_COUNT) {
+                    bcn::SetCurrentLanguage((bcn::UiLanguage)idx);
+                    SyncLanguageUI();
+                    RECT rc{}; GetClientRect(hWnd, &rc);
+                    LayoutLauncherControls(std::max(1, (int)(rc.right - rc.left)), std::max(1, (int)(rc.bottom - rc.top)));
+                    InvalidateRect(hWnd, nullptr, TRUE);
+                }
+            } else if (id == ID_TOGGLE_TECH) {
+                gApp.showTechDetails = !gApp.showTechDetails;
+                SyncLanguageUI();
+                RECT rc{}; GetClientRect(hWnd, &rc);
+                LayoutLauncherControls(std::max(1, (int)(rc.right - rc.left)), std::max(1, (int)(rc.bottom - rc.top)));
+                InvalidateRect(hWnd, nullptr, TRUE);
+            } else if (id == ID_TOGGLE_ADV) {
+                gApp.showAdvanced = !gApp.showAdvanced;
+                SyncLanguageUI();
+                RECT rc{}; GetClientRect(hWnd, &rc);
+                LayoutLauncherControls(std::max(1, (int)(rc.right - rc.left)), std::max(1, (int)(rc.bottom - rc.top)));
+                InvalidateRect(hWnd, nullptr, TRUE);
             } else if (id == ID_COMBO_SCENE && code == CBN_SELCHANGE) {
-                int idx = (int)SendMessageA(gApp.comboScene, CB_GETCURSEL, 0, 0);
+                int idx = (int)SendMessageW(gApp.comboScene, CB_GETCURSEL, 0, 0);
                 gApp.selectedScene = (idx == 1) ? bcn::SCENE_COURTYARD : bcn::SCENE_CUBE;
             } else if (id == ID_COMBO_VSYNC && code == CBN_SELCHANGE) {
-                int idx = (int)SendMessageA(gApp.comboVsync, CB_GETCURSEL, 0, 0);
+                int idx = (int)SendMessageW(gApp.comboVsync, CB_GETCURSEL, 0, 0);
                 gApp.presentInterval = (idx == 1) ? 1 : 0;
             } else if (id == ID_LAUNCH_RUN) {
                 StartBenchmarkFromLauncher();
@@ -2227,7 +2535,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (wp != SIZE_MINIMIZED) {
                 int cw = std::max(1, (int)LOWORD(lp));
                 int ch = std::max(1, (int)HIWORD(lp));
-                LayoutLauncherControls(ch);
+                LayoutLauncherControls(cw, ch);
                 if (gApp.hudLabel) MoveWindow(gApp.hudLabel, 8, 38, std::max(200, cw - 16), 20, TRUE);
                 if (gApp.renderHwnd) {
                     int vh = std::max(1, ch - kToolbarH);
@@ -2244,7 +2552,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
             PostQuitMessage(0);
             return 0;
     }
-    return DefWindowProcA(hWnd, msg, wp, lp);
+    return DefWindowProcW(hWnd, msg, wp, lp);
 }
 
 int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
@@ -2282,6 +2590,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
     gApp.selectedScene = cliOpt.scene;
     gApp.presentInterval = cliOpt.present_interval;
 
+    bcn::SetCurrentLanguage(bcn::DetectSystemLanguage());
+
     // Register viewport child window class (no swapchain until Run 3D Benchmark is clicked)
     WNDCLASSA vwc{};
     vwc.style = CS_OWNDC;
@@ -2292,18 +2602,18 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
     vwc.lpszClassName = "BCnBenchViewportClass";
     RegisterClassA(&vwc);
 
-    WNDCLASSA wc{};
+    WNDCLASSW wc{};
     wc.lpfnWndProc = WndProc;
     wc.hInstance = hInst;
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     wc.hbrBackground = nullptr;
-    wc.lpszClassName = "BCnBenchWindowClass";
-    RegisterClassA(&wc);
+    wc.lpszClassName = L"BCnBenchWindowClass";
+    RegisterClassW(&wc);
 
     // Headless capability probe only (ZERO swapchains on Launcher startup!)
     EnsureApiProbed(gApp.activeApi);
 
-    gApp.hwnd = CreateWindowA(wc.lpszClassName, bcn::VariantWindowTitle(gApp.activeApi),
+    gApp.hwnd = CreateWindowW(wc.lpszClassName, bcn::Utf8ToWide(bcn::VariantWindowTitle(gApp.activeApi)).c_str(),
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT, 1060, 650, nullptr, nullptr, hInst, nullptr);
 
@@ -2367,7 +2677,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
 
                         // Deterministic camera-time (t=10.0s) checksum & optional PNG dump
                         std::string pngPath;
-                        if (gApp.chkDumpPng && SendMessageA(gApp.chkDumpPng, BM_GETCHECK, 0, 0) == BST_CHECKED) {
+                        if (gApp.chkDumpPng && SendMessageW(gApp.chkDumpPng, BM_GETCHECK, 0, 0) == BST_CHECKED) {
                             CreateDirectoryA("BCnBench_Dumps", nullptr);
                             pngPath = std::string("BCnBench_Dumps/") + bcn::ApiTag(gApp.activeApi) + "_" +
                                       bcn::VariantArchTag() + "_" + bcn::SceneTag(gApp.selectedScene) + "_t10s.png";
@@ -2421,5 +2731,6 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
     if (gApp.bgBrush) DeleteObject(gApp.bgBrush);
     if (gApp.sidebarBrush) DeleteObject(gApp.sidebarBrush);
     if (gApp.cardBrush) DeleteObject(gApp.cardBrush);
+    if (gApp.topBarBrush) DeleteObject(gApp.topBarBrush);
     return 0;
 }

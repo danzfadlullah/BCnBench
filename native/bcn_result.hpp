@@ -17,6 +17,7 @@ struct ResultRow {
     int mips = 1;
     int layers = 1;
     bool skipped = false;
+    bool not_run = false;
     bool known_limitation = false;
     bool forced = false;
     float raw_min = 0.0f;

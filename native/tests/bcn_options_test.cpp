@@ -149,6 +149,48 @@ int main() {
         bcn::Options o = bcn::ParseOptions(2, argv);
         assert(o.error != nullptr);
     }
+    {
+        bcn::Options def{};
+        assert(!def.dx12_heavy);
+        assert(def.sim.empty());
+        assert(bcn::SimPhaseEnabled(def, 0));
+        assert(bcn::SimPhaseEnabled(def, 8));
+
+        char arg0[] = "BCnBench";
+        char arg1[] = "--api=dx12";
+        char arg2[] = "--dx12-heavy";
+        char arg3[] = "--sim=phase1,phase7";
+        char* argv[] = { arg0, arg1, arg2, arg3 };
+        bcn::Options o = bcn::ParseOptions(4, argv);
+        assert(o.error == nullptr && o.verify && o.dx12_heavy);
+        assert(!bcn::SimPhaseEnabled(o, 0));
+        assert(bcn::SimPhaseEnabled(o, 1));
+        assert(!bcn::SimPhaseEnabled(o, 3));
+        assert(bcn::SimPhaseEnabled(o, 7));
+        assert(!bcn::SimPhaseEnabled(o, 8));
+    }
+    {
+        char arg0[] = "BCnBench";
+        char arg1[] = "--sim=all";
+        char* argv[] = { arg0, arg1 };
+        bcn::Options o = bcn::ParseOptions(2, argv);
+        assert(o.error == nullptr && o.verify);
+        for (int p = 0; p <= 8; p++) assert(bcn::SimPhaseEnabled(o, p));
+    }
+    {
+        char arg0[] = "BCnBench";
+        char arg1[] = "--sim=phase9";
+        char* argv[] = { arg0, arg1 };
+        bcn::Options o = bcn::ParseOptions(2, argv);
+        assert(o.error != nullptr);
+    }
+    {
+        char arg0[] = "BCnBench";
+        char arg1[] = "--sim=";
+        char* argv[] = { arg0, arg1 };
+        bcn::Options o = bcn::ParseOptions(2, argv);
+        assert(o.error != nullptr);
+    }
     std::printf("PASS: bcn_options_test\n");
     return 0;
 }

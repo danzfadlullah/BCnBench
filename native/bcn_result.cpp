@@ -18,6 +18,17 @@ std::string FormatResult(const ResultRow& row) {
         row.layers,
         row.mode.c_str());
 
+    if (row.not_run) {
+        pos += std::snprintf(buf + pos, sizeof(buf) - (size_t)pos,
+            " not_run=1 reason=%s",
+            row.reason.empty() ? "opt_out" : row.reason.c_str());
+        if (!row.note.empty()) {
+            pos += std::snprintf(buf + pos, sizeof(buf) - (size_t)pos,
+                " note=%s", row.note.c_str());
+        }
+        return std::string(buf);
+    }
+
     if (row.skipped) {
         pos += std::snprintf(buf + pos, sizeof(buf) - (size_t)pos,
             " skipped=1 reason=%s",

@@ -82,7 +82,9 @@ struct Options {
     bool verify = false;
     bool force_bc = false;
     bool dump_png = false;
+    bool dx12_heavy = false;
     std::string formats;
+    std::string sim;
     const char* error = nullptr;
 };
 
@@ -94,6 +96,20 @@ inline bool EqualsIgnoreCaseAscii(const char* a, const char* b) {
         b++;
     }
     return *a == '\0' && *b == '\0';
+}
+
+inline int ParseSimPhaseToken(const std::string& rawTok) {
+    std::string tok = rawTok;
+    while (!tok.empty() && tok.front() == ' ') tok.erase(tok.begin());
+    while (!tok.empty() && tok.back() == ' ') tok.pop_back();
+    if (tok.empty()) return -1;
+    if (EqualsIgnoreCaseAscii(tok.c_str(), "all")) return 99;
+    for (int p = 0; p <= 8; p++) {
+        char pbuf[16];
+        std::snprintf(pbuf, sizeof(pbuf), "phase%d", p);
+        if (EqualsIgnoreCaseAscii(tok.c_str(), pbuf)) return p;
+    }
+    return -1;
 }
 
 inline Options ParseOptions(int argc, char** argv) {
@@ -113,6 +129,8 @@ inline Options ParseOptions(int argc, char** argv) {
             opt.force_bc = true;
         } else if (std::strcmp(arg, "--dump-png") == 0) {
             opt.dump_png = true;
+        } else if (std::strcmp(arg, "--dx12-heavy") == 0) {
+            opt.dx12_heavy = true;
         } else if (std::strncmp(arg, "--scene=", 8) == 0) {
             const char* val = arg + 8;
             if (EqualsIgnoreCaseAscii(val, "cube")) {
@@ -155,6 +173,33 @@ inline Options ParseOptions(int argc, char** argv) {
             }
             opt.formats = val;
             opt.verify = true;
+        } else if (std::strncmp(arg, "--sim=", 6) == 0) {
+            const char* val = arg + 6;
+            if (val[0] == '\0') {
+                opt.error = "Empty --sim= value";
+                return opt;
+            }
+            std::string s(val);
+            size_t start = 0;
+            bool anyValid = false;
+            while (start <= s.size()) {
+                size_t comma = s.find(',', start);
+                size_t len = (comma == std::string::npos) ? (s.size() - start) : (comma - start);
+                std::string tok = s.substr(start, len);
+                if (ParseSimPhaseToken(tok) < 0) {
+                    opt.error = "Invalid --sim= value (use phase0..phase8 or all)";
+                    return opt;
+                }
+                anyValid = true;
+                if (comma == std::string::npos) break;
+                start = comma + 1;
+            }
+            if (!anyValid) {
+                opt.error = "Empty --sim= value";
+                return opt;
+            }
+            opt.sim = val;
+            opt.verify = true;
         } else if (std::strncmp(arg, "--api=", 6) == 0) {
             const char* val = arg + 6;
             if (EqualsIgnoreCaseAscii(val, "dx9") || EqualsIgnoreCaseAscii(val, "d3d9")) {
@@ -186,6 +231,21 @@ inline bool FormatEnabled(const Options& opt, const char* name) {
         while (!tok.empty() && tok.front() == ' ') tok.erase(tok.begin());
         while (!tok.empty() && tok.back() == ' ') tok.pop_back();
         if (tok == name) return true;
+        if (comma == std::string::npos) break;
+        start = comma + 1;
+    }
+    return false;
+}
+
+inline bool SimPhaseEnabled(const Options& opt, int phase) {
+    if (phase < 0 || phase > 8) return false;
+    if (opt.sim.empty()) return true;
+    size_t start = 0;
+    while (start <= opt.sim.size()) {
+        size_t comma = opt.sim.find(',', start);
+        size_t len = (comma == std::string::npos) ? (opt.sim.size() - start) : (comma - start);
+        int parsed = ParseSimPhaseToken(opt.sim.substr(start, len));
+        if (parsed == 99 || parsed == phase) return true;
         if (comma == std::string::npos) break;
         start = comma + 1;
     }

@@ -23,6 +23,7 @@
 #include "../bcn_options.hpp"
 #include "../bcn_png.hpp"
 #include "../bcn_scene.hpp"
+#include "../bcn_i18n.hpp"
 
 #ifndef GL_COMPRESSED_RGBA_S3TC_DXT1_EXT
 #define GL_COMPRESSED_RGBA_S3TC_DXT1_EXT 0x83F1
@@ -417,7 +418,13 @@ struct LinuxAppState {
     std::vector<std::string> diagLines;
     std::string statusMsg = "Ready — OpenGL 3D benchmark stays idle until started.";
 
+    bool showTechDetails = false;
+    bool showAdvanced = false;
+
     // Clickable hitboxes
+    UiRect btnLang[5]{};
+    UiRect btnToggleTech{};
+    UiRect btnToggleAdv{};
     UiRect btnScene[2]{};
     UiRect btnRes[3]{};
     UiRect btnVsync[2]{};
@@ -903,6 +910,7 @@ static void SaveReport() {
 static void DrawLauncherUI() {
     int cw = std::max(720, gApp.winW);
     int ch = std::max(540, gApp.winH);
+    bcn::UiLanguage lang = bcn::GetCurrentLanguage();
 
     // Two-column Concept B Split Diagnostic Console
     FillRectRgb(0, 0, kSidebarW, ch, 0x111621);
@@ -910,73 +918,74 @@ static void DrawLauncherUI() {
     XSetForeground(gApp.dpy, gApp.gc, HexColor(0x222938));
     XDrawLine(gApp.dpy, gApp.mainWin, gApp.gc, kSidebarW, 0, kSidebarW, ch);
 
-    DrawLabel(20, 32, kLinuxAppTitle, 0xF1F5F9);
-    DrawLabel(20, 60, "Detected GPU", 0x94A3B8);
-    DrawLabel(20, 82,  "Vendor  : " + gApp.gpuVendor.substr(0, 28), 0xE2E8F0);
-    DrawLabel(20, 102, "Device  : " + gApp.gpuRenderer.substr(0, 28), 0xE2E8F0);
-    DrawLabel(20, 122, "OpenGL  : " + gApp.glVersion.substr(0, 28), 0xCBD5E1);
-    DrawLabel(20, 142, std::string("Upload  : ") + (gApp.pCompressedTexImage2D ? "glCompressedTexImage2D" : "MISSING"),
-              gApp.pCompressedTexImage2D ? 0x10B981 : 0xEF4444);
+    DrawLabel(20, 24, kLinuxAppTitle, 0xF1F5F9);
+
+    // Language Selector Buttons across top of sidebar
+    const char* langCodes[5] = { "EN", "ID", "RU", "ZH", "AR" };
+    int lW = (kSidebarW - 40 - 16) / 5;
+    for (int i = 0; i < 5; i++) {
+        gApp.btnLang[i] = { 20 + i * (lW + 4), 34, lW, 22 };
+        DrawButton(gApp.btnLang[i], langCodes[i], (int)lang == i ? 2 : 0);
+    }
+
+    DrawLabel(20, 76, "Detected GPU", 0x94A3B8);
+    DrawLabel(20, 96,  "Vendor  : " + gApp.gpuVendor.substr(0, 28), 0xE2E8F0);
+    DrawLabel(20, 114, "Device  : " + gApp.gpuRenderer.substr(0, 28), 0xE2E8F0);
+    DrawLabel(20, 132, "OpenGL  : " + gApp.glVersion.substr(0, 28), 0xCBD5E1);
 
     // Scene Selector
-    DrawLabel(20, 178, "Scene", 0x94A3B8);
+    DrawLabel(20, 164, "Scene", 0x94A3B8);
     int halfW = (kSidebarW - 40 - 8) / 2;
-    gApp.btnScene[0] = { 20, 188, halfW, 28 };
-    gApp.btnScene[1] = { 20 + halfW + 8, 188, halfW, 28 };
-    DrawButton(gApp.btnScene[0], "Classic Cube", gApp.selectedScene == bcn::SCENE_CUBE ? 2 : 0);
-    DrawButton(gApp.btnScene[1], "Temple Scene", gApp.selectedScene == bcn::SCENE_COURTYARD ? 2 : 0);
+    gApp.btnScene[0] = { 20, 174, halfW, 26 };
+    gApp.btnScene[1] = { 20 + halfW + 8, 174, halfW, 26 };
+    DrawButton(gApp.btnScene[0], "Cube", gApp.selectedScene == bcn::SCENE_CUBE ? 2 : 0);
+    DrawButton(gApp.btnScene[1], "Temple", gApp.selectedScene == bcn::SCENE_COURTYARD ? 2 : 0);
 
     // Resolution Selector
-    DrawLabel(20, 240, "Resolution", 0x94A3B8);
+    DrawLabel(20, 218, "Resolution", 0x94A3B8);
     const char* resLabels[3] = { "256", "512", "1024" };
     int btnW = (kSidebarW - 40 - 12) / 3;
     for (int i = 0; i < 3; i++) {
-        gApp.btnRes[i] = { 20 + i * (btnW + 6), 250, btnW, 28 };
+        gApp.btnRes[i] = { 20 + i * (btnW + 6), 228, btnW, 26 };
         DrawButton(gApp.btnRes[i], resLabels[i], gApp.selectedResIdx == i ? 2 : 0);
     }
 
     // Present Interval Selector
-    DrawLabel(20, 302, "Present Interval", 0x94A3B8);
-    gApp.btnVsync[0] = { 20, 312, halfW, 28 };
-    gApp.btnVsync[1] = { 20 + halfW + 8, 312, halfW, 28 };
-    DrawButton(gApp.btnVsync[0], "0: Immediate", gApp.presentInterval == 0 ? 2 : 0);
-    DrawButton(gApp.btnVsync[1], "1: VSync On", gApp.presentInterval == 1 ? 2 : 0);
+    DrawLabel(20, 272, "Present Interval", 0x94A3B8);
+    gApp.btnVsync[0] = { 20, 282, halfW, 26 };
+    gApp.btnVsync[1] = { 20 + halfW + 8, 282, halfW, 26 };
+    DrawButton(gApp.btnVsync[0], "0: Imm", gApp.presentInterval == 0 ? 2 : 0);
+    DrawButton(gApp.btnVsync[1], "1: VSync", gApp.presentInterval == 1 ? 2 : 0);
 
-    // Dump PNG @ 10s option
-    gApp.btnDumpPng = { 20, 356, kSidebarW - 40, 26 };
-    DrawButton(gApp.btnDumpPng, gApp.dumpPng ? "[x] Dump PNG @10s" : "[ ] Dump PNG @10s", gApp.dumpPng ? 2 : 0);
+    // Advanced Options Toggle
+    gApp.btnToggleAdv = { 20, 320, kSidebarW - 40, 26 };
+    DrawButton(gApp.btnToggleAdv, gApp.showAdvanced ? "- Advanced Options" : "+ Advanced Options", 0);
 
-    gApp.btnLaunchRun  = { 20, 398, kSidebarW - 40, 40 };
-    gApp.btnLaunchSave = { 20, 448, kSidebarW - 40, 36 };
+    if (gApp.showAdvanced) {
+        gApp.btnDumpPng = { 20, 352, kSidebarW - 40, 24 };
+        DrawButton(gApp.btnDumpPng, gApp.dumpPng ? "[x] Dump PNG @10s" : "[ ] Dump PNG @10s", gApp.dumpPng ? 2 : 0);
+    }
+
+    int yRun = gApp.showAdvanced ? 386 : 356;
+    gApp.btnLaunchRun  = { 20, yRun, kSidebarW - 40, 36 };
+    gApp.btnLaunchSave = { 20, yRun + 42, kSidebarW - 40, 30 };
     DrawButton(gApp.btnLaunchRun,  "Run 3D Benchmark", 1);
     DrawButton(gApp.btnLaunchSave, "Save Probe Report", 0);
 
     char seedBuf[48];
     std::snprintf(seedBuf, sizeof(seedBuf), "Seed: 0x%08X", (unsigned)gApp.texSeed);
-    DrawLabel(20, ch - 38, seedBuf, 0x64748B);
-    DrawLabel(20, ch - 18, std::string("Output: ") + kLinuxReportFile, 0x64748B);
+    DrawLabel(20, ch - 34, seedBuf, 0x64748B);
+    DrawLabel(20, ch - 16, std::string("Out: ") + kLinuxReportFile, 0x64748B);
 
-    // Right Main Panel: BC1-BC7 OpenGL Diagnostic Table
+    // Right Main Panel: OpenGL Compression Diagnostic
     int tblX = kSidebarW + 24;
     int tblY = 24;
     int tblW = std::max(380, cw - tblX - 24);
-    int hdrH = 38;
-    int rowH = 48;
-    int tblH = hdrH + rowH * 7;
 
-    DrawBox(tblX, tblY, tblW, tblH, 0x0D1119, 0x222938);
-    DrawBox(tblX, tblY, tblW, hdrH, 0x131822, 0x222938);
+    DrawLabel(tblX, tblY + 14, "OpenGL BC1-BC7 Compression Diagnostic", 0xF1F5F9);
 
-    int cFmtX = tblX + 14;
-    int cExtX = tblX + (int)(tblW * 0.14);
-    int cSupX = tblX + (int)(tblW * 0.53);
-    int cBarX = tblX + (int)(tblW * 0.80);
-    int cBarW = tblX + tblW - 14 - cBarX;
-
-    DrawLabel(cFmtX, tblY + 24, "Format", 0xCBD5E1);
-    DrawLabel(cExtX, tblY + 24, "GL Extension", 0xCBD5E1);
-    DrawLabel(cSupX, tblY + 24, "Support / Telemetry", 0xCBD5E1);
-    DrawLabel(cBarX, tblY + 24, "Status", 0xCBD5E1);
+    gApp.btnToggleTech = { tblX + tblW - 160, tblY, 160, 24 };
+    DrawButton(gApp.btnToggleTech, gApp.showTechDetails ? "- Technical Grid" : "+ Technical Details", 0);
 
     struct FmtRow {
         const char* fmt;
@@ -994,41 +1003,79 @@ static void DrawLauncherUI() {
         { "BC7",  "ARB_texture_compression_bptc", gApp.supBptc, bcn::MODE_BC7 }
     };
 
-    for (int i = 0; i < 7; i++) {
-        int ry = tblY + hdrH + i * rowH;
-        if (i > 0) {
-            XSetForeground(gApp.dpy, gApp.gc, HexColor(0x1C2331));
-            XDrawLine(gApp.dpy, gApp.mainWin, gApp.gc, tblX + 1, ry, tblX + tblW - 1, ry);
+    if (gApp.showTechDetails) {
+        int hdrH = 34;
+        int rowH = 44;
+        int tblH = hdrH + rowH * 7;
+
+        DrawBox(tblX, tblY + 32, tblW, tblH, 0x0D1119, 0x222938);
+        DrawBox(tblX, tblY + 32, tblW, hdrH, 0x131822, 0x222938);
+
+        int cFmtX = tblX + 14;
+        int cExtX = tblX + (int)(tblW * 0.14);
+        int cSupX = tblX + (int)(tblW * 0.53);
+        int cBarX = tblX + (int)(tblW * 0.80);
+        int cBarW = tblX + tblW - 14 - cBarX;
+
+        DrawLabel(cFmtX, tblY + 54, "Format", 0xCBD5E1);
+        DrawLabel(cExtX, tblY + 54, "GL Extension", 0xCBD5E1);
+        DrawLabel(cSupX, tblY + 54, "Support / Telemetry", 0xCBD5E1);
+        DrawLabel(cBarX, tblY + 54, "Status", 0xCBD5E1);
+
+        for (int i = 0; i < 7; i++) {
+            int ry = tblY + 32 + hdrH + i * rowH;
+            if (i > 0) {
+                XSetForeground(gApp.dpy, gApp.gc, HexColor(0x1C2331));
+                XDrawLine(gApp.dpy, gApp.mainWin, gApp.gc, tblX + 1, ry, tblX + tblW - 1, ry);
+            }
+
+            DrawLabel(cFmtX, ry + 27, rows[i].fmt, 0xF1F5F9);
+            DrawLabel(cExtX, ry + 27, rows[i].ext, 0x94A3B8);
+
+            if (gApp.benchDone && rows[i].benchIdx >= 0 && gApp.benchResults[rows[i].benchIdx].valid) {
+                const auto& t = gApp.benchResults[rows[i].benchIdx];
+                char fpsBuf[64];
+                std::snprintf(fpsBuf, sizeof(fpsBuf), "%.1f FPS (1%% %.1f)", t.avgFps, t.onePercentLowFps);
+                DrawLabel(cSupX, ry + 27, fpsBuf, 0x10B981);
+            } else if (gApp.benchDone && rows[i].benchIdx >= 0 && gApp.benchFps[rows[i].benchIdx] > 0.0) {
+                char fpsBuf[32];
+                std::snprintf(fpsBuf, sizeof(fpsBuf), "%.1f FPS", gApp.benchFps[rows[i].benchIdx]);
+                DrawLabel(cSupX, ry + 27, fpsBuf, 0x10B981);
+            } else {
+                DrawLabel(cSupX, ry + 27, rows[i].ok ? "SUPPORTED" : "UNAVAILABLE", rows[i].ok ? 0x10B981 : 0xEF4444);
+            }
+
+            int trackW = std::max(40, cBarW);
+            int barY = ry + (rowH - 10) / 2;
+            FillRectRgb(cBarX, barY, trackW, 10, 0x1A2232);
+            int fillW = rows[i].ok ? trackW : (int)(trackW * 0.2f);
+            FillRectRgb(cBarX, barY, fillW, 10, rows[i].ok ? 0x10B981 : 0x991B1B);
+        }
+    } else {
+        // Beginner Pass/Fail Banner + Format Badges
+        int bTop = tblY + 36;
+        bool allOk = gApp.supS3tc && gApp.supRgtc && gApp.supBptc;
+        DrawBox(tblX, bTop, tblW, 58, allOk ? 0x052E16 : 0x450A0A, allOk ? 0x166534 : 0x991B1B);
+        DrawLabel(tblX + 16, bTop + 24, allOk ? "HARDWARE PASS: All BC1-BC7 formats supported" : "PARTIAL / UNAVAILABLE formats detected", allOk ? 0x86EFAC : 0xFCA5A5);
+        DrawLabel(tblX + 16, bTop + 44, "Hardware texture decoding validated against OpenGL S3TC, RGTC, and BPTC extensions.", 0xCBD5E1);
+
+        int badgeY = bTop + 72;
+        int bW = (tblW - 6 * 6) / 7;
+        for (int i = 0; i < 7; i++) {
+            int bx = tblX + i * (bW + 6);
+            DrawBox(bx, badgeY, bW, 36, rows[i].ok ? 0x0D1F17 : 0x221111, rows[i].ok ? 0x166534 : 0x7F1D1D);
+            DrawLabel(bx + std::max(4, (bW - 24) / 2), badgeY + 16, rows[i].fmt, 0xF1F5F9);
+            DrawLabel(bx + std::max(4, (bW - 20) / 2), badgeY + 30, rows[i].ok ? "OK" : "NO", rows[i].ok ? 0x4ADE80 : 0xF87171);
         }
 
-        DrawLabel(cFmtX, ry + 29, rows[i].fmt, 0xF1F5F9);
-        DrawLabel(cExtX, ry + 29, rows[i].ext, 0x94A3B8);
-
-        if (gApp.benchDone && rows[i].benchIdx >= 0 && gApp.benchResults[rows[i].benchIdx].valid) {
-            const auto& t = gApp.benchResults[rows[i].benchIdx];
-            char fpsBuf[64];
-            std::snprintf(fpsBuf, sizeof(fpsBuf), "%.1f FPS (1%% %.1f)", t.avgFps, t.onePercentLowFps);
-            DrawLabel(cSupX, ry + 29, fpsBuf, 0x10B981);
-        } else if (gApp.benchDone && rows[i].benchIdx >= 0 && gApp.benchFps[rows[i].benchIdx] > 0.0) {
-            char fpsBuf[32];
-            std::snprintf(fpsBuf, sizeof(fpsBuf), "%.1f FPS", gApp.benchFps[rows[i].benchIdx]);
-            DrawLabel(cSupX, ry + 29, fpsBuf, 0x10B981);
-        } else {
-            DrawLabel(cSupX, ry + 29, rows[i].ok ? "SUPPORTED" : "UNAVAILABLE", rows[i].ok ? 0x10B981 : 0xEF4444);
-        }
-
-        int trackW = std::max(40, cBarW);
-        int barY = ry + (rowH - 10) / 2;
-        FillRectRgb(cBarX, barY, trackW, 10, 0x1A2232);
-        int fillW = rows[i].ok ? trackW : (int)(trackW * 0.2f);
-        FillRectRgb(cBarX, barY, fillW, 10, rows[i].ok ? 0x10B981 : 0x991B1B);
+        int infoY = badgeY + 52;
+        DrawBox(tblX, infoY, tblW, 180, 0x0D1119, 0x222938);
+        DrawLabel(tblX + 16, infoY + 28, "Simplified Benchmark Overview", 0xF1F5F9);
+        DrawLabel(tblX + 16, infoY + 54, "- Real-time GLX rendering with mipmaps and normal mapping.", 0x94A3B8);
+        DrawLabel(tblX + 16, infoY + 76, "- Evaluates VRAM footprint reduction and FPS frame pacing.", 0x94A3B8);
+        DrawLabel(tblX + 16, infoY + 98, "- Click '+ Technical Details' above for full extension matrix.", 0x38BDF8);
     }
 
-    DrawLabel(tblX, tblY + tblH + 24,
-        "S3TC = BC1-3  |  RGTC = BC4-5  |  BPTC = BC6H/BC7  |  Warmup: 1000ms discarded", 0x64748B);
-    if (!gApp.sceneChecksum.empty()) {
-        DrawLabel(tblX, tblY + tblH + 46, "Pose@10s: " + gApp.sceneChecksum.substr(0, 72), 0x38BDF8);
-    }
     DrawLabel(tblX, ch - 18, gApp.statusMsg.substr(0, 96), 0xCBD5E1);
     XFlush(gApp.dpy);
 }
@@ -1381,6 +1428,8 @@ int main(int argc, char** argv) {
     gApp.presentInterval = cliOpt.present_interval;
     gApp.dumpPng = cliOpt.dump_png;
 
+    bcn::SetCurrentLanguage(bcn::DetectSystemLanguage());
+
     gApp.dpy = XOpenDisplay(nullptr);
     if (!gApp.dpy) {
         std::cerr << kLinuxAppTitle << ": Unable to open X11 DISPLAY. Launch inside an X11/Wayland-Xwayland desktop session.\n";
@@ -1476,14 +1525,27 @@ int main(int argc, char** argv) {
                 else if (ks == XK_s || ks == XK_S) { SaveReport(); DrawLauncherUI(); }
             } else if (ev.type == ButtonPress && ev.xbutton.button == Button1) {
                 int mx = ev.xbutton.x, my = ev.xbutton.y;
-                if (gApp.btnScene[0].contains(mx, my)) { gApp.selectedScene = bcn::SCENE_CUBE; DrawLauncherUI(); }
+                for (int i = 0; i < 5; i++) {
+                    if (gApp.btnLang[i].contains(mx, my)) {
+                        bcn::SetCurrentLanguage((bcn::UiLanguage)i);
+                        DrawLauncherUI();
+                        break;
+                    }
+                }
+                if (gApp.btnToggleTech.contains(mx, my)) {
+                    gApp.showTechDetails = !gApp.showTechDetails;
+                    DrawLauncherUI();
+                } else if (gApp.btnToggleAdv.contains(mx, my)) {
+                    gApp.showAdvanced = !gApp.showAdvanced;
+                    DrawLauncherUI();
+                } else if (gApp.btnScene[0].contains(mx, my)) { gApp.selectedScene = bcn::SCENE_CUBE; DrawLauncherUI(); }
                 else if (gApp.btnScene[1].contains(mx, my)) { gApp.selectedScene = bcn::SCENE_COURTYARD; DrawLauncherUI(); }
                 for (int i = 0; i < 3; i++) {
                     if (gApp.btnRes[i].contains(mx, my)) { gApp.selectedResIdx = i; DrawLauncherUI(); }
                 }
                 if (gApp.btnVsync[0].contains(mx, my)) { gApp.presentInterval = 0; DrawLauncherUI(); }
                 else if (gApp.btnVsync[1].contains(mx, my)) { gApp.presentInterval = 1; DrawLauncherUI(); }
-                else if (gApp.btnDumpPng.contains(mx, my)) { gApp.dumpPng = !gApp.dumpPng; DrawLauncherUI(); }
+                else if (gApp.showAdvanced && gApp.btnDumpPng.contains(mx, my)) { gApp.dumpPng = !gApp.dumpPng; DrawLauncherUI(); }
                 else if (gApp.btnLaunchRun.contains(mx, my)) StartBenchmarkFromLauncher();
                 else if (gApp.btnLaunchSave.contains(mx, my)) { SaveReport(); DrawLauncherUI(); }
             }

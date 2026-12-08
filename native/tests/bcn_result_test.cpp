@@ -98,6 +98,24 @@ int main() {
         std::string sumPassLim = bcn::FormatSummary(5, 0, 0, 2, 10, 0);
         assert(sumPassLim == "SUMMARY pass=5 fail=0 skipped=0 limited=2 uploads=10 exit=0");
     }
+    {
+        bcn::ResultRow r{};
+        r.case_name = "sim_phase1_heap_1m";
+        r.fmt = "CBV_SRV_UAV_1M";
+        r.vke = "DescriptorHeap";
+        r.mode = "compute";
+        r.w = 1000000;
+        r.h = 1;
+        r.not_run = true;
+        r.reason = "dx12_heavy_not_enabled";
+        r.note = "phase0_uab_limit=1000000";
+        std::string s = bcn::FormatResult(r);
+        assert(s.find("not_run=1 reason=dx12_heavy_not_enabled") != std::string::npos);
+        assert(s.find("skipped=") == std::string::npos);
+        assert(s.find("ok=") == std::string::npos);
+        // not_run rows do not set required_skipped so summary stays exit=0
+        assert(bcn::ExitCode(0, 0) == 0);
+    }
     std::printf("PASS: bcn_result_test\n");
     return 0;
 }

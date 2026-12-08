@@ -8,6 +8,7 @@
 #include "bcn_bc6h.hpp"
 #include "bcn_diag.hpp"
 #include "bcn_dx12.hpp"
+#include "bcn_dx12_sim.hpp"
 #include "bcn_png.hpp"
 #include "bcn_result.hpp"
 
@@ -27,6 +28,7 @@ typedef HRESULT (WINAPI* PFN_D3DCompile12)(
     LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*, ID3DInclude*, LPCSTR, LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
 
 struct Dx12Loader {
+    HMODULE hD3d12Mod = nullptr;
     PFN_D3D12CreateDevice createDevice = nullptr;
     PFN_D3D12SerializeRootSignature serializeRootSig = nullptr;
     PFN_D3DCompile12 compile = nullptr;
@@ -34,6 +36,7 @@ struct Dx12Loader {
     bool Init() {
         HMODULE hD3d12 = LoadLibraryA("d3d12.dll");
         if (!hD3d12) return false;
+        hD3d12Mod = hD3d12;
         createDevice = reinterpret_cast<PFN_D3D12CreateDevice>(GetProcAddress(hD3d12, "D3D12CreateDevice"));
         serializeRootSig = reinterpret_cast<PFN_D3D12SerializeRootSignature>(
             GetProcAddress(hD3d12, "D3D12SerializeRootSignature"));
@@ -160,106 +163,55 @@ void ProbeCapabilitiesDx12(ApiCapabilities* out) {
     out->probed = true;
 
     Dx12Loader ldr;
-    if (!ldr.Init()) {
+    bool dllOk = ldr.Init();
+    Dx12ProbeReport rep = ProbeDx12CapabilitiesFull(dllOk ? ldr.createDevice : nullptr);
+    out->capsClipboardReport = FormatDx12CapsReport(rep, VariantAppTitle());
+
+    if (!dllOk) {
         out->available = false;
         out->unavailableReason = "d3d12.dll not found";
         out->apiDetail = "Direct3D 12 unavailable (d3d12.dll missing)";
-        out->capsClipboardReport = "Direct3D 12 unavailable (d3d12.dll missing)\r\n";
         return;
     }
 
-    ID3D12Device* dev = nullptr;
-    D3D_FEATURE_LEVEL maxFl = D3D_FEATURE_LEVEL_11_0;
-    if (!CreateDx12DeviceAndAdapter(ldr, nullptr, &dev, &out->gpuName, &out->driverVersion,
-                                    &out->vendorId, &out->deviceId, &out->vramMB, &maxFl)) {
+    if (!rep.deviceCreated) {
         out->available = false;
         out->unavailableReason = "D3D12CreateDevice failed (no DX12 / VKD3D adapter)";
         out->apiDetail = "Direct3D 12 unavailable";
-        out->capsClipboardReport = "Direct3D 12 unavailable (D3D12CreateDevice failed)\r\n";
         return;
     }
 
+    out->gpuName = rep.adapterName;
+    out->driverVersion = rep.driverVersion;
+    out->vendorId = rep.vendorId;
+    out->deviceId = rep.deviceId;
+    out->vramMB = rep.vramMB;
+
     char det[128];
     std::snprintf(det, sizeof(det), "Direct3D 12 (FL %s, VRAM %llu MB)",
-                  Dx12FeatureLevelName(maxFl), out->vramMB);
+                  FeatureLevelLabel(rep.negotiatedFeatureLevel).c_str(), out->vramMB);
     out->apiDetail = det;
 
-    auto setFam = [&](DiagFamily df, DXGI_FORMAT fmt) {
-        UINT sup1 = 0;
-        out->fmtSupported[df] = CheckDx12Format(dev, fmt, &sup1, nullptr);
-        out->fmtMask[df] = (unsigned int)sup1;
-        char lbl[24];
-        std::snprintf(lbl, sizeof(lbl), "0x%08X", (unsigned)sup1);
-        out->fmtCapsLabel[df] = lbl;
+    auto setFamFromProbe = [&](DiagFamily df, const char* fmtName) {
+        for (const auto& fr : rep.bcnFormats) {
+            if (fr.name == fmtName) {
+                out->fmtSupported[df] = fr.tex2dSample;
+                out->fmtMask[df] = fr.support1;
+                char lbl[24];
+                std::snprintf(lbl, sizeof(lbl), "0x%08X", (unsigned)fr.support1);
+                out->fmtCapsLabel[df] = lbl;
+                return;
+            }
+        }
     };
-    setFam(DIAG_BC1, DXGI_FORMAT_BC1_UNORM);
-    setFam(DIAG_BC2, DXGI_FORMAT_BC2_UNORM);
-    setFam(DIAG_BC3, DXGI_FORMAT_BC3_UNORM);
-    setFam(DIAG_BC4, DXGI_FORMAT_BC4_UNORM);
-    setFam(DIAG_BC5, DXGI_FORMAT_BC5_UNORM);
-    setFam(DIAG_BC6H, DXGI_FORMAT_BC6H_UF16);
-    setFam(DIAG_BC7, DXGI_FORMAT_BC7_UNORM);
-
-    auto rtSup = [&](DXGI_FORMAT rtf) -> bool {
-        UINT s1 = 0;
-        CheckDx12Format(dev, rtf, &s1, nullptr);
-        return (s1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) != 0;
-    };
-
-    std::string rep;
-    char hdrBuf[640];
-    std::snprintf(hdrBuf, sizeof(hdrBuf),
-        "=== %s Hardware Capability Dump ===\r\n"
-        "API        : %s\r\n"
-        "Adapter    : %s\r\n"
-        "Driver Ver : %s\r\n"
-        "Vendor/Dev : 0x%04X / 0x%04X\r\n"
-        "VRAM       : %llu MB\r\n"
-        "RT Support : R32G32B32A32F=%s | R16G16B16A16F=%s | R8G8B8A8=%s\r\n\r\n"
-        "DXGI Format    | Support1   | Flags\r\n"
-        "---------------+------------+-------------------------------\r\n",
-        VariantAppTitle(), det, out->gpuName.c_str(),
-        out->driverVersion.empty() ? "Unknown" : out->driverVersion.c_str(),
-        out->vendorId, out->deviceId, out->vramMB,
-        rtSup(DXGI_FORMAT_R32G32B32A32_FLOAT) ? "YES" : "NO",
-        rtSup(DXGI_FORMAT_R16G16B16A16_FLOAT) ? "YES" : "NO",
-        rtSup(DXGI_FORMAT_R8G8B8A8_UNORM) ? "YES" : "NO");
-    rep += hdrBuf;
-
-    struct Fmt14 { const char* name; DXGI_FORMAT fmt; };
-    const Fmt14 k14[14] = {
-        { "BC1_UNORM",  DXGI_FORMAT_BC1_UNORM },
-        { "BC1_SRGB",   DXGI_FORMAT_BC1_UNORM_SRGB },
-        { "BC2_UNORM",  DXGI_FORMAT_BC2_UNORM },
-        { "BC2_SRGB",   DXGI_FORMAT_BC2_UNORM_SRGB },
-        { "BC3_UNORM",  DXGI_FORMAT_BC3_UNORM },
-        { "BC3_SRGB",   DXGI_FORMAT_BC3_UNORM_SRGB },
-        { "BC4_UNORM",  DXGI_FORMAT_BC4_UNORM },
-        { "BC4_SNORM",  DXGI_FORMAT_BC4_SNORM },
-        { "BC5_UNORM",  DXGI_FORMAT_BC5_UNORM },
-        { "BC5_SNORM",  DXGI_FORMAT_BC5_SNORM },
-        { "BC6H_UF16",  DXGI_FORMAT_BC6H_UF16 },
-        { "BC6H_SF16",  DXGI_FORMAT_BC6H_SF16 },
-        { "BC7_UNORM",  DXGI_FORMAT_BC7_UNORM },
-        { "BC7_SRGB",   DXGI_FORMAT_BC7_UNORM_SRGB },
-    };
-    for (const auto& f : k14) {
-        UINT s1 = 0, s2 = 0;
-        bool ok = CheckDx12Format(dev, f.fmt, &s1, &s2);
-        char lineBuf[256];
-        std::snprintf(lineBuf, sizeof(lineBuf),
-            "%-14s | 0x%08X | TEX2D=%d TEX3D=%d SAMPLE=%d SUP=%d\r\n",
-            f.name, (unsigned)s1,
-            (s1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D) ? 1 : 0,
-            (s1 & D3D12_FORMAT_SUPPORT1_TEXTURE3D) ? 1 : 0,
-            (s1 & D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE) ? 1 : 0,
-            ok ? 1 : 0);
-        rep += lineBuf;
-    }
-    out->capsClipboardReport = rep;
+    setFamFromProbe(DIAG_BC1, "BC1_UNORM");
+    setFamFromProbe(DIAG_BC2, "BC2_UNORM");
+    setFamFromProbe(DIAG_BC3, "BC3_UNORM");
+    setFamFromProbe(DIAG_BC4, "BC4_UNORM");
+    setFamFromProbe(DIAG_BC5, "BC5_UNORM");
+    setFamFromProbe(DIAG_BC6H, "BC6H_UF16");
+    setFamFromProbe(DIAG_BC7, "BC7_UNORM");
     out->available = true;
-
-    dev->Release();
 }
 
 // =========================================================================
@@ -880,83 +832,24 @@ int RunVerificationDx12(const Options& opt, const char* out_path, VerifySummary*
     };
 
     ShaderDiagLog diag;
-    auto failExit = [&](const char* reason) {
-        for (const auto& dl : diag.FormatAllLines()) {
-            emitLine(dl);
-        }
-        emitLine(std::string("# error=") + reason);
-        emitLine("SUMMARY pass=0 fail=0 skipped=1 limited=0 uploads=0 exit=2");
-        HANDLE hf = CreateFileA(out_path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    auto writeOutText = [&](const char* path, const std::string& text) {
+        HANDLE hf = CreateFileA(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (hf != INVALID_HANDLE_VALUE) {
-            std::string fullText;
-            for (const auto& l : lines) fullText += l + "\r\n";
             DWORD written = 0;
-            WriteFile(hf, fullText.data(), (DWORD)fullText.size(), &written, nullptr);
+            WriteFile(hf, text.data(), (DWORD)text.size(), &written, nullptr);
             FlushFileBuffers(hf);
             CloseHandle(hf);
         }
-        if (summary_out) *summary_out = VerifySummary{ 0, 0, 1, 1, 0, 0, 2, {} };
-        return 2;
     };
 
     Dx12Loader ldr;
-    if (!ldr.Init()) {
+    bool dllOk = ldr.Init();
+    if (!dllOk) {
         diag.Record("dx12", "d3d12_load", "d3d12.dll", (uint32_t)HRESULT_FROM_WIN32(GetLastError()), "none", "d3d12.dll unavailable");
-        return failExit("d3d12_dll_missing");
     }
 
-    std::string adapterName = "Unknown D3D12 Adapter";
-    unsigned int vid = 0, did = 0;
-    unsigned long long vram = 0;
-    D3D_FEATURE_LEVEL maxFl = D3D_FEATURE_LEVEL_11_0;
-    {
-        ID3D12Device* probeDev = nullptr;
-        if (CreateDx12DeviceAndAdapter(ldr, nullptr, &probeDev, &adapterName, nullptr, &vid, &did, &vram, &maxFl)) {
-            probeDev->Release();
-        }
-    }
-
-    Dx12VerifyRuntime rt;
-    if (!rt.Init(ldr, &diag)) return failExit("d3d12_init_failed");
-
-    auto dx12RtOk = [&](DXGI_FORMAT f, ID3D12PipelineState* pso) -> bool {
-        UINT s1 = 0;
-        CheckDx12Format(rt.dev, f, &s1, nullptr);
-        return pso != nullptr && (s1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) != 0;
-    };
-    DXGI_FORMAT selectedRtFmt = DXGI_FORMAT_R32G32B32A32_FLOAT;
-    DXGI_FORMAT selectedBc6RtFmt = DXGI_FORMAT_R16G16B16A16_FLOAT;
-    if (opt.rt_pref == RT_AUTO) {
-        if (dx12RtOk(DXGI_FORMAT_R32G32B32A32_FLOAT, rt.psoF32)) {
-            selectedRtFmt = DXGI_FORMAT_R32G32B32A32_FLOAT;
-            diag.Record("dx12", "rt_probe", "R32G32B32A32_FLOAT", S_OK, "auto", "");
-        } else if (dx12RtOk(DXGI_FORMAT_R16G16B16A16_FLOAT, rt.psoF16)) {
-            selectedRtFmt = DXGI_FORMAT_R16G16B16A16_FLOAT;
-            diag.Record("dx12", "rt_probe", "R16G16B16A16_FLOAT", S_OK, "auto", "");
-        } else if (dx12RtOk(DXGI_FORMAT_R8G8B8A8_UNORM, rt.psoB8)) {
-            selectedRtFmt = DXGI_FORMAT_R8G8B8A8_UNORM;
-            diag.Record("dx12", "rt_probe", "R8G8B8A8_UNORM", S_OK, "auto", "");
-        } else {
-            diag.Record("dx12", "rt_probe", "auto", (HRESULT)E_FAIL, "auto", "no supported DX12 RT format");
-            return failExit("rt_format_unsupported");
-        }
-        selectedBc6RtFmt = dx12RtOk(DXGI_FORMAT_R16G16B16A16_FLOAT, rt.psoF16)
-            ? DXGI_FORMAT_R16G16B16A16_FLOAT : selectedRtFmt;
-    } else {
-        DXGI_FORMAT wanted = DXGI_FORMAT_R32G32B32A32_FLOAT;
-        ID3D12PipelineState* wantedPso = rt.psoF32;
-        const char* rtName = "R32G32B32A32_FLOAT";
-        if (opt.rt_pref == RT_F16) { wanted = DXGI_FORMAT_R16G16B16A16_FLOAT; wantedPso = rt.psoF16; rtName = "R16G16B16A16_FLOAT"; }
-        else if (opt.rt_pref == RT_B8) { wanted = DXGI_FORMAT_R8G8B8A8_UNORM; wantedPso = rt.psoB8; rtName = "R8G8B8A8_UNORM"; }
-        if (!dx12RtOk(wanted, wantedPso)) {
-            diag.Record("dx12", "rt_select", rtName, (HRESULT)DXGI_ERROR_UNSUPPORTED, RtPrefName(opt.rt_pref),
-                        "explicit RT format rejected (no silent fallback)");
-            return failExit("rt_format_unsupported");
-        }
-        diag.Record("dx12", "rt_select", rtName, S_OK, RtPrefName(opt.rt_pref), "");
-        selectedRtFmt = wanted;
-        selectedBc6RtFmt = wanted;
-    }
+    Dx12ProbeReport probe = ProbeDx12CapabilitiesFull(dllOk ? ldr.createDevice : nullptr);
+    writeOutText(VariantCapsFilename(API_DX12), FormatDx12CapsReport(probe, VariantAppTitle()));
 
     uint32_t contentHash = 2166136261u;
     int passCount = 0;
@@ -980,6 +873,11 @@ int RunVerificationDx12(const Options& opt, const char* out_path, VerifySummary*
 
     auto recordRow = [&](const ResultRow& r, bool requiredIfSkipped) {
         emitLine(FormatResult(r));
+        if (r.not_run) {
+            // Omitted opt-in workload (e.g. 1M heap without --dx12-heavy):
+            // recorded in RESULT for schema completeness, never triggers pass/fail/exit=2.
+            return;
+        }
         int df = mapDiagFamily(r.fmt);
         if (df >= 0 && df < DIAG_COUNT) {
             perFmt[df].total++;
@@ -1005,9 +903,87 @@ int RunVerificationDx12(const Options& opt, const char* out_path, VerifySummary*
         if (r.known_limitation || r.forced) limitedCount++;
     };
 
+    auto failExitWithSchema = [&](const char* reason) {
+        AppendDeviceUnavailableSimRows(opt, probe, recordRow);
+        for (const auto& dl : diag.FormatAllLines()) {
+            emitLine(dl);
+        }
+        emitLine(std::string("# error=") + reason);
+        emitLine(FormatSummary(passCount, failCount, skippedCount, limitedCount,
+                               totalUploads, requiredSkippedCount));
+        std::string fullText;
+        for (const auto& l : lines) fullText += l + "\r\n";
+        writeOutText(out_path, fullText);
+        int ec = ExitCode(failCount, requiredSkippedCount);
+        if (ec == 0) ec = 2;
+        if (summary_out) {
+            summary_out->pass = passCount;
+            summary_out->fail = failCount;
+            summary_out->skipped = skippedCount;
+            summary_out->required_skipped = requiredSkippedCount;
+            summary_out->limited = limitedCount;
+            summary_out->uploads = totalUploads;
+            summary_out->exit_code = ec;
+            for (int i = 0; i < DIAG_COUNT; i++) summary_out->per_format[i] = perFmt[i];
+        }
+        return ec;
+    };
+
+    if (!dllOk) return failExitWithSchema("d3d12_dll_missing");
+    if (!probe.deviceCreated) {
+        diag.Record("dx12", "create_device", "D3D_FEATURE_LEVEL_12_0", probe.fl12_0Hresult,
+                    "fl12_0", "D3D12CreateDevice failed");
+        return failExitWithSchema("device_unavailable");
+    }
+
+    std::string adapterName = probe.adapterName;
+    Dx12VerifyRuntime rt;
+    if (!rt.Init(ldr, &diag)) return failExitWithSchema("d3d12_init_failed");
+
+    auto dx12RtOk = [&](DXGI_FORMAT f, ID3D12PipelineState* pso) -> bool {
+        UINT s1 = 0;
+        CheckDx12Format(rt.dev, f, &s1, nullptr);
+        return pso != nullptr && (s1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) != 0;
+    };
+    DXGI_FORMAT selectedRtFmt = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    DXGI_FORMAT selectedBc6RtFmt = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    if (opt.sim.empty()) {
+        if (opt.rt_pref == RT_AUTO) {
+            if (dx12RtOk(DXGI_FORMAT_R32G32B32A32_FLOAT, rt.psoF32)) {
+                selectedRtFmt = DXGI_FORMAT_R32G32B32A32_FLOAT;
+                diag.Record("dx12", "rt_probe", "R32G32B32A32_FLOAT", S_OK, "auto", "");
+            } else if (dx12RtOk(DXGI_FORMAT_R16G16B16A16_FLOAT, rt.psoF16)) {
+                selectedRtFmt = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                diag.Record("dx12", "rt_probe", "R16G16B16A16_FLOAT", S_OK, "auto", "");
+            } else if (dx12RtOk(DXGI_FORMAT_R8G8B8A8_UNORM, rt.psoB8)) {
+                selectedRtFmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+                diag.Record("dx12", "rt_probe", "R8G8B8A8_UNORM", S_OK, "auto", "");
+            } else {
+                diag.Record("dx12", "rt_probe", "auto", (HRESULT)E_FAIL, "auto", "no supported DX12 RT format");
+                return failExitWithSchema("rt_format_unsupported");
+            }
+            selectedBc6RtFmt = dx12RtOk(DXGI_FORMAT_R16G16B16A16_FLOAT, rt.psoF16)
+                ? DXGI_FORMAT_R16G16B16A16_FLOAT : selectedRtFmt;
+        } else {
+            DXGI_FORMAT wanted = DXGI_FORMAT_R32G32B32A32_FLOAT;
+            ID3D12PipelineState* wantedPso = rt.psoF32;
+            const char* rtName = "R32G32B32A32_FLOAT";
+            if (opt.rt_pref == RT_F16) { wanted = DXGI_FORMAT_R16G16B16A16_FLOAT; wantedPso = rt.psoF16; rtName = "R16G16B16A16_FLOAT"; }
+            else if (opt.rt_pref == RT_B8) { wanted = DXGI_FORMAT_R8G8B8A8_UNORM; wantedPso = rt.psoB8; rtName = "R8G8B8A8_UNORM"; }
+            if (!dx12RtOk(wanted, wantedPso)) {
+                diag.Record("dx12", "rt_select", rtName, (HRESULT)DXGI_ERROR_UNSUPPORTED, RtPrefName(opt.rt_pref),
+                            "explicit RT format rejected (no silent fallback)");
+                return failExitWithSchema("rt_format_unsupported");
+            }
+            diag.Record("dx12", "rt_select", rtName, S_OK, RtPrefName(opt.rt_pref), "");
+            selectedRtFmt = wanted;
+            selectedBc6RtFmt = wanted;
+        }
+    }
+
     D3D12_HEAP_PROPERTIES defHeap = MakeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
 
-    const auto& cases = VerificationCases(opt);
+    const auto& cases = opt.sim.empty() ? VerificationCases(opt) : std::vector<VerifyCase>{};
     for (const auto& vc : cases) {
         contentHash = Dx12Fnv1aStr(contentHash, vc.name);
         ResultRow row{};
@@ -1317,7 +1293,7 @@ int RunVerificationDx12(const Options& opt, const char* out_path, VerifySummary*
         recordRow(row, false);
     }
 
-    if (!opt.quick) {
+    if (!opt.quick && opt.sim.empty()) {
         if (FormatEnabled(opt, "BC1_RGB")) {
             ResultRow r{};
             r.case_name = "BC1_RGB";
@@ -1746,9 +1722,22 @@ int RunVerificationDx12(const Options& opt, const char* out_path, VerifySummary*
         }
     }
 
+    // DX12 Real-Game Workload Simulation Suite (Phases 0-8)
+    totalUploads += RunDx12SimulationPhases(
+        rt.dev,
+        ldr.serializeRootSig,
+        ldr.compile,
+        ldr.hD3d12Mod,
+        opt,
+        probe,
+        recordRow,
+        /*runPhase0Row=*/true,
+        /*runPhases1To7=*/(!opt.quick || !opt.sim.empty()),
+        /*runPhase8Probes=*/true);
+
     char hdr[512];
     std::snprintf(hdr, sizeof(hdr),
-        "%s 1.0.0 api=dx12 arch=%s adapter=%s mode=%s rt=%s%s%s%s content=fnv1a:%08x uploads=%d",
+        "%s 1.0.0 api=dx12 arch=%s adapter=%s mode=%s rt=%s%s%s%s%s%s content=fnv1a:%08x uploads=%d",
         VariantAppTitle(),
         VariantArchTag(),
         adapterName.c_str(),
@@ -1757,6 +1746,8 @@ int RunVerificationDx12(const Options& opt, const char* out_path, VerifySummary*
         opt.legacy ? " legacy=1" : "",
         opt.force_bc ? " force_bc=1" : "",
         opt.dump_png ? " dump_png=1" : "",
+        opt.dx12_heavy ? " dx12_heavy=1" : "",
+        opt.sim.empty() ? "" : (std::string(" sim=") + opt.sim).c_str(),
         (unsigned)contentHash,
         totalUploads);
     OutputDebugStringA((std::string(hdr) + "\n").c_str());
