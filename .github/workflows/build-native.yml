@@ -54,9 +54,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/apt/archives
-          key: apt-mingw-${{ matrix.arch }}-v1-${{ runner.os }}
+          key: apt-mingw-${{ matrix.arch }}-${{ github.run_id }}
           restore-keys: |
-            apt-mingw-${{ matrix.arch }}-v1-
+            apt-mingw-${{ matrix.arch }}-
 
       - name: Install MinGW-w64 cross-compiler (${{ matrix.arch }})
         run: |
@@ -64,7 +64,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             -o Dir::Cache::archives="$HOME/.cache/apt/archives" \
+            -o APT::Sandbox::User=root \
             ${{ matrix.packages }}
+          sudo chmod -R a+rX ~/.cache/apt/archives || true
 
       - name: Compile Windows ${{ matrix.arch }} executable
         run: |
@@ -91,9 +93,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/apt/archives
-          key: apt-linux-v1-${{ runner.os }}
+          key: apt-linux-${{ github.run_id }}
           restore-keys: |
-            apt-linux-v1-
+            apt-linux-
 
       - name: Install X11 & OpenGL development headers
         run: |
@@ -101,7 +103,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             -o Dir::Cache::archives="$HOME/.cache/apt/archives" \
+            -o APT::Sandbox::User=root \
             libx11-dev libgl1-mesa-dev
+          sudo chmod -R a+rX ~/.cache/apt/archives || true
 
       - name: Compile Linux x64 binary
         run: |
