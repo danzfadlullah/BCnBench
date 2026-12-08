@@ -170,7 +170,7 @@ for name in BCnBench_x64.exe BCnBench_x32.exe BCnBench_linux_x64; do
   engines=$(jq -r '[.data.attributes.last_analysis_results
       | to_entries[]
       | select(.value.category == "malicious" or .value.category == "suspicious")
-      | "\(.key) (\(.value.category))"] | join(", ")' "$work/file.json")
+      | "\(.key): \(.value.result // "?") (\(.value.category))"] | join(", ")' "$work/file.json")
   [ -z "$engines" ] && engines="-"
   echo "| $name | $mal | $sus | $und | $engines | [report](https://www.virustotal.com/gui/file/$sha) |" >> "$REPORT"
 
@@ -180,6 +180,10 @@ for name in BCnBench_x64.exe BCnBench_x32.exe BCnBench_linux_x64; do
         | select(.value.category == "malicious" or .value.category == "suspicious")
         | (.value.result // "")] | .[]' "$work/file.json" | classify_names)
     echo "$name verdict: $file_verdict"
+    jq -r '.data.attributes.last_analysis_results
+      | to_entries[]
+      | select(.value.category == "malicious" or .value.category == "suspicious")
+      | "  flagged: \(.key) = \(.value.result // "?")"' "$work/file.json"
     if [ "$file_verdict" = "REAL" ]; then
       overall="REAL"
     elif [ "$overall" = "CLEAN" ]; then
