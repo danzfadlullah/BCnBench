@@ -84,6 +84,12 @@ struct Dx12ProbeReport {
     bool enhancedBarriersSupported = false;
     bool relaxedFormatCastingSupported = false;
 
+    // Device Generated Commands / ExecuteIndirect CommandSignature probe
+    // (vkd3d-proton 3.1 implements ExecuteIndirect via VK_EXT_device_generated_commands)
+    bool dgcProbed = false;
+    bool indirectDrawSigSupported = false;          // Basic DRAW command signature
+    bool deviceGeneratedCommandsSupported = false;  // State-changing CONSTANT+DRAW signature (DGC)
+
     // Render Target & Typed UAV Load counts
     bool rtF32 = false;
     bool rtF16 = false;
@@ -115,6 +121,7 @@ struct Dx12ProbeReport {
 // Pure ASCII formatters & offline/device_unavailable emitters (host-testable on Linux)
 std::string FeatureLevelLabel(uint32_t fl);
 std::string ShaderModelLabel(uint32_t sm);
+std::string SamplerFeedbackTierLabel(int tier);
 std::string FormatDx12CapsReport(const Dx12ProbeReport& rep, const char* appTitle);
 
 using SimRowCallback = std::function<void(const ResultRow& row, bool requiredIfSkipped)>;

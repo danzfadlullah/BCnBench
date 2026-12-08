@@ -57,6 +57,10 @@ int main() {
         rep.vrsTier = 0;
         rep.options7Queried = true;
         rep.meshShaderTier = 0;
+        rep.samplerFeedbackTier = 90;
+        rep.dgcProbed = true;
+        rep.indirectDrawSigSupported = false;
+        rep.deviceGeneratedCommandsSupported = false;
 
         std::string caps = bcn::FormatDx12CapsReport(rep, "BCn Bench x64");
         AssertAsciiOnly(caps);
@@ -80,6 +84,30 @@ int main() {
         assert(caps.find("SM_6_0") != std::string::npos);
         assert(caps.find("SM_6_7") != std::string::npos);
         assert(caps.find("MeshShaderTier") != std::string::npos);
+        // BUG-4: SamplerFeedbackTier enum decoded cleanly
+        assert(bcn::SamplerFeedbackTierLabel(0) == "NOT_SUPPORTED");
+        assert(bcn::SamplerFeedbackTierLabel(90) == "TIER_0_9");
+        assert(bcn::SamplerFeedbackTierLabel(100) == "TIER_1_0");
+        assert(bcn::SamplerFeedbackTierLabel(77) == "UNKNOWN(77)");
+        assert(caps.find("TIER_0_9 (90)") != std::string::npos);
+        // BUG-2: DeviceGeneratedCommands Phase 8 caps row
+        assert(caps.find("DeviceGeneratedCommands") != std::string::npos);
+        assert(caps.find("NOT_SUPPORTED (DrawSig=NO MdiSig=NO)") != std::string::npos);
+
+        // Verify TIER_1_0 and DRAW_ONLY / SUPPORTED DGC variants
+        rep.samplerFeedbackTier = 100;
+        rep.indirectDrawSigSupported = true;
+        std::string capsDrawOnly = bcn::FormatDx12CapsReport(rep, "BCn Bench x64");
+        AssertAsciiOnly(capsDrawOnly);
+        assert(capsDrawOnly.find("TIER_1_0 (100)") != std::string::npos);
+        assert(capsDrawOnly.find("DRAW_ONLY (DrawSig=YES MdiSig=NO)") != std::string::npos);
+
+        rep.samplerFeedbackTier = 0;
+        rep.deviceGeneratedCommandsSupported = true;
+        std::string capsFullDgc = bcn::FormatDx12CapsReport(rep, "BCn Bench x64");
+        AssertAsciiOnly(capsFullDgc);
+        assert(capsFullDgc.find("NOT_SUPPORTED (0)") != std::string::npos);
+        assert(capsFullDgc.find("SUPPORTED (DrawSig=YES MdiSig=YES)") != std::string::npos);
     }
 
     // 3. Validate partial Caps + full Phases 0-8 RESULT schema on device_unavailable
@@ -115,17 +143,18 @@ int main() {
 
         assert(notRunCount == 1);      // 1M rung emitted as not_run=1 without --dx12-heavy
         assert(reqSkipped > 10);       // Phases 0..7 skipped as required
-        assert(optSkipped == 5);       // Phase 5 typed_uav sweep + Phase 8 4 probes = 5 optional
+        assert(optSkipped == 6);       // Phase 5 typed_uav sweep + Phase 8 5 probes = 6 optional
         assert(bcn::ExitCode(0, reqSkipped) == 2);
 
-        bool sawPhase0 = false, saw1MNotRun = false, sawPhase7 = false, sawPhase8 = false;
+        bool sawPhase0 = false, saw1MNotRun = false, sawPhase7 = false, sawPhase8 = false, sawPhase8Dgc = false;
         for (const auto& l : lines) {
             if (l.find("case=sim_phase0_device ") != std::string::npos && l.find("skipped=1 reason=device_unavailable") != std::string::npos) sawPhase0 = true;
             if (l.find("case=sim_phase1_heap_1m ") != std::string::npos && l.find("not_run=1") != std::string::npos) saw1MNotRun = true;
             if (l.find("case=sim_phase7_BC7_UNORM ") != std::string::npos && l.find("skipped=1 reason=device_unavailable") != std::string::npos) sawPhase7 = true;
             if (l.find("case=sim_phase8_mesh_shader ") != std::string::npos && l.find("skipped=1 reason=device_unavailable") != std::string::npos) sawPhase8 = true;
+            if (l.find("case=sim_phase8_device_generated_commands ") != std::string::npos && l.find("skipped=1 reason=device_unavailable") != std::string::npos) sawPhase8Dgc = true;
         }
-        assert(sawPhase0 && saw1MNotRun && sawPhase7 && sawPhase8);
+        assert(sawPhase0 && saw1MNotRun && sawPhase7 && sawPhase8 && sawPhase8Dgc);
     }
 
     // 4. Validate --sim= x --formats= intersection filtering

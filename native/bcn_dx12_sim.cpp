@@ -53,6 +53,19 @@ std::string ShaderModelLabel(uint32_t sm) {
     }
 }
 
+std::string SamplerFeedbackTierLabel(int tier) {
+    switch (tier) {
+        case 0:   return "NOT_SUPPORTED";
+        case 90:  return "TIER_0_9";
+        case 100: return "TIER_1_0";
+        default: {
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "UNKNOWN(%d)", tier);
+            return buf;
+        }
+    }
+}
+
 std::string FormatDx12CapsReport(const Dx12ProbeReport& rep, const char* appTitle) {
     std::string out;
     char hdr[768];
@@ -196,7 +209,12 @@ std::string FormatDx12CapsReport(const Dx12ProbeReport& rep, const char* appTitl
         char b[64];
         std::snprintf(b, sizeof(b), "%s (%d)", rep.meshShaderTier >= 10 ? "TIER_1" : "NOT_SUPPORTED", rep.meshShaderTier);
         addLine("MeshShaderTier", b, "VK_EXT_mesh_shader");
-        std::snprintf(b, sizeof(b), "%s (%d)", rep.samplerFeedbackTier > 0 ? "SUPPORTED" : "NOT_SUPPORTED", rep.samplerFeedbackTier);
+        std::string sfLabel = SamplerFeedbackTierLabel(rep.samplerFeedbackTier);
+        if (rep.samplerFeedbackTier == 0 || rep.samplerFeedbackTier == 90 || rep.samplerFeedbackTier == 100) {
+            std::snprintf(b, sizeof(b), "%s (%d)", sfLabel.c_str(), rep.samplerFeedbackTier);
+        } else {
+            std::snprintf(b, sizeof(b), "%s", sfLabel.c_str());
+        }
         addLine("SamplerFeedbackTier", b, "VK_EXT_descriptor_buffer / sampler feedback");
     } else {
         addLine("MeshShaderTier", "unsupported", "D3D12_FEATURE_D3D12_OPTIONS7 failed");
@@ -216,6 +234,22 @@ std::string FormatDx12CapsReport(const Dx12ProbeReport& rep, const char* appTitl
         addLine("RaytracingTier", b, "VK_KHR_acceleration_structure + VK_KHR_ray_tracing_pipeline");
     } else {
         addLine("RaytracingTier", "unsupported", "D3D12_FEATURE_D3D12_OPTIONS5 failed");
+    }
+    if (rep.dgcProbed) {
+        const char* status = "NOT_SUPPORTED";
+        if (rep.deviceGeneratedCommandsSupported && rep.indirectDrawSigSupported) {
+            status = "SUPPORTED";
+        } else if (rep.indirectDrawSigSupported) {
+            status = "DRAW_ONLY";
+        }
+        char b[96];
+        std::snprintf(b, sizeof(b), "%s (DrawSig=%s MdiSig=%s)",
+                      status,
+                      rep.indirectDrawSigSupported ? "YES" : "NO",
+                      rep.deviceGeneratedCommandsSupported ? "YES" : "NO");
+        addLine("DeviceGeneratedCommands", b, "VK_EXT_device_generated_commands (Phase 4 ExecuteIndirect)");
+    } else {
+        addLine("DeviceGeneratedCommands", "unsupported", "VK_EXT_device_generated_commands (probe not run)");
     }
 
     out += "\r\nDXGI Format    | Support1   | Flags\r\n"
@@ -317,6 +351,7 @@ void AppendDeviceUnavailableSimRows(const Options& opt,
     emitSkip(8, "sim_phase8_vrs", "VRS_TIERS", "VariableShadingRate", 1, 1, "probe", false, "");
     emitSkip(8, "sim_phase8_sampler_feedback", "SAMPLER_FEEDBACK", "SamplerFeedbackTier", 1, 1, "probe", false, "");
     emitSkip(8, "sim_phase8_raytracing", "RAYTRACING_TIER", "RaytracingTier", 1, 1, "probe", false, "");
+    emitSkip(8, "sim_phase8_device_generated_commands", "DEVICE_GEN_CMDS", "ExecuteIndirectSig", 1, 1, "probe", false, "");
 }
 
 // =========================================================================
@@ -726,16 +761,47 @@ struct SimCtx {
     }
 };
 
+// Compact, strictly 7-bit ASCII, whitespace-free note sanitizer for D3DCompile error blobs
+static std::string SanitizeCompileErr(ID3DBlob* err, size_t maxLen = 120) {
+    if (!err || !err->GetBufferPointer() || err->GetBufferSize() == 0) return "";
+    const char* raw = static_cast<const char*>(err->GetBufferPointer());
+    size_t len = err->GetBufferSize();
+    std::string out;
+    out.reserve(std::min(len, maxLen));
+    bool prevSep = false;
+    for (size_t i = 0; i < len && out.size() < maxLen; i++) {
+        unsigned char c = static_cast<unsigned char>(raw[i]);
+        if (c == '\0') break;
+        if (c == '\r' || c == '\n' || c == '\t' || c == ' ') {
+            if (!out.empty() && !prevSep) {
+                out.push_back('_');
+                prevSep = true;
+            }
+        } else if (c >= 0x21 && c <= 0x7E) {
+            out.push_back(static_cast<char>(c));
+            prevSep = false;
+        }
+    }
+    while (!out.empty() && out.back() == '_') out.pop_back();
+    return out;
+}
+
+// SM 5.0 (vs_5_0 / ps_5_0) shared draw shader for Phase 2 & Phase 4.
+// Note: in ps_5_0, UAVs share output register namespace with SV_TARGET0 (slot 0),
+// so outUav MUST bind to register(u1) to avoid FXC/vkd3d-shader error X4509.
+// Note: CBBig packs 61 32-bit root constants as uint4[15] + uint (244 bytes exact)
+// because HLSL scalar cbuffer arrays pad each element to a 16-byte register boundary.
 static const char* kSimDrawHlsl = R"(
 cbuffer CB0 : register(b0) {
     float4 cbTint;
     uint4 cbParams;
 };
 cbuffer CBBig : register(b1) {
-    uint cbVals[61];
+    uint4 cbVec[15];
+    uint cbTail;
 };
 Texture2D<float4> tex0 : register(t0);
-RWStructuredBuffer<uint> outUav : register(u0);
+RWStructuredBuffer<uint> outUav : register(u1);
 SamplerState samp0 : register(s0);
 
 struct VSOut {
@@ -752,16 +818,19 @@ VSOut VSMain(uint vid : SV_VertexID) {
     return o;
 }
 
-float4 PSMainTables(VSOut input) : SV_TARGET {
+float4 PSMainTables(VSOut input) : SV_TARGET0 {
     float4 t = tex0.SampleLevel(samp0, saturate(input.uv), 0);
-    uint sum = 0;
-    for (uint i = 0; i < 61; i++) sum += cbVals[i];
+    uint sum = cbTail;
+    for (uint i = 0; i < 15; i++) {
+        uint4 v = cbVec[i];
+        sum += v.x + v.y + v.z + v.w;
+    }
     if (cbParams.x == 1) outUav[0] = sum ^ 0x42A1u;
     float bias = (sum == cbParams.y) ? 0.1f : -1.0f;
     return float4(saturate(t.rgb * cbTint.rgb + bias), 1.0f);
 }
 
-float4 PSMainSolid(VSOut input) : SV_TARGET {
+float4 PSMainSolid(VSOut input) : SV_TARGET0 {
     outUav[0] = cbParams.x + (uint)(input.uv.x * 0.0f);
     return cbTint;
 }
@@ -1095,6 +1164,54 @@ Dx12ProbeReport ProbeDx12CapabilitiesFull(PFN_D3D12CreateDeviceFn createDeviceFn
                              (fs.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE);
         }
         rep.bcnFormats.push_back(std::move(fr));
+    }
+
+    // Probe ExecuteIndirect / Device Generated Commands (VK_EXT_device_generated_commands)
+    // so GUI Caps and Phase 8 explain why Phase 4 indirect tests skip when unsupported.
+    {
+        rep.dgcProbed = true;
+        D3D12_INDIRECT_ARGUMENT_DESC argDraw{};
+        argDraw.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
+        D3D12_COMMAND_SIGNATURE_DESC csDrawDesc{ sizeof(D3D12_DRAW_ARGUMENTS), 1, &argDraw, 0 };
+        ID3D12CommandSignature* sigDraw = nullptr;
+        if (SUCCEEDED(dev->CreateCommandSignature(&csDrawDesc, nullptr,
+                __uuidof(ID3D12CommandSignature), (void**)&sigDraw)) && sigDraw) {
+            rep.indirectDrawSigSupported = true;
+            sigDraw->Release();
+        }
+
+        HMODULE hD3d = GetModuleHandleA("d3d12.dll");
+        auto serFn = hD3d ? reinterpret_cast<PFN_D3D12SerializeRootSignatureFn>(
+            GetProcAddress(hD3d, "D3D12SerializeRootSignature")) : nullptr;
+        if (serFn) {
+            D3D12_ROOT_PARAMETER rp{};
+            rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+            rp.Constants = { 0, 0, 8 };
+            D3D12_ROOT_SIGNATURE_DESC rsd{ 1, &rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+            ID3DBlob* rsBlob = nullptr;
+            ID3D12RootSignature* rs = nullptr;
+            if (SUCCEEDED(serFn(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, nullptr)) && rsBlob) {
+                if (SUCCEEDED(dev->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(),
+                        __uuidof(ID3D12RootSignature), (void**)&rs)) && rs) {
+                    struct ProbeMdiCmd { UINT paramVal; D3D12_DRAW_ARGUMENTS draw; };
+                    D3D12_INDIRECT_ARGUMENT_DESC argMdi[2]{};
+                    argMdi[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
+                    argMdi[0].Constant.RootParameterIndex = 0;
+                    argMdi[0].Constant.DestOffsetIn32BitValues = 4;
+                    argMdi[0].Constant.Num32BitValuesToSet = 1;
+                    argMdi[1].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
+                    D3D12_COMMAND_SIGNATURE_DESC csMdiDesc{ sizeof(ProbeMdiCmd), 2, argMdi, 0 };
+                    ID3D12CommandSignature* sigMdi = nullptr;
+                    if (SUCCEEDED(dev->CreateCommandSignature(&csMdiDesc, rs,
+                            __uuidof(ID3D12CommandSignature), (void**)&sigMdi)) && sigMdi) {
+                        rep.deviceGeneratedCommandsSupported = true;
+                        sigMdi->Release();
+                    }
+                    rs->Release();
+                }
+                rsBlob->Release();
+            }
+        }
     }
 
     if (outDevice) *outDevice = dev;
@@ -1480,17 +1597,29 @@ int RunDx12SimulationPhases(ID3D12Device* dev,
             rInl.skipped = true; rInl.reason = "d3dcompiler_unavailable"; recordRow(rInl, true);
         } else {
             ID3DBlob* vs = nullptr; ID3DBlob* psT = nullptr; ID3DBlob* psS = nullptr; ID3DBlob* err = nullptr;
-            compileFn(kSimDrawHlsl, std::strlen(kSimDrawHlsl), nullptr, nullptr, nullptr, "VSMain", "vs_5_0", 0, 0, &vs, &err);
+            std::string errNote;
+            HRESULT hrVs = compileFn(kSimDrawHlsl, std::strlen(kSimDrawHlsl), nullptr, nullptr, nullptr, "VSMain", "vs_5_0", 0, 0, &vs, &err);
+            if (FAILED(hrVs) || !vs) {
+                errNote = "vs:" + SanitizeCompileErr(err);
+            }
             if (err) { err->Release(); err = nullptr; }
-            compileFn(kSimDrawHlsl, std::strlen(kSimDrawHlsl), nullptr, nullptr, nullptr, "PSMainTables", "ps_5_0", 0, 0, &psT, &err);
+            HRESULT hrPsT = compileFn(kSimDrawHlsl, std::strlen(kSimDrawHlsl), nullptr, nullptr, nullptr, "PSMainTables", "ps_5_0", 0, 0, &psT, &err);
+            if ((FAILED(hrPsT) || !psT) && errNote.empty()) {
+                errNote = "psT:" + SanitizeCompileErr(err);
+            }
             if (err) { err->Release(); err = nullptr; }
-            compileFn(kSimDrawHlsl, std::strlen(kSimDrawHlsl), nullptr, nullptr, nullptr, "PSMainSolid", "ps_5_0", 0, 0, &psS, &err);
+            HRESULT hrPsS = compileFn(kSimDrawHlsl, std::strlen(kSimDrawHlsl), nullptr, nullptr, nullptr, "PSMainSolid", "ps_5_0", 0, 0, &psS, &err);
+            if ((FAILED(hrPsS) || !psS) && errNote.empty()) {
+                errNote = "psS:" + SanitizeCompileErr(err);
+            }
             if (err) { err->Release(); err = nullptr; }
 
             if (!vs || !psT || !psS) {
                 if (vs) vs->Release();
                 if (psT) psT->Release();
                 if (psS) psS->Release();
+                rTbl.note = errNote;
+                rInl.note = errNote;
                 rTbl.reason = "compile_failed"; rTbl.max_delta = 1.0f; recordRow(rTbl, false);
                 rInl.reason = "compile_failed"; rInl.max_delta = 1.0f; recordRow(rInl, false);
             } else {
@@ -1498,7 +1627,7 @@ int RunDx12SimulationPhases(ID3D12Device* dev,
                 double t0 = SimNowMs();
                 D3D12_DESCRIPTOR_RANGE rCbv{ D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 1, 0, 0, 0 };
                 D3D12_DESCRIPTOR_RANGE rSrv{ D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0 };
-                D3D12_DESCRIPTOR_RANGE rUav{ D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 0 };
+                D3D12_DESCRIPTOR_RANGE rUav{ D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 1, 0, 0 }; // u1 (avoids ps_5_0 SV_TARGET0 clash)
                 D3D12_ROOT_PARAMETER rpA[4]{};
                 rpA[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
                 rpA[0].DescriptorTable = { 1, &rCbv };
@@ -1635,9 +1764,11 @@ int RunDx12SimulationPhases(ID3D12Device* dev,
                     } else {
                         uint8_t pix[4]{};
                         void* p = nullptr;
-                        if (SUCCEEDED(rbRt->Map(0, nullptr, &p)) && p) {
+                        D3D12_RANGE readRng{ 0, (SIZE_T)std::max<UINT64>(rtRbBytes, 256) };
+                        D3D12_RANGE emptyRng{ 0, 0 };
+                        if (SUCCEEDED(rbRt->Map(0, &readRng, &p)) && p) {
                             std::memcpy(pix, static_cast<uint8_t*>(p) + fpRt.Offset, 4);
-                            rbRt->Unmap(0, nullptr);
+                            rbRt->Unmap(0, &emptyRng);
                         }
                         uint32_t uavOut[16]{};
                         std::string uErr;
@@ -1669,7 +1800,7 @@ int RunDx12SimulationPhases(ID3D12Device* dev,
                 rpB[1].Descriptor = { 0, 0 };
                 rpB[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
                 rpB[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
-                rpB[2].Descriptor = { 0, 0 };
+                rpB[2].Descriptor = { 1, 0 }; // u1 (avoids ps_5_0 SV_TARGET0 clash)
                 rpB[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
                 D3D12_ROOT_SIGNATURE_DESC rsdB{ 3, rpB, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
@@ -1705,7 +1836,7 @@ int RunDx12SimulationPhases(ID3D12Device* dev,
                     ctx.directCl->SetGraphicsRootSignature(rsB);
                     ctx.directCl->SetPipelineState(psoB);
                     ctx.directCl->SetGraphicsRootConstantBufferView(0, cbRes->GetGPUVirtualAddress());
-                    ctx.directCl->SetGraphicsRootShaderResourceView(1, uavRes->GetGPUVirtualAddress());
+                    ctx.directCl->SetGraphicsRootShaderResourceView(1, cbRes->GetGPUVirtualAddress());
                     ctx.directCl->SetGraphicsRootUnorderedAccessView(2, uavRes->GetGPUVirtualAddress());
                     ctx.directCl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                     ctx.directCl->DrawInstanced(3, 1, 0, 0);
@@ -1720,9 +1851,11 @@ int RunDx12SimulationPhases(ID3D12Device* dev,
                     } else {
                         uint8_t pix[4]{};
                         void* p = nullptr;
-                        if (SUCCEEDED(rbRt->Map(0, nullptr, &p)) && p) {
+                        D3D12_RANGE readRng{ 0, (SIZE_T)std::max<UINT64>(rtRbBytes, 256) };
+                        D3D12_RANGE emptyRng{ 0, 0 };
+                        if (SUCCEEDED(rbRt->Map(0, &readRng, &p)) && p) {
                             std::memcpy(pix, static_cast<uint8_t*>(p) + fpRt.Offset, 4);
-                            rbRt->Unmap(0, nullptr);
+                            rbRt->Unmap(0, &emptyRng);
                         }
                         uint32_t uavOut[16]{};
                         std::string uErr;
@@ -1982,17 +2115,22 @@ int RunDx12SimulationPhases(ID3D12Device* dev,
         ResultRow rPrd = makeSimRow("sim_phase4_indirect_predicated", "EXECUTE_INDIRECT_PRED", "CountBuffer+Predication", 64, 64, "indirect");
         ResultRow rMdi = makeSimRow("sim_phase4_indirect_multidraw", "MULTI_DRAW_INDIRECT", "MultiCommandSig", 64, 64, "indirect");
 
-        ID3DBlob* vs = nullptr; ID3DBlob* ps = nullptr;
+        ID3DBlob* vs = nullptr; ID3DBlob* ps = nullptr; ID3DBlob* err = nullptr;
+        std::string compErr;
         if (compileFn) {
-            compileFn(kSimDrawHlsl, std::strlen(kSimDrawHlsl), nullptr, nullptr, nullptr, "VSMain", "vs_5_0", 0, 0, &vs, nullptr);
-            compileFn(kSimDrawHlsl, std::strlen(kSimDrawHlsl), nullptr, nullptr, nullptr, "PSMainSolid", "ps_5_0", 0, 0, &ps, nullptr);
+            HRESULT hrVs = compileFn(kSimDrawHlsl, std::strlen(kSimDrawHlsl), nullptr, nullptr, nullptr, "VSMain", "vs_5_0", 0, 0, &vs, &err);
+            if (FAILED(hrVs) || !vs) compErr = "vs:" + SanitizeCompileErr(err);
+            if (err) { err->Release(); err = nullptr; }
+            HRESULT hrPs = compileFn(kSimDrawHlsl, std::strlen(kSimDrawHlsl), nullptr, nullptr, nullptr, "PSMainSolid", "ps_5_0", 0, 0, &ps, &err);
+            if ((FAILED(hrPs) || !ps) && compErr.empty()) compErr = "ps:" + SanitizeCompileErr(err);
+            if (err) { err->Release(); err = nullptr; }
         }
-        // Root sig: [0]=8 Root Constants (b0), [1]=Root UAV (u0)
+        // Root sig: [0]=8 Root Constants (b0), [1]=Root UAV (u1, avoids ps_5_0 SV_TARGET0 clash)
         D3D12_ROOT_PARAMETER rp[2]{};
         rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
         rp[0].Constants = { 0, 0, 8 };
         rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
-        rp[1].Descriptor = { 0, 0 };
+        rp[1].Descriptor = { 1, 0 };
         D3D12_ROOT_SIGNATURE_DESC rsd{ 2, rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
         ID3DBlob* rsB = nullptr; ID3D12RootSignature* rs = nullptr;
         if (SUCCEEDED(serializeRsFn(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rsB, nullptr)) && rsB) {
@@ -2006,7 +2144,7 @@ int RunDx12SimulationPhases(ID3D12Device* dev,
         argDraw.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
         D3D12_COMMAND_SIGNATURE_DESC csDrawDesc{ sizeof(D3D12_DRAW_ARGUMENTS), 1, &argDraw, 0 };
         ID3D12CommandSignature* sigDraw = nullptr;
-        dev->CreateCommandSignature(&csDrawDesc, nullptr, __uuidof(ID3D12CommandSignature), (void**)&sigDraw);
+        HRESULT hrSigDraw = dev->CreateCommandSignature(&csDrawDesc, nullptr, __uuidof(ID3D12CommandSignature), (void**)&sigDraw);
 
         // Command Signature 2: 1 Root Constant + DrawInstanced (Multi-Draw Indirect)
         struct MdiCmd { UINT paramVal; D3D12_DRAW_ARGUMENTS draw; };
@@ -2018,7 +2156,10 @@ int RunDx12SimulationPhases(ID3D12Device* dev,
         argMdi[1].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
         D3D12_COMMAND_SIGNATURE_DESC csMdiDesc{ sizeof(MdiCmd), 2, argMdi, 0 };
         ID3D12CommandSignature* sigMdi = nullptr;
-        if (rs) dev->CreateCommandSignature(&csMdiDesc, rs, __uuidof(ID3D12CommandSignature), (void**)&sigMdi);
+        HRESULT hrSigMdi = E_FAIL;
+        if (rs) {
+            hrSigMdi = dev->CreateCommandSignature(&csMdiDesc, rs, __uuidof(ID3D12CommandSignature), (void**)&sigMdi);
+        }
 
         ID3D12PipelineState* pso = nullptr;
         if (rs && vs && ps) {
@@ -2046,10 +2187,33 @@ int RunDx12SimulationPhases(ID3D12Device* dev,
                                      __uuidof(ID3D12Resource), (void**)&rtTex);
         ID3D12Resource* uavBuf = ctx.CreateDefaultBuffer(256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
 
-        if (!vs || !ps || !rs || !sigDraw || !sigMdi || !pso || !hRtv || !rtTex || !uavBuf) {
+        auto emitDgcSkip = [&](ResultRow& r, HRESULT hr) {
+            char nb[48];
+            std::snprintf(nb, sizeof(nb), "hr=0x%08X", (unsigned)hr);
+            r.skipped = true;
+            r.reason = "device_generated_commands_unsupported";
+            r.note = nb;
+            // Informational skip (same class as Phase 8): do NOT count in required_skipped
+            recordRow(r, false);
+        };
+
+        if (!compileFn) {
+            rBas.skipped = true; rBas.reason = "d3dcompiler_unavailable"; recordRow(rBas, true);
+            rPrd.skipped = true; rPrd.reason = "d3dcompiler_unavailable"; recordRow(rPrd, true);
+            rMdi.skipped = true; rMdi.reason = "d3dcompiler_unavailable"; recordRow(rMdi, true);
+        } else if (!vs || !ps) {
+            rBas.reason = "compile_failed"; rBas.note = compErr; rBas.max_delta = 1.0f; recordRow(rBas, false);
+            rPrd.reason = "compile_failed"; rPrd.note = compErr; rPrd.max_delta = 1.0f; recordRow(rPrd, false);
+            rMdi.reason = "compile_failed"; rMdi.note = compErr; rMdi.max_delta = 1.0f; recordRow(rMdi, false);
+        } else if (!rs || !pso || !hRtv || !rtTex || !uavBuf) {
             rBas.reason = "indirect_setup_failed"; rBas.max_delta = 1.0f; recordRow(rBas, false);
             rPrd.reason = "indirect_setup_failed"; rPrd.max_delta = 1.0f; recordRow(rPrd, false);
             rMdi.reason = "indirect_setup_failed"; rMdi.max_delta = 1.0f; recordRow(rMdi, false);
+        } else if (!sigDraw && !sigMdi) {
+            // Neither command signature supported (e.g. vkd3d-proton without VK_EXT_device_generated_commands)
+            emitDgcSkip(rBas, hrSigDraw);
+            emitDgcSkip(rPrd, hrSigDraw);
+            emitDgcSkip(rMdi, hrSigMdi);
         } else {
             D3D12_CPU_DESCRIPTOR_HANDLE rtvH = hRtv->GetCPUDescriptorHandleForHeapStart();
             dev->CreateRenderTargetView(rtTex, nullptr, rtvH);
@@ -2075,92 +2239,114 @@ int RunDx12SimulationPhases(ID3D12Device* dev,
             ID3D12Resource* prdDef = ctx.CreateDefaultBuffer(256, D3D12_RESOURCE_FLAG_NONE);
             ID3D12Resource* mdiDef = ctx.CreateDefaultBuffer(256, D3D12_RESOURCE_FLAG_NONE);
 
-            auto copyAllArgs = [&]() {
-                ctx.BeginDirect();
-                SimBarrier(ctx.directCl, argDef, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
-                SimBarrier(ctx.directCl, cntDef, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
-                SimBarrier(ctx.directCl, prdDef, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
-                SimBarrier(ctx.directCl, mdiDef, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
-                ctx.directCl->CopyBufferRegion(argDef, 0, argUp, 0, sizeof(drawArgs));
-                ctx.directCl->CopyBufferRegion(cntDef, 0, cntUp, 0, sizeof(cntVal));
-                ctx.directCl->CopyBufferRegion(prdDef, 0, prdUp, 0, sizeof(predVals));
-                ctx.directCl->CopyBufferRegion(mdiDef, 0, mdiUp, 0, sizeof(mdiCmds));
-                SimBarrier(ctx.directCl, argDef, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
-                SimBarrier(ctx.directCl, cntDef, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
-                SimBarrier(ctx.directCl, prdDef, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PREDICATION);
-                SimBarrier(ctx.directCl, mdiDef, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
-                ctx.FlushDirect("phase4_upload");
-            };
-            copyAllArgs();
-
-            auto runIndirectSub = [&](ResultRow& r, UINT maxCmd, ID3D12CommandSignature* sig, ID3D12Resource* argBuf,
-                                      ID3D12Resource* countBuf, bool usePred, UINT64 predOffset,
-                                      uint32_t markerConst, uint32_t expectedOut) -> bool {
-                ctx.BeginDirect();
-                SimBarrier(ctx.directCl, uavBuf, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
-                ctx.directCl->CopyBufferRegion(uavBuf, 0, zUp, 0, sizeof(zeros));
-                SimBarrier(ctx.directCl, uavBuf, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-
-                D3D12_VIEWPORT vp{ 0, 0, 64, 64, 0, 1 };
-                D3D12_RECT sc{ 0, 0, 64, 64 };
-                ctx.directCl->RSSetViewports(1, &vp);
-                ctx.directCl->RSSetScissorRects(1, &sc);
-                ctx.directCl->OMSetRenderTargets(1, &rtvH, FALSE, nullptr);
-                ctx.directCl->SetGraphicsRootSignature(rs);
-                ctx.directCl->SetPipelineState(pso);
-                uint32_t rc[8]{ 0, 0, 0, 0x3F800000u, markerConst, 0, 0, 0 };
-                ctx.directCl->SetGraphicsRoot32BitConstants(0, 8, rc, 0);
-                ctx.directCl->SetGraphicsRootUnorderedAccessView(1, uavBuf->GetGPUVirtualAddress());
-                ctx.directCl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                if (usePred) ctx.directCl->SetPredication(prdDef, predOffset, D3D12_PREDICATION_OP_EQUAL_ZERO);
-                ctx.directCl->ExecuteIndirect(sig, maxCmd, argBuf, 0, countBuf, 0);
-                if (usePred) ctx.directCl->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
-                SimBarrier(ctx.directCl, uavBuf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
-                SimWaitResult wr = ctx.FlushDirect("phase4_direct");
-                if (!wr.ok) { r.reason = wr.errReason; r.max_delta = 1.0f; return false; }
-
-                uint32_t rb[16]{}; std::string errS;
-                if (!ctx.ReadbackBytes(uavBuf, sizeof(rb), rb, D3D12_RESOURCE_STATE_COMMON, "phase4_direct", &errS)) {
-                    r.reason = errS; r.max_delta = 1.0f; return false;
+            if (!argUp || !cntUp || !prdUp || !zUp || !mdiUp || !argDef || !cntDef || !prdDef || !mdiDef) {
+                if (!sigDraw) { emitDgcSkip(rBas, hrSigDraw); emitDgcSkip(rPrd, hrSigDraw); }
+                else {
+                    rBas.reason = "indirect_setup_failed"; rBas.max_delta = 1.0f; recordRow(rBas, false);
+                    rPrd.reason = "indirect_setup_failed"; rPrd.max_delta = 1.0f; recordRow(rPrd, false);
                 }
-                if (rb[0] != expectedOut) {
-                    char nb[96];
-                    std::snprintf(nb, sizeof(nb), "got=0x%X,exp=0x%X", rb[0], expectedOut);
-                    r.note = nb;
-                    r.reason = "indirect_value_mismatch"; r.max_delta = 1.0f;
-                    return false;
+                if (!sigMdi) { emitDgcSkip(rMdi, hrSigMdi); }
+                else {
+                    rMdi.reason = "indirect_setup_failed"; rMdi.max_delta = 1.0f; recordRow(rMdi, false);
                 }
-                return true;
-            };
+            } else {
+                auto copyAllArgs = [&]() {
+                    ctx.BeginDirect();
+                    SimBarrier(ctx.directCl, argDef, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+                    SimBarrier(ctx.directCl, cntDef, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+                    SimBarrier(ctx.directCl, prdDef, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+                    SimBarrier(ctx.directCl, mdiDef, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+                    ctx.directCl->CopyBufferRegion(argDef, 0, argUp, 0, sizeof(drawArgs));
+                    ctx.directCl->CopyBufferRegion(cntDef, 0, cntUp, 0, sizeof(cntVal));
+                    ctx.directCl->CopyBufferRegion(prdDef, 0, prdUp, 0, sizeof(predVals));
+                    ctx.directCl->CopyBufferRegion(mdiDef, 0, mdiUp, 0, sizeof(mdiCmds));
+                    SimBarrier(ctx.directCl, argDef, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+                    SimBarrier(ctx.directCl, cntDef, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+                    SimBarrier(ctx.directCl, prdDef, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PREDICATION);
+                    SimBarrier(ctx.directCl, mdiDef, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+                    ctx.FlushDirect("phase4_upload");
+                };
+                copyAllArgs();
 
-            // 4a: Basic ExecuteIndirect
-            double t0 = SimNowMs();
-            if (runIndirectSub(rBas, 1u, sigDraw, argDef, nullptr, false, 0ull, 0x777u, 0x777u)) {
-                rBas.raw_min = 1.0f; rBas.raw_max = 1.0f; rBas.note = "marker=0x777";
+                auto runIndirectSub = [&](ResultRow& r, UINT maxCmd, ID3D12CommandSignature* sig, ID3D12Resource* argBuf,
+                                          ID3D12Resource* countBuf, bool usePred, UINT64 predOffset,
+                                          uint32_t markerConst, uint32_t expectedOut) -> bool {
+                    ctx.BeginDirect();
+                    SimBarrier(ctx.directCl, uavBuf, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+                    ctx.directCl->CopyBufferRegion(uavBuf, 0, zUp, 0, sizeof(zeros));
+                    SimBarrier(ctx.directCl, uavBuf, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+                    D3D12_VIEWPORT vp{ 0, 0, 64, 64, 0, 1 };
+                    D3D12_RECT sc{ 0, 0, 64, 64 };
+                    ctx.directCl->RSSetViewports(1, &vp);
+                    ctx.directCl->RSSetScissorRects(1, &sc);
+                    ctx.directCl->OMSetRenderTargets(1, &rtvH, FALSE, nullptr);
+                    ctx.directCl->SetGraphicsRootSignature(rs);
+                    ctx.directCl->SetPipelineState(pso);
+                    uint32_t rc[8]{ 0, 0, 0, 0x3F800000u, markerConst, 0, 0, 0 };
+                    ctx.directCl->SetGraphicsRoot32BitConstants(0, 8, rc, 0);
+                    ctx.directCl->SetGraphicsRootUnorderedAccessView(1, uavBuf->GetGPUVirtualAddress());
+                    ctx.directCl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    if (usePred) ctx.directCl->SetPredication(prdDef, predOffset, D3D12_PREDICATION_OP_EQUAL_ZERO);
+                    ctx.directCl->ExecuteIndirect(sig, maxCmd, argBuf, 0, countBuf, 0);
+                    if (usePred) ctx.directCl->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+                    SimBarrier(ctx.directCl, uavBuf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+                    SimWaitResult wr = ctx.FlushDirect("phase4_direct");
+                    if (!wr.ok) { r.reason = wr.errReason; r.max_delta = 1.0f; return false; }
+
+                    uint32_t rb[16]{}; std::string errS;
+                    if (!ctx.ReadbackBytes(uavBuf, sizeof(rb), rb, D3D12_RESOURCE_STATE_COMMON, "phase4_direct", &errS)) {
+                        r.reason = errS; r.max_delta = 1.0f; return false;
+                    }
+                    if (rb[0] != expectedOut) {
+                        char nb[96];
+                        std::snprintf(nb, sizeof(nb), "got=0x%X,exp=0x%X", rb[0], expectedOut);
+                        r.note = nb;
+                        r.reason = "indirect_value_mismatch"; r.max_delta = 1.0f;
+                        return false;
+                    }
+                    return true;
+                };
+
+                // 4a & 4b: Basic ExecuteIndirect + Predication/CountBuffer (uses sigDraw)
+                if (!sigDraw) {
+                    emitDgcSkip(rBas, hrSigDraw);
+                    emitDgcSkip(rPrd, hrSigDraw);
+                } else {
+                    double t0 = SimNowMs();
+                    if (runIndirectSub(rBas, 1u, sigDraw, argDef, nullptr, false, 0ull, 0x777u, 0x777u)) {
+                        rBas.raw_min = 1.0f; rBas.raw_max = 1.0f; rBas.note = "marker=0x777";
+                    }
+                    rBas.ms = (int)(SimNowMs() - t0);
+                    recordRow(rBas, false);
+
+                    double t1 = SimNowMs();
+                    bool skipOk = runIndirectSub(rPrd, 1u, sigDraw, argDef, cntDef, true, 0ull, 0x888u, 0u);
+                    bool drawOk = skipOk && runIndirectSub(rPrd, 1u, sigDraw, argDef, cntDef, true, 8ull, 0x888u, 0x888u);
+                    if (drawOk) {
+                        rPrd.raw_min = 1.0f; rPrd.raw_max = 1.0f; rPrd.note = "pred0_skipped=1,pred1_drawn=1";
+                    }
+                    rPrd.ms = (int)(SimNowMs() - t1);
+                    recordRow(rPrd, false);
+                }
+
+                // 4c: Multi-draw indirect with root constant (uses sigMdi — requires VK_EXT_device_generated_commands)
+                if (!sigMdi) {
+                    emitDgcSkip(rMdi, hrSigMdi);
+                } else {
+                    double t2 = SimNowMs();
+                    if (runIndirectSub(rMdi, 4u, sigMdi, mdiDef, nullptr, false, 0ull, 0u, 0x404u)) {
+                        rMdi.raw_min = 1.0f; rMdi.raw_max = 1.0f; rMdi.note = "draws=4,final=0x404";
+                    }
+                    rMdi.ms = (int)(SimNowMs() - t2);
+                    recordRow(rMdi, false);
+                }
             }
-            rBas.ms = (int)(SimNowMs() - t0);
-            recordRow(rBas, false);
 
-            // 4b: Predication (pred=0 skips -> stays 0; pred=1 draws -> becomes 0x888) + CountBuffer
-            double t1 = SimNowMs();
-            bool skipOk = runIndirectSub(rPrd, 1u, sigDraw, argDef, cntDef, true, 0ull, 0x888u, 0u);
-            bool drawOk = skipOk && runIndirectSub(rPrd, 1u, sigDraw, argDef, cntDef, true, 8ull, 0x888u, 0x888u);
-            if (drawOk) {
-                rPrd.raw_min = 1.0f; rPrd.raw_max = 1.0f; rPrd.note = "pred0_skipped=1,pred1_drawn=1";
-            }
-            rPrd.ms = (int)(SimNowMs() - t1);
-            recordRow(rPrd, false);
-
-            // 4c: Multi-draw indirect (4 commands -> final marker 0x404)
-            double t2 = SimNowMs();
-            if (runIndirectSub(rMdi, 4u, sigMdi, mdiDef, nullptr, false, 0ull, 0u, 0x404u)) {
-                rMdi.raw_min = 1.0f; rMdi.raw_max = 1.0f; rMdi.note = "draws=4,final=0x404";
-            }
-            rMdi.ms = (int)(SimNowMs() - t2);
-            recordRow(rMdi, false);
-
-            argUp->Release(); cntUp->Release(); prdUp->Release(); zUp->Release(); mdiUp->Release();
-            argDef->Release(); cntDef->Release(); prdDef->Release(); mdiDef->Release();
+            if (argUp) argUp->Release(); if (cntUp) cntUp->Release();
+            if (prdUp) prdUp->Release(); if (zUp) zUp->Release(); if (mdiUp) mdiUp->Release();
+            if (argDef) argDef->Release(); if (cntDef) cntDef->Release();
+            if (prdDef) prdDef->Release(); if (mdiDef) mdiDef->Release();
         }
         if (uavBuf) uavBuf->Release();
         if (rtTex) rtTex->Release();
@@ -2224,45 +2410,108 @@ int RunDx12SimulationPhases(ID3D12Device* dev,
             D3D12_HEAP_PROPERTIES defH = SimHeap(D3D12_HEAP_TYPE_DEFAULT);
             D3D12_RESOURCE_DESC td = SimTex2D(64, 64, DXGI_FORMAT_R8G8B8A8_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
             ID3D12Resource* tex = nullptr;
-            dev->CreateCommittedResource(&defH, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+            dev->CreateCommittedResource(&defH, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COMMON, nullptr,
                                          __uuidof(ID3D12Resource), (void**)&tex);
             D3D12_DESCRIPTOR_HEAP_DESC hdGpu{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
             D3D12_DESCRIPTOR_HEAP_DESC hdCpu{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
             ID3D12DescriptorHeap* hGpu = nullptr; ID3D12DescriptorHeap* hCpu = nullptr;
             dev->CreateDescriptorHeap(&hdGpu, __uuidof(ID3D12DescriptorHeap), (void**)&hGpu);
             dev->CreateDescriptorHeap(&hdCpu, __uuidof(ID3D12DescriptorHeap), (void**)&hCpu);
+            // Compute placed footprint with concrete UNORM format (avoids TYPELESS CopyTextureRegion format issues)
+            D3D12_RESOURCE_DESC tdCopy = SimTex2D(64, 64, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
             D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{}; UINT64 rbSize = 0;
-            if (tex) dev->GetCopyableFootprints(&td, 0, 1, 0, &fp, nullptr, nullptr, &rbSize);
-            ID3D12Resource* rbBuf = tex ? ctx.CreateReadbackBuffer(rbSize) : nullptr;
+            if (tex) dev->GetCopyableFootprints(&tdCopy, 0, 1, 0, &fp, nullptr, nullptr, &rbSize);
+            ID3D12Resource* rbBuf = (tex && rbSize > 0) ? ctx.CreateReadbackBuffer(rbSize) : nullptr;
             if (tex && hGpu && hCpu && rbBuf) {
                 D3D12_UNORDERED_ACCESS_VIEW_DESC ud{};
-                ud.Format = DXGI_FORMAT_R8G8B8A8_UNORM; ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+                ud.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+                ud.Texture2D.MipSlice = 0;
+                ud.Texture2D.PlaneSlice = 0;
                 dev->CreateUnorderedAccessView(tex, nullptr, &ud, hGpu->GetCPUDescriptorHandleForHeapStart());
                 dev->CreateUnorderedAccessView(tex, nullptr, &ud, hCpu->GetCPUDescriptorHandleForHeapStart());
 
+                // Command list 1: transition COMMON->UAV, ClearUAVFloat, UAV barrier, signal + wait fence
                 ctx.BeginDirect();
+                SimBarrier(ctx.directCl, tex, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 ctx.directCl->SetDescriptorHeaps(1, &hGpu);
                 float col[4] = { 0.25f, 0.5f, 0.75f, 1.0f };
                 ctx.directCl->ClearUnorderedAccessViewFloat(
                     hGpu->GetGPUDescriptorHandleForHeapStart(),
                     hCpu->GetCPUDescriptorHandleForHeapStart(),
                     tex, col, 0, nullptr);
-                SimBarrier(ctx.directCl, tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                D3D12_TEXTURE_COPY_LOCATION dL{}; dL.pResource = rbBuf; dL.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; dL.PlacedFootprint = fp;
-                D3D12_TEXTURE_COPY_LOCATION sL{ tex, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { 0 } };
-                ctx.directCl->CopyTextureRegion(&dL, 0, 0, 0, &sL, nullptr);
-                SimWaitResult wr = ctx.FlushDirect("phase5_cleartex");
-                if (!wr.ok) { r.reason = wr.errReason; r.max_delta = 1.0f; }
-                else {
-                    uint8_t px[4]{}; void* p = nullptr;
-                    if (SUCCEEDED(rbBuf->Map(0, nullptr, &p)) && p) {
-                        std::memcpy(px, static_cast<uint8_t*>(p) + fp.Offset, 4);
-                        rbBuf->Unmap(0, nullptr);
+                SimUavBarrier(ctx.directCl, tex);
+                SimWaitResult wrClear = ctx.FlushDirect("phase5_cleartex_clear");
+                if (!wrClear.ok) {
+                    r.reason = wrClear.errReason; r.max_delta = 1.0f;
+                } else {
+                    // Command list 2: transition UAV->COPY_SOURCE, CopyTextureRegion, signal + wait fence
+                    ctx.BeginDirect();
+                    SimBarrier(ctx.directCl, tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    D3D12_TEXTURE_COPY_LOCATION dL{};
+                    dL.pResource = rbBuf;
+                    dL.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                    dL.PlacedFootprint = fp;
+                    D3D12_TEXTURE_COPY_LOCATION sL{};
+                    sL.pResource = tex;
+                    sL.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                    sL.SubresourceIndex = 0;
+                    ctx.directCl->CopyTextureRegion(&dL, 0, 0, 0, &sL, nullptr);
+                    SimWaitResult wrCopy = ctx.FlushDirect("phase5_cleartex_copy");
+                    if (!wrCopy.ok) {
+                        r.reason = wrCopy.errReason; r.max_delta = 1.0f;
+                    } else {
+                        uint8_t px[4]{};
+                        bool mapOk = false;
+                        UINT64 firstNz = UINT64_MAX;
+                        uint8_t firstNzVal = 0;
+                        D3D12_RANGE readRng{ 0, (SIZE_T)rbSize };
+                        D3D12_RANGE emptyRng{ 0, 0 };
+                        void* p = nullptr;
+                        if (SUCCEEDED(rbBuf->Map(0, &readRng, &p)) && p) {
+                            mapOk = true;
+                            const uint8_t* bytes = static_cast<const uint8_t*>(p);
+                            if (fp.Offset + 4 <= rbSize) {
+                                std::memcpy(px, bytes + fp.Offset, 4);
+                            }
+                            for (UINT64 i = 0; i < rbSize; i++) {
+                                if (bytes[i] != 0) {
+                                    firstNz = i;
+                                    firstNzVal = bytes[i];
+                                    break;
+                                }
+                            }
+                            rbBuf->Unmap(0, &emptyRng);
+                        }
+                        if (!mapOk) {
+                            r.reason = "readback_map_failed"; r.max_delta = 1.0f;
+                        } else {
+                            bool ok = (std::abs((int)px[0] - 64) <= 2 &&
+                                       std::abs((int)px[1] - 128) <= 2 &&
+                                       std::abs((int)px[2] - 191) <= 2 &&
+                                       px[3] >= 253);
+                            if (ok) {
+                                char nb[64];
+                                std::snprintf(nb, sizeof(nb), "rgba=%u/%u/%u/%u", px[0], px[1], px[2], px[3]);
+                                r.note = nb;
+                                r.raw_min = 1.0f; r.raw_max = 1.0f;
+                            } else {
+                                char nb[192];
+                                if (firstNz == UINT64_MAX) {
+                                    std::snprintf(nb, sizeof(nb),
+                                        "rgba=%u/%u/%u/%u,exp=64/128/191/255,pitch=%u,first_nz=all_zero",
+                                        px[0], px[1], px[2], px[3], (unsigned)fp.Footprint.RowPitch);
+                                } else {
+                                    std::snprintf(nb, sizeof(nb),
+                                        "rgba=%u/%u/%u/%u,exp=64/128/191/255,pitch=%u,first_nz=0x%llX(val=0x%02X)",
+                                        px[0], px[1], px[2], px[3], (unsigned)fp.Footprint.RowPitch,
+                                        (unsigned long long)firstNz, (unsigned)firstNzVal);
+                                }
+                                r.note = nb;
+                                r.reason = "clear_uav_tex_mismatch"; r.max_delta = 1.0f;
+                            }
+                        }
                     }
-                    bool ok = (std::abs((int)px[0] - 64) <= 2 && std::abs((int)px[1] - 128) <= 2 && std::abs((int)px[2] - 191) <= 2);
-                    char nb[64]; std::snprintf(nb, sizeof(nb), "rgba=%u/%u/%u/%u", px[0], px[1], px[2], px[3]); r.note = nb;
-                    if (!ok) { r.reason = "clear_uav_tex_mismatch"; r.max_delta = 1.0f; }
-                    else { r.raw_min = 1.0f; r.raw_max = 1.0f; }
                 }
             } else { r.reason = "clear_uav_tex_alloc_failed"; r.max_delta = 1.0f; }
             if (rbBuf) rbBuf->Release(); if (hCpu) hCpu->Release(); if (hGpu) hGpu->Release(); if (tex) tex->Release();
@@ -2988,8 +3237,7 @@ float4 PSMain(VSOut i) : SV_TARGET {
                 r.skipped = true; r.reason = "sampler_feedback_not_supported";
             } else {
                 r.raw_min = 1.0f; r.raw_max = 1.0f;
-                char nb[64]; std::snprintf(nb, sizeof(nb), "tier=%d", probe.samplerFeedbackTier);
-                r.note = nb;
+                r.note = std::string("tier=") + SamplerFeedbackTierLabel(probe.samplerFeedbackTier);
             }
             recordRow(r, false);
         }
@@ -3002,6 +3250,22 @@ float4 PSMain(VSOut i) : SV_TARGET {
                 r.raw_min = 1.0f; r.raw_max = 1.0f;
                 char nb[64]; std::snprintf(nb, sizeof(nb), "tier=%d", probe.raytracingTier);
                 r.note = nb;
+            }
+            recordRow(r, false);
+        }
+        // Device Generated Commands (ExecuteIndirect CommandSignature) probe
+        {
+            ResultRow r = makeSimRow("sim_phase8_device_generated_commands", "DEVICE_GEN_CMDS", "ExecuteIndirectSig", 1, 1, "probe");
+            char nb[64];
+            std::snprintf(nb, sizeof(nb), "draw_sig=%d,mdi_sig=%d",
+                          probe.indirectDrawSigSupported ? 1 : 0,
+                          probe.deviceGeneratedCommandsSupported ? 1 : 0);
+            r.note = nb;
+            if (!probe.dgcProbed || !probe.deviceGeneratedCommandsSupported) {
+                r.skipped = true;
+                r.reason = "device_generated_commands_unsupported";
+            } else {
+                r.raw_min = 1.0f; r.raw_max = 1.0f;
             }
             recordRow(r, false);
         }
