@@ -50,7 +50,7 @@ is_generic_name() {
   name=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
   case "$name" in
     ""|*"gen:"*|*"variant"*|*"generic"*|*"heur"*|*"wacatac"*|*"ml."*|\
-    *"malware."*|*"suspicious"*|*"unsafe"*|*"malicious")
+    *"malware."*|*"suspicious"*|*"unsafe"*|*"malicious"|*".crp."*)
       return 0 ;;
     *.gen|*.gen.*)
       return 0 ;;
