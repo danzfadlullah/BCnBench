@@ -6,7 +6,8 @@
 # Env:
 #   VIRUSTOTAL_API_KEY     required; without it the scan is skipped (exit 0)
 #   VT_API_BASE            API base URL (default https://www.virustotal.com/api/v3)
-#   VT_POLL_INTERVAL       fixed poll interval in seconds (default: backoff)
+#   VT_POLL_INTERVAL       gap in seconds between API requests (default 16,
+#                          keeping total traffic under 4 req/min; tests use 0)
 #   VT_MAX_POLLS           max analysis polls per file (default 6)
 #   VIRUSTOTAL_CACHE_FILE  JSON map sha256 -> last analysis stats, persisted
 #                          across runs by the workflow cache so unchanged
@@ -27,7 +28,11 @@
 #
 # Quota use on the free tier (4 req/min, 500/day) is kept minimal:
 # cached hashes cost zero requests, known files cost one GET, and only
-# genuinely new binaries pay for upload plus a bounded backoff poll.
+# genuinely new binaries pay for upload plus bounded polling. Analyses
+# are pipelined (all started first, then polled round-robin) with every
+# request paced 16s after the previous one, so wall time drops from
+# the sum of per-file waits to roughly the slowest single analysis
+# without ever exceeding the request-rate limit.
 
 set -u
 
@@ -100,99 +105,153 @@ fi
 
 overall="CLEAN"
 
-for name in BCnBench_x64.exe BCnBench_x32.exe BCnBench_linux_x64; do
-  file="$DIST/$name"
-  [ -f "$file" ] || continue
-  sha="$(sha256sum "$file" | cut -d' ' -f1)"
-  echo "Scanning $name ($sha)"
+# Pipelined scan: every analysis is started first (hash GET, upload when
+# unknown), then pending analyses are polled round-robin. All requests run
+# through pace() so the total stays under the free-tier 4 req/min limit no
+# matter how the files interleave; VT_POLL_INTERVAL overrides the gap
+# (tests set it to 0). Per-file report rows, verdicts and flagged-engine
+# logs are collected as fragments and assembled in file order at the end.
+GAP="${VT_POLL_INTERVAL:-16}"
+api_calls=0
+pace() {
+  if [ "$api_calls" -gt 0 ]; then sleep "$GAP"; fi
+  api_calls=$((api_calls + 1))
+}
 
-  # Cache hit: reuse the stored stats, no API request at all.
-  if jq -e --arg sha "$sha" '.[$sha]' "$cache_tmp" >/dev/null 2>&1; then
-    jq --arg sha "$sha" '.[$sha]' "$cache_tmp" > "$work/file.json"
-    # Reshape cached record into the API response layout for reuse below.
-    jq '{data: {attributes: {
-      last_analysis_stats: {malicious: .malicious, suspicious: .suspicious, undetected: .undetected},
-      last_analysis_results: .engines
-    }}}' "$work/file.json" > "$work/file-api.json"
-    mv "$work/file-api.json" "$work/file.json"
-    echo "$name verdict from cache"
-  else
-    code="$(vt_get "$API_BASE/files/$sha" "$work/file.json")"
-    if [ "$code" = "420" ] || [ "$code" = "429" ]; then
-      echo "| $name | rate limited by VirusTotal, scan skipped | | | | |" >> "$REPORT"
-      if [ "$overall" = "CLEAN" ]; then overall="UNKNOWN"; fi
-      continue
-    fi
-    if [ "$code" != "200" ] || ! has_stats "$work/file.json"; then
-      # Unknown file (or known but never analysed): upload it.
-      code="$(curl -s -o "$work/upload.json" -w '%{http_code}' \
-        -X POST -H "x-apikey: $VIRUSTOTAL_API_KEY" -F "file=@$file" "$API_BASE/files")"
-      if [ "$code" != "200" ]; then
-        echo "| $name | upload failed (HTTP $code) | | | | |" >> "$REPORT"
-        if [ "$overall" = "CLEAN" ]; then overall="UNKNOWN"; fi
-        continue
-      fi
-      analysis_id="$(jq -r '.data.id // empty' "$work/upload.json")"
-      status="queued"
-      tries=0
-      while [ "$status" != "completed" ] && [ "$tries" -lt "$MAX_POLLS" ]; do
-        if [ -n "${VT_POLL_INTERVAL:-}" ]; then
-          sleep "$VT_POLL_INTERVAL"
-        else
-          case "$tries" in
-            0) sleep 20 ;; 1) sleep 30 ;; 2) sleep 45 ;;
-            3) sleep 60 ;; *) sleep 90 ;;
-          esac
-        fi
-        vt_get "$API_BASE/analyses/$analysis_id" "$work/analysis.json" >/dev/null
-        status="$(jq -r '.data.attributes.status // "unknown"' "$work/analysis.json")"
-        tries=$((tries + 1))
-      done
-      code="$(vt_get "$API_BASE/files/$sha" "$work/file.json")"
-      if [ "$code" != "200" ] || ! has_stats "$work/file.json"; then
-        echo "| $name | analysis still queued, results pending | | | | |" >> "$REPORT"
-        if [ "$overall" = "CLEAN" ]; then overall="UNKNOWN"; fi
-        continue
-      fi
-    fi
-    # Persist this result for future runs.
-    jq --arg sha "$sha" '.[$sha] = {
-      malicious: .data.attributes.last_analysis_stats.malicious,
-      suspicious: .data.attributes.last_analysis_stats.suspicious,
-      undetected: .data.attributes.last_analysis_stats.undetected,
-      engines: .data.attributes.last_analysis_results
-    }' "$cache_tmp" > "$work/cache-next.json" && mv "$work/cache-next.json" "$cache_tmp"
-  fi
+persist_cache() { # api-json sha
+  jq --arg sha "$2" '.[$sha] = {
+    malicious: .data.attributes.last_analysis_stats.malicious,
+    suspicious: .data.attributes.last_analysis_stats.suspicious,
+    undetected: .data.attributes.last_analysis_stats.undetected,
+    engines: .data.attributes.last_analysis_results
+  }' "$cache_tmp" > "$work/cache-next.json" && mv "$work/cache-next.json" "$cache_tmp"
+}
 
-  mal=$(jq -r '.data.attributes.last_analysis_stats.malicious // 0' "$work/file.json")
-  sus=$(jq -r '.data.attributes.last_analysis_stats.suspicious // 0' "$work/file.json")
-  und=$(jq -r '.data.attributes.last_analysis_stats.undetected // 0' "$work/file.json")
+# emit_result <idx> <name> <sha> <api-json-file>
+emit_result() {
+  local idx="$1" name="$2" sha="$3" json="$4"
+  local mal sus und engines file_verdict
+  mal=$(jq -r '.data.attributes.last_analysis_stats.malicious // 0' "$json")
+  sus=$(jq -r '.data.attributes.last_analysis_stats.suspicious // 0' "$json")
+  und=$(jq -r '.data.attributes.last_analysis_stats.undetected // 0' "$json")
   engines=$(jq -r '[.data.attributes.last_analysis_results
       | to_entries[]
       | select(.value.category == "malicious" or .value.category == "suspicious")
-      | "\(.key): \(.value.result // "?") (\(.value.category))"] | join(", ")' "$work/file.json")
+      | "\(.key): \(.value.result // "?") (\(.value.category))"] | join(", ")' "$json")
   [ -z "$engines" ] && engines="-"
-  echo "| $name | $mal | $sus | $und | $engines | [report](https://www.virustotal.com/gui/file/$sha) |" >> "$REPORT"
-
+  echo "| $name | $mal | $sus | $und | $engines | [report](https://www.virustotal.com/gui/file/$sha) |" >> "$work/$idx.row"
   if [ "$mal" != "0" ] || [ "$sus" != "0" ]; then
     file_verdict=$(jq -r '[.data.attributes.last_analysis_results
         | to_entries[]
         | select(.value.category == "malicious" or .value.category == "suspicious")
-        | (.value.result // "")] | .[]' "$work/file.json" | classify_names)
-    echo "$name verdict: $file_verdict"
+        | (.value.result // "")] | .[]' "$json" | classify_names)
+    echo "$name verdict: $file_verdict" >> "$work/$idx.log"
     jq -r '.data.attributes.last_analysis_results
       | to_entries[]
       | select(.value.category == "malicious" or .value.category == "suspicious")
-      | "  flagged: \(.key) = \(.value.result // "?")"' "$work/file.json"
-    if [ "$file_verdict" = "REAL" ]; then
-      overall="REAL"
-    elif [ "$overall" = "CLEAN" ]; then
-      overall="FALSE_POSITIVE"
-    fi
+      | "  flagged: \(.key) = \(.value.result // "?")"' "$json" >> "$work/$idx.log"
+    echo "$file_verdict" > "$work/$idx.verdict"
+  else
+    echo "CLEAN" > "$work/$idx.verdict"
   fi
-  sleep 2
+}
+
+files=()
+for name in BCnBench_x64.exe BCnBench_x32.exe BCnBench_linux_x64; do
+  [ -f "$DIST/$name" ] && files+=("$name")
 done
 
+pending=()
+for idx in "${!files[@]}"; do
+  name="${files[$idx]}"
+  file="$DIST/$name"
+  sha="$(sha256sum "$file" | cut -d' ' -f1)"
+  echo "$sha" > "$work/$idx.sha"
+  echo "Scanning $name ($sha)"
+
+  # Cache hit: reuse the stored stats, no API request at all.
+  if jq -e --arg sha "$sha" '.[$sha]' "$cache_tmp" >/dev/null 2>&1; then
+    jq --arg sha "$sha" '.[$sha]' "$cache_tmp" > "$work/$idx-raw.json"
+    # Reshape cached record into the API response layout for reuse below.
+    jq '{data: {attributes: {
+      last_analysis_stats: {malicious: .malicious, suspicious: .suspicious, undetected: .undetected},
+      last_analysis_results: .engines
+    }}}' "$work/$idx-raw.json" > "$work/$idx.json"
+    echo "$name verdict from cache"
+    emit_result "$idx" "$name" "$sha" "$work/$idx.json"
+    continue
+  fi
+
+  pace
+  code="$(vt_get "$API_BASE/files/$sha" "$work/$idx.json")"
+  if [ "$code" = "420" ] || [ "$code" = "429" ]; then
+    echo "| $name | rate limited by VirusTotal, scan skipped | | | | |" > "$work/$idx.row"
+    echo "UNKNOWN" > "$work/$idx.verdict"
+    continue
+  fi
+  if [ "$code" = "200" ] && has_stats "$work/$idx.json"; then
+    persist_cache "$work/$idx.json" "$sha"
+    emit_result "$idx" "$name" "$sha" "$work/$idx.json"
+    continue
+  fi
+
+  # Unknown file (or known but never analysed): upload it now and poll
+  # it together with the other pending analyses below.
+  pace
+  code="$(curl -s -o "$work/$idx-upload.json" -w '%{http_code}' \
+    -X POST -H "x-apikey: $VIRUSTOTAL_API_KEY" -F "file=@$file" "$API_BASE/files")"
+  if [ "$code" != "200" ]; then
+    echo "| $name | upload failed (HTTP $code) | | | | |" > "$work/$idx.row"
+    echo "UNKNOWN" > "$work/$idx.verdict"
+    continue
+  fi
+  jq -r '.data.id // empty' "$work/$idx-upload.json" > "$work/$idx.analysisid"
+  echo 0 > "$work/$idx.tries"
+  pending+=("$idx")
+done
+
+# Poll pending analyses round-robin until each completes or runs out of
+# polls; completed analyses fetch their stats and persist to the cache.
+round=0
+while [ "${#pending[@]}" -gt 0 ] && [ "$round" -lt "$MAX_POLLS" ]; do
+  next=()
+  for idx in "${pending[@]}"; do
+    name="${files[$idx]}"
+    sha="$(cat "$work/$idx.sha")"
+    pace
+    vt_get "$API_BASE/analyses/$(cat "$work/$idx.analysisid")" "$work/$idx-analysis.json" >/dev/null
+    status="$(jq -r '.data.attributes.status // "unknown"' "$work/$idx-analysis.json")"
+    tries=$(( $(cat "$work/$idx.tries") + 1 ))
+    echo "$tries" > "$work/$idx.tries"
+    if [ "$status" = "completed" ] || [ "$tries" -ge "$MAX_POLLS" ]; then
+      pace
+      code="$(vt_get "$API_BASE/files/$sha" "$work/$idx.json")"
+      if [ "$code" = "200" ] && has_stats "$work/$idx.json"; then
+        persist_cache "$work/$idx.json" "$sha"
+        emit_result "$idx" "$name" "$sha" "$work/$idx.json"
+      else
+        echo "| $name | analysis still queued, results pending | | | | |" > "$work/$idx.row"
+        echo "UNKNOWN" > "$work/$idx.verdict"
+      fi
+    else
+      next+=("$idx")
+    fi
+  done
+  pending=("${next[@]}")
+  round=$((round + 1))
+done
+
+# Assemble in file order; overall verdict transitions mirror the original
+# sequential scan: REAL sticks, UNKNOWN/FALSE_POSITIVE only replace CLEAN.
+for idx in "${!files[@]}"; do
+  cat "$work/$idx.row" >> "$REPORT"
+  [ -f "$work/$idx.log" ] && cat "$work/$idx.log"
+  case "$(cat "$work/$idx.verdict")" in
+    REAL) overall="REAL" ;;
+    UNKNOWN) [ "$overall" = "CLEAN" ] && overall="UNKNOWN" ;;
+    FALSE_POSITIVE) [ "$overall" = "CLEAN" ] && overall="FALSE_POSITIVE" ;;
+  esac
+done
 if [ -n "$CACHE_FILE" ]; then
   mkdir -p "$(dirname "$CACHE_FILE")"
   cp "$cache_tmp" "$CACHE_FILE"

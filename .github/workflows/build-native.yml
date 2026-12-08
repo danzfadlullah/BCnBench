@@ -31,34 +31,53 @@ jobs:
           g++ -std=c++17 -O2 -Wall -Wextra -Werror native/tests/bcn_i18n_test.cpp native/bcn_i18n.cpp native/bcn_result.cpp native/bcn_dx12_sim.cpp -o /tmp/t12 && /tmp/t12
 
   build-windows:
-    name: Windows (x64 & x32 Direct3D 9/11/12)
+    name: Windows (${{ matrix.arch }} Direct3D 9/11/12)
     needs: host-tests
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            compiler: x86_64-w64-mingw32-g++
+            packages: g++-mingw-w64-x86-64 mingw-w64-x86-64-dev
+            exe: BCnBench_x64.exe
+          - arch: x32
+            compiler: i686-w64-mingw32-g++
+            packages: g++-mingw-w64-i686 mingw-w64-i686-dev
+            exe: BCnBench_x32.exe
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install MinGW-w64 cross-compilers (x64 & x32)
+      - name: Cache apt downloaded packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/apt/archives
+          key: apt-mingw-${{ matrix.arch }}-v1-${{ runner.os }}
+          restore-keys: |
+            apt-mingw-${{ matrix.arch }}-v1-
+
+      - name: Install MinGW-w64 cross-compiler (${{ matrix.arch }})
         run: |
+          mkdir -p ~/.cache/apt/archives/partial
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            g++-mingw-w64-x86-64 mingw-w64-x86-64-dev \
-            g++-mingw-w64-i686 mingw-w64-i686-dev
+            -o Dir::Cache::archives="$HOME/.cache/apt/archives" \
+            ${{ matrix.packages }}
 
-      - name: Compile Windows x64 and x32 executables
+      - name: Compile Windows ${{ matrix.arch }} executable
         run: |
           mkdir -p release/windows
-          x86_64-w64-mingw32-g++ -O2 -std=c++17 native/*.cpp -o release/windows/BCnBench_x64.exe \
+          ${{ matrix.compiler }} -O2 -std=c++17 native/*.cpp -o release/windows/${{ matrix.exe }} \
             -static -static-libgcc -static-libstdc++ -mwindows -ld3d11 -ldxgi -lgdi32 -luser32
-          i686-w64-mingw32-g++ -O2 -std=c++17 native/*.cpp -o release/windows/BCnBench_x32.exe \
-            -static -static-libgcc -static-libstdc++ -mwindows -ld3d11 -ldxgi -lgdi32 -luser32
-          file release/windows/BCnBench_x64.exe release/windows/BCnBench_x32.exe
+          file release/windows/${{ matrix.exe }}
 
-      - name: Upload Windows binaries
+      - name: Upload Windows ${{ matrix.arch }} binary
         uses: actions/upload-artifact@v4
         with:
-          name: BCnBench-Windows-x64-x32
-          path: release/windows/*.exe
+          name: BCnBench-Windows-${{ matrix.arch }}
+          path: release/windows/${{ matrix.exe }}
 
   build-linux:
     name: Linux (x64 OpenGL/GLX)
@@ -68,10 +87,21 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Cache apt downloaded packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/apt/archives
+          key: apt-linux-v1-${{ runner.os }}
+          restore-keys: |
+            apt-linux-v1-
+
       - name: Install X11 & OpenGL development headers
         run: |
+          mkdir -p ~/.cache/apt/archives/partial
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libx11-dev libgl1-mesa-dev
+          sudo apt-get install -y --no-install-recommends \
+            -o Dir::Cache::archives="$HOME/.cache/apt/archives" \
+            libx11-dev libgl1-mesa-dev
 
       - name: Compile Linux x64 binary
         run: |
