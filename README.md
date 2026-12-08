@@ -117,3 +117,9 @@ Windows with MSVC (Developer Command Prompt):
 ```bat
 cl /O2 /EHsc /std=c++17 native\*.cpp /Fe:BCnBench.exe user32.lib gdi32.lib d3d11.lib dxgi.lib /link /SUBSYSTEM:WINDOWS
 ```
+
+## License
+
+MIT — see [LICENSE](LICENSE). Third-party portions (the vendored `bcdec.h`
+decoder, npm dependencies, fonts and platform libraries) keep their own
+licenses; see [NOTICE.md](NOTICE.md).
