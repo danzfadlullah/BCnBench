@@ -117,8 +117,10 @@ jobs:
           SHA: ${{ github.sha }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          TAG="build-${{ github.run_number }}"
-          NOTES="Automated build from commit ${SHA} (run ${{ github.run_number }}, attempt ${{ github.run_attempt }}).
+          # One rolling dev release: fixed tag, assets overwritten and
+          # the tag moved to the latest commit on every successful build.
+          TAG="dev"
+          NOTES="Rolling dev build from commit ${SHA} (run ${{ github.run_number }}, attempt ${{ github.run_attempt }}), updated on every push to main.
           Workflow run: ${RUN_URL}
 
           Binaries:
@@ -128,11 +130,15 @@ jobs:
 
           Verify a download with: sha256sum -c SHA256SUMS.txt"
           if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-            echo "Release $TAG exists, updating assets"
+            echo "Dev release exists, updating assets and moving tag"
             gh release upload "$TAG" dist/* --repo "$REPO" --clobber
+            gh release edit "$TAG" --repo "$REPO" \
+              --title "BCnBench Dev Build" --notes "$NOTES" --prerelease
+            gh api -X PATCH "repos/$REPO/git/refs/tags/$TAG" \
+              -f sha="$SHA" -F force=true >/dev/null || true
           else
             gh release create "$TAG" dist/* --repo "$REPO" \
-              --title "BCnBench build $TAG" \
+              --title "BCnBench Dev Build" \
               --notes "$NOTES" \
               --target "$SHA" --prerelease
           fi
@@ -192,7 +198,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="build-${{ github.run_number }}"
+          TAG="dev"
           VERDICT=$(cat dist/virustotal-verdict.txt 2>/dev/null || echo CLEAN)
           echo "VirusTotal verdict: $VERDICT"
           if [ "$VERDICT" = "REAL" ]; then
