@@ -41,7 +41,7 @@ Temple Courtyard scene (Direct3D 11, BC1 texture).
 - On failure, lossless GPU and reference PNG pairs can be dumped to `BCnBench_Dumps/` for inspection.
 - Thresholds are ASTC-aware: BC4/BC5 UNORM 0.02, BC4/BC5 SNORM 0.04, and odd non-4px-aligned BC1 edge sizes 0.03.
 - The Linux build uses X11 and OpenGL/GLX only (`libX11`, `libGL`), with no toolkit dependencies.
-- GitHub Actions runs the C++ host test suite and builds Windows x64/x32 and Linux x64 on every push.
+- GitHub Actions runs the C++ host test suite, builds Windows x64/x32 and Linux x64 on every push, publishes each build as a prerelease, and scans the binaries with VirusTotal (the release page links the scan verdict and reports).
 
 ## Output files
 

@@ -160,18 +160,39 @@ jobs:
           VIRUSTOTAL_API_KEY: ${{ secrets.VIRUSTOTAL_API_KEY }}
         run: bash scripts/virustotal-scan.sh dist
 
-      - name: Attach scan report to the release
+      - name: Upload full scan report as artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: virustotal-report
+          path: |
+            dist/virustotal-report.md
+            dist/virustotal-verdict.txt
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Enforce scan verdict on the release
         if: always()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if [ ! -f dist/virustotal-report.md ]; then
-            echo "No scan report (API key not configured), nothing to attach"
+          TAG="build-${{ github.run_number }}"
+          VERDICT=$(cat dist/virustotal-verdict.txt 2>/dev/null || echo CLEAN)
+          echo "VirusTotal verdict: $VERDICT"
+          if [ "$VERDICT" = "REAL" ]; then
+            echo "::error::Specific malware detections found; cancelling release $TAG for a code audit (full report attached to this workflow run)"
+            gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes || true
+            exit 1
+          fi
+          if [ ! -f dist/virustotal-public-notes.md ]; then
+            echo "No scan ran (API key not configured), leaving release notes untouched"
             exit 0
           fi
-          TAG="build-${{ github.run_number }}"
-          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body > /tmp/notes.md
-          printf '\n\n' >> /tmp/notes.md
-          cat dist/virustotal-report.md >> /tmp/notes.md
-          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file /tmp/notes.md
-          gh release upload "$TAG" dist/virustotal-report.md --repo "$GITHUB_REPOSITORY" --clobber
+          # Replace any previous VirusTotal section with the public
+          # explanation: verdict in words plus report links only, no
+          # detection counts or engine names on the release page.
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body > /tmp/body.md
+          awk '/^## VirusTotal/{exit} {print}' /tmp/body.md > /tmp/body-clean.md
+          printf '\n' >> /tmp/body-clean.md
+          cat dist/virustotal-public-notes.md >> /tmp/body-clean.md
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file /tmp/body-clean.md
