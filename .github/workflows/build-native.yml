@@ -155,10 +155,26 @@ jobs:
           merge-multiple: true
           path: dist
 
+      - name: Restore VirusTotal cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .vt-cache
+          key: virustotal-cache-${{ github.run_id }}
+          restore-keys: |
+            virustotal-cache-
+
       - name: Scan binaries with VirusTotal
         env:
           VIRUSTOTAL_API_KEY: ${{ secrets.VIRUSTOTAL_API_KEY }}
+          VIRUSTOTAL_CACHE_FILE: ${{ github.workspace }}/.vt-cache/virustotal-cache.json
         run: bash scripts/virustotal-scan.sh dist
+
+      - name: Save VirusTotal cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .vt-cache
+          key: virustotal-cache-${{ github.run_id }}
 
       - name: Upload full scan report as artifact
         if: always()
