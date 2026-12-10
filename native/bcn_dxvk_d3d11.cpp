@@ -303,7 +303,7 @@ VOut VSMain(uint vid : SV_VertexID) {
 float4 PSMain(VOut i) : SV_TARGET { return uColor; }
 )";
     ID3DBlob* vsQuadB = nullptr; ID3DBlob* psQuadB = nullptr;
-    ID3DVertexShader* vsQuad = nullptr; ID3DPixelShader* psQuad = nullptr;
+    ID3D11VertexShader* vsQuad = nullptr; ID3D11PixelShader* psQuad = nullptr;
     std::string compErr;
     if (comp) {
         if (CompileShader11(comp, kQuadHlsl, "VSMain", "vs_4_0", &vsQuadB, &compErr)) {
@@ -411,7 +411,7 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
     }
 }
 )";
-            ID3DBlob* csB = nullptr; ID3DComputeShader* cs = nullptr;
+            ID3DBlob* csB = nullptr; ID3D11ComputeShader* cs = nullptr;
             if (CompileShader11(comp, kCsHlsl, "CSMain", "cs_5_0", &csB)) {
                 dev->CreateComputeShader(csB->GetBufferPointer(), csB->GetBufferSize(), nullptr, &cs);
                 csB->Release();
@@ -682,7 +682,7 @@ void GSMain(point VSOut inp[1], inout PointStream<VSOut> outStream) {
 }
 )";
                 ID3DBlob* vsB = nullptr; ID3DBlob* gsB = nullptr;
-                ID3DVertexShader* vs = nullptr; ID3DGeometryShader* gs = nullptr;
+                ID3D11VertexShader* vs = nullptr; ID3D11GeometryShader* gs = nullptr;
                 if (CompileShader11(comp, kGsSoHlsl, "VSMain", "vs_5_0", &vsB) &&
                     CompileShader11(comp, kGsSoHlsl, "GSMain", "gs_5_0", &gsB)) {
                     dev->CreateVertexShader(vsB->GetBufferPointer(), vsB->GetBufferSize(), nullptr, &vs);
@@ -782,8 +782,8 @@ DSOut DSMain(HSConst c, float3 b : SV_DomainLocation, const OutputPatch<VSOut, 3
 float4 PSMain(DSOut i) : SV_TARGET { return float4(0.25f, 0.50f, 0.90f, 1.0f); }
 )";
                 ID3DBlob* vsB = nullptr; ID3DBlob* hsB = nullptr; ID3DBlob* dsB = nullptr; ID3DBlob* psB = nullptr;
-                ID3DVertexShader* vs = nullptr; ID3DHullShader* hs = nullptr;
-                ID3DDomainShader* ds = nullptr; ID3DPixelShader* ps = nullptr;
+                ID3D11VertexShader* vs = nullptr; ID3D11HullShader* hs = nullptr;
+                ID3D11DomainShader* ds = nullptr; ID3D11PixelShader* ps = nullptr;
                 if (CompileShader11(comp, kTessHlsl, "VSMain", "vs_5_0", &vsB) &&
                     CompileShader11(comp, kTessHlsl, "HSMain", "hs_5_0", &hsB) &&
                     CompileShader11(comp, kTessHlsl, "DSMain", "ds_5_0", &dsB) &&
@@ -933,7 +933,7 @@ float4 PSPcf(VOut i) : SV_TARGET {
     return float4(passCmp, failCmp, 0.0f, 1.0f);
 }
 )";
-                    ID3DBlob* psPcfB = nullptr; ID3DPixelShader* psPcf = nullptr;
+                    ID3DBlob* psPcfB = nullptr; ID3D11PixelShader* psPcf = nullptr;
                     if (CompileShader11(comp, kPcfHlsl, "PSPcf", "ps_4_0", &psPcfB)) {
                         dev->CreatePixelShader(psPcfB->GetBufferPointer(), psPcfB->GetBufferSize(), nullptr, &psPcf);
                         psPcfB->Release();
@@ -980,7 +980,7 @@ PSOut PSDual(VOut i) {
     return o;
 }
 )";
-                    ID3DBlob* psDualB = nullptr; ID3DPixelShader* psDual = nullptr;
+                    ID3DBlob* psDualB = nullptr; ID3D11PixelShader* psDual = nullptr;
                     if (CompileShader11(comp, kDualHlsl, "PSDual", "ps_4_0", &psDualB)) {
                         dev->CreatePixelShader(psDualB->GetBufferPointer(), psDualB->GetBufferSize(), nullptr, &psDual);
                         psDualB->Release();
@@ -1105,7 +1105,7 @@ cbuffer CB0 : register(b0) { float4 uColor; };
 struct VOut { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
 float4 PSMainAlt(VOut i) : SV_TARGET { return float4(uColor.bgra * 0.5f + 0.25f); }
 )";
-            ID3DBlob* psAltB = nullptr; ID3DPixelShader* psAlt = nullptr;
+            ID3DBlob* psAltB = nullptr; ID3D11PixelShader* psAlt = nullptr;
             if (CompileShader11(comp, kPsAltHlsl, "PSMainAlt", "ps_4_0", &psAltB)) {
                 dev->CreatePixelShader(psAltB->GetBufferPointer(), psAltB->GetBufferSize(), nullptr, &psAlt);
                 psAltB->Release();
