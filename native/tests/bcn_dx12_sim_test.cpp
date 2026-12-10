@@ -21,6 +21,22 @@ int main() {
         assert(bcn::ValidateDxilContainer(bcn::kDxilBindlessCs65, sizeof(bcn::kDxilBindlessCs65), 0x50065u));
         assert(bcn::ValidateDxilContainer(bcn::kDxilMeshMs65, sizeof(bcn::kDxilMeshMs65), 0xD0065u));
         assert(bcn::ValidateDxilContainer(bcn::kDxilMeshPs65, sizeof(bcn::kDxilMeshPs65), 0x00065u));
+        assert(bcn::ValidateDxilContainer(bcn::kDxilWaveOpsCs65, sizeof(bcn::kDxilWaveOpsCs65), 0x50065u));
+        assert(bcn::ValidateDxilContainer(bcn::kDxilInt64Cs65, sizeof(bcn::kDxilInt64Cs65), 0x50065u));
+
+        auto readSfi0 = [](const uint8_t* data, size_t size) -> uint32_t {
+            uint32_t parts = bcn::ReadLe32(data + 28);
+            for (uint32_t i = 0; i < parts; i++) {
+                uint32_t off = bcn::ReadLe32(data + 32 + i * 4);
+                if (off + 16 <= size && std::memcmp(data + off, "SFI0", 4) == 0) {
+                    return bcn::ReadLe32(data + off + 8);
+                }
+            }
+            return 0u;
+        };
+        assert(readSfi0(bcn::kDxilWaveOpsCs65, sizeof(bcn::kDxilWaveOpsCs65)) == 0x80010u);
+        assert(readSfi0(bcn::kDxilInt64Cs65, sizeof(bcn::kDxilInt64Cs65)) == 0x20010u);
+
         // Wrong shader version / truncated buffer must fail validation
         assert(!bcn::ValidateDxilContainer(bcn::kDxilBindlessCs65, sizeof(bcn::kDxilBindlessCs65), 0x50060u));
         assert(!bcn::ValidateDxilContainer(bcn::kDxilBindlessCs65, 16, 0x50065u));
@@ -143,18 +159,21 @@ int main() {
 
         assert(notRunCount == 1);      // 1M rung emitted as not_run=1 without --dx12-heavy
         assert(reqSkipped > 10);       // Phases 0..7 skipped as required
-        assert(optSkipped == 6);       // Phase 5 typed_uav sweep + Phase 8 5 probes = 6 optional
+        assert(optSkipped == 15);      // Phase 5 typed_uav + Phase 8 (5 probes + 4 active) + Phase 9 (5) = 15 optional
         assert(bcn::ExitCode(0, reqSkipped) == 2);
 
         bool sawPhase0 = false, saw1MNotRun = false, sawPhase7 = false, sawPhase8 = false, sawPhase8Dgc = false;
+        bool sawPhase8VrsDraw = false, sawPhase9Pso = false;
         for (const auto& l : lines) {
             if (l.find("case=sim_phase0_device ") != std::string::npos && l.find("skipped=1 reason=device_unavailable") != std::string::npos) sawPhase0 = true;
             if (l.find("case=sim_phase1_heap_1m ") != std::string::npos && l.find("not_run=1") != std::string::npos) saw1MNotRun = true;
             if (l.find("case=sim_phase7_BC7_UNORM ") != std::string::npos && l.find("skipped=1 reason=device_unavailable") != std::string::npos) sawPhase7 = true;
             if (l.find("case=sim_phase8_mesh_shader ") != std::string::npos && l.find("skipped=1 reason=device_unavailable") != std::string::npos) sawPhase8 = true;
             if (l.find("case=sim_phase8_device_generated_commands ") != std::string::npos && l.find("skipped=1 reason=device_unavailable") != std::string::npos) sawPhase8Dgc = true;
+            if (l.find("case=sim_phase8_vrs_draw ") != std::string::npos && l.find("skipped=1 reason=device_unavailable") != std::string::npos) sawPhase8VrsDraw = true;
+            if (l.find("case=sim_phase9_pso_cache_burst ") != std::string::npos && l.find("skipped=1 reason=device_unavailable") != std::string::npos) sawPhase9Pso = true;
         }
-        assert(sawPhase0 && saw1MNotRun && sawPhase7 && sawPhase8 && sawPhase8Dgc);
+        assert(sawPhase0 && saw1MNotRun && sawPhase7 && sawPhase8 && sawPhase8Dgc && sawPhase8VrsDraw && sawPhase9Pso);
     }
 
     // 4. Validate --sim= x --formats= intersection filtering
@@ -175,6 +194,33 @@ int main() {
         assert(lines.size() == 2);
         assert(lines[0].find("sim_phase7_BC1_UNORM") != std::string::npos);
         assert(lines[1].find("sim_phase7_BC5_SNORM") != std::string::npos);
+    }
+
+    // 5. Validate --sim=phase9 filter emits exactly 5 optional Phase 9 rows in pure ASCII
+    {
+        char arg0[] = "BCnBench";
+        char arg1[] = "--api=dx12";
+        char arg2[] = "--sim=phase9";
+        char* argv[] = { arg0, arg1, arg2 };
+        bcn::Options opt = bcn::ParseOptions(3, argv);
+        assert(opt.error == nullptr);
+
+        bcn::Dx12ProbeReport failProbe{};
+        std::vector<std::string> lines;
+        int reqCount = 0;
+        bcn::AppendDeviceUnavailableSimRows(opt, failProbe, [&](const bcn::ResultRow& r, bool req) {
+            std::string line = bcn::FormatResult(r);
+            AssertAsciiOnly(line);
+            lines.push_back(line);
+            if (req) reqCount++;
+        });
+        assert(lines.size() == 5);
+        assert(reqCount == 0);
+        assert(lines[0].find("sim_phase9_wave_int64") != std::string::npos);
+        assert(lines[1].find("sim_phase9_rs11_dynamic_res") != std::string::npos);
+        assert(lines[2].find("sim_phase9_enhanced_barriers") != std::string::npos);
+        assert(lines[3].find("sim_phase9_tiled_sparse") != std::string::npos);
+        assert(lines[4].find("sim_phase9_pso_cache_burst") != std::string::npos);
     }
 
     std::printf("PASS: bcn_dx12_sim_test\n");

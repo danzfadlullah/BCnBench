@@ -9,8 +9,11 @@
 #include "bcn_bc6h.hpp"
 #include "bcn_core.hpp"
 #include "bcn_diag.hpp"
+#include "bcn_dxvk_d3d11.hpp"
+#include "bcn_dxvk_env.hpp"
 #include "bcn_png.hpp"
 #include "bcn_result.hpp"
+#include "bcn_unified_report.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -392,9 +395,10 @@ static float MaxDeltaAcrossChannels(const Delta& d, unsigned channels) {
 int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
                     const Options& opt, const char* out_path,
                     VerifySummary* summary_out) {
-    std::vector<std::string> lines;
+    IncrementalResultWriter writer;
+    writer.Open(out_path);
     auto emitLine = [&](const std::string& s) {
-        lines.push_back(s);
+        writer.WriteLine(s);
         OutputDebugStringA((s + "\n").c_str());
     };
 
@@ -415,26 +419,102 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
         dxgiDev->Release();
     }
 
+    const char* archStr = VariantArchTag();
+    {
+        char hdr[512];
+        std::snprintf(hdr, sizeof(hdr),
+            "%s 1.0.0 api=%s arch=%s adapter=%s mode=%s rt=%s%s%s%s%s%s",
+            VariantAppTitle(),
+            ApiTag(opt.api),
+            archStr,
+            adapterName.c_str(),
+            opt.quick ? "quick" : "full",
+            RtPrefName(opt.rt_pref),
+            opt.legacy ? " legacy=1" : "",
+            opt.force_bc ? " force_bc=1" : "",
+            opt.dump_png ? " dump_png=1" : "",
+            opt.heavy ? " heavy=1" : "",
+            opt.sim.empty() ? "" : (std::string(" sim=") + opt.sim).c_str());
+        emitLine(hdr);
+    }
+
     D3D_FEATURE_LEVEL devFl = dev->GetFeatureLevel();
     char flCaps[48];
     std::snprintf(flCaps, sizeof(flCaps), "fl=0x%x", (unsigned)devFl);
 
     ShaderDiagLog diag;
+    uint32_t contentHash = 2166136261u;
+    int passCount = 0;
+    int failCount = 0;
+    int skippedCount = 0;
+    int requiredSkippedCount = 0;
+    int infoSkippedCount = 0;
+    int notRunCount = 0;
+    int limitedCount = 0;
+    int totalUploads = 0;
+
+    FormatDiagStats perFmt[DIAG_COUNT]{};
+
+    auto mapDiagFamily = [](const std::string& fmtStr) -> int {
+        if (fmtStr.rfind("BC1", 0) == 0) return DIAG_BC1;
+        if (fmtStr.rfind("BC2", 0) == 0) return DIAG_BC2;
+        if (fmtStr.rfind("BC3", 0) == 0) return DIAG_BC3;
+        if (fmtStr.rfind("BC4", 0) == 0) return DIAG_BC4;
+        if (fmtStr.rfind("BC5", 0) == 0) return DIAG_BC5;
+        if (fmtStr.rfind("BC6H", 0) == 0) return DIAG_BC6H;
+        if (fmtStr.rfind("BC7", 0) == 0) return DIAG_BC7;
+        return -1;
+    };
+
+    auto recordRow = [&](const ResultRow& r, bool requiredIfSkipped) {
+        emitLine(FormatResult(r));
+        if (r.not_run) {
+            notRunCount++;
+            return;
+        }
+        int df = mapDiagFamily(r.fmt);
+        if (df >= 0 && df < DIAG_COUNT) {
+            perFmt[df].total++;
+            if (!r.skipped) {
+                if (r.max_delta > perFmt[df].max_delta) perFmt[df].max_delta = r.max_delta;
+                if (r.limit > perFmt[df].limit) perFmt[df].limit = r.limit;
+            }
+        }
+        if (r.skipped) {
+            skippedCount++;
+            if (requiredIfSkipped) requiredSkippedCount++;
+            else infoSkippedCount++;
+            if (df >= 0 && df < DIAG_COUNT) perFmt[df].skipped++;
+        } else {
+            bool ok = (r.max_delta <= r.limit && r.reason.empty());
+            if (ok) {
+                passCount++;
+                if (df >= 0 && df < DIAG_COUNT) perFmt[df].pass++;
+            } else {
+                failCount++;
+                if (df >= 0 && df < DIAG_COUNT) perFmt[df].fail++;
+            }
+        }
+        if (r.known_limitation || r.forced) limitedCount++;
+    };
+
     auto failExit = [&](const char* reason) -> int {
+        AppendDx11DeviceUnavailableRows(opt, recordRow);
+        emitLine(FormatEngageResultComment("dx11", CollectDxvkEngageInfo(API_DX11)));
         for (const auto& dl : diag.FormatAllLines()) emitLine(dl);
         emitLine(std::string("# error=") + reason);
-        emitLine("SUMMARY pass=0 fail=0 skipped=1 limited=0 uploads=0 exit=2");
-        HANDLE hf = CreateFileA(out_path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (hf != INVALID_HANDLE_VALUE) {
-            std::string fullText;
-            for (const auto& l : lines) fullText += l + "\r\n";
-            DWORD written = 0;
-            WriteFile(hf, fullText.data(), (DWORD)fullText.size(), &written, nullptr);
-            FlushFileBuffers(hf);
-            CloseHandle(hf);
+        emitLine(FormatSummary(passCount, failCount, skippedCount, limitedCount,
+                               totalUploads, std::max(1, requiredSkippedCount)));
+        writer.Close();
+        int ec = ExitCode(failCount, std::max(1, requiredSkippedCount));
+        if (summary_out) {
+            *summary_out = VerifySummary{
+                passCount, failCount, skippedCount, std::max(1, requiredSkippedCount),
+                limitedCount, totalUploads, ec, {}, notRunCount, infoSkippedCount
+            };
+            for (int i = 0; i < DIAG_COUNT; i++) summary_out->per_format[i] = perFmt[i];
         }
-        if (summary_out) *summary_out = VerifySummary{ 0, 0, 1, 1, 0, 0, 2, {} };
-        return 2;
+        return ec;
     };
 
     auto dx11RtSupported = [&](DXGI_FORMAT f) -> bool {
@@ -475,59 +555,13 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
     }
 
     VerifyPipeline pipe;
-    if (!pipe.Init(dev, &diag, flCaps)) {
-        return failExit("d3d11_shader_init_failed");
+    if (opt.sim.empty()) {
+        if (!pipe.Init(dev, &diag, flCaps)) {
+            return failExit("d3d11_shader_init_failed");
+        }
     }
 
-    uint32_t contentHash = 2166136261u;
-    int passCount = 0;
-    int failCount = 0;
-    int skippedCount = 0;
-    int requiredSkippedCount = 0;
-    int limitedCount = 0;
-    int totalUploads = 0;
-
-    FormatDiagStats perFmt[DIAG_COUNT]{};
-
-    auto mapDiagFamily = [](const std::string& fmtStr) -> int {
-        if (fmtStr.rfind("BC1", 0) == 0) return DIAG_BC1;
-        if (fmtStr.rfind("BC2", 0) == 0) return DIAG_BC2;
-        if (fmtStr.rfind("BC3", 0) == 0) return DIAG_BC3;
-        if (fmtStr.rfind("BC4", 0) == 0) return DIAG_BC4;
-        if (fmtStr.rfind("BC5", 0) == 0) return DIAG_BC5;
-        if (fmtStr.rfind("BC6H", 0) == 0) return DIAG_BC6H;
-        if (fmtStr.rfind("BC7", 0) == 0) return DIAG_BC7;
-        return -1;
-    };
-
-    auto recordRow = [&](const ResultRow& r, bool requiredIfSkipped) {
-        emitLine(FormatResult(r));
-        int df = mapDiagFamily(r.fmt);
-        if (df >= 0 && df < DIAG_COUNT) {
-            perFmt[df].total++;
-            if (!r.skipped) {
-                if (r.max_delta > perFmt[df].max_delta) perFmt[df].max_delta = r.max_delta;
-                if (r.limit > perFmt[df].limit) perFmt[df].limit = r.limit;
-            }
-        }
-        if (r.skipped) {
-            skippedCount++;
-            if (requiredIfSkipped) requiredSkippedCount++;
-            if (df >= 0 && df < DIAG_COUNT) perFmt[df].skipped++;
-        } else {
-            bool ok = (r.max_delta <= r.limit && r.reason.empty());
-            if (ok) {
-                passCount++;
-                if (df >= 0 && df < DIAG_COUNT) perFmt[df].pass++;
-            } else {
-                failCount++;
-                if (df >= 0 && df < DIAG_COUNT) perFmt[df].fail++;
-            }
-        }
-        if (r.known_limitation || r.forced) limitedCount++;
-    };
-
-    const auto& cases = VerificationCases(opt);
+    const auto& cases = opt.sim.empty() ? VerificationCases(opt) : std::vector<VerifyCase>{};
     for (const auto& vc : cases) {
         contentHash = Fnv1aStr(contentHash, vc.name);
         ResultRow row{};
@@ -822,7 +856,7 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
         recordRow(row, false);
     }
 
-    if (!opt.quick) {
+    if (!opt.quick && opt.sim.empty()) {
         // Explicit skipped BC1_RGB row (DXGI maps BC1 to RGBA)
         if (FormatEnabled(opt, "BC1_RGB")) {
             ResultRow r{};
@@ -1265,22 +1299,18 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
         }
     }
 
-    const char* archStr = VariantArchTag();
-    char hdr[512];
-    std::snprintf(hdr, sizeof(hdr),
-        "%s 1.0.0 api=%s arch=%s adapter=%s mode=%s rt=%s%s%s%s content=fnv1a:%08x uploads=%d",
-        VariantAppTitle(),
-        ApiTag(opt.api),
-        archStr,
-        adapterName.c_str(),
-        opt.quick ? "quick" : "full",
-        RtPrefName(opt.rt_pref),
-        opt.legacy ? " legacy=1" : "",
-        opt.force_bc ? " force_bc=1" : "",
-        opt.dump_png ? " dump_png=1" : "",
-        (unsigned)contentHash,
-        totalUploads);
-    OutputDebugStringA((std::string(hdr) + "\n").c_str());
+    // DX11 DXVK Real-Game Feature Suite (D11-0..D11-7)
+    Dx11DxvkProbe dxvkProbe{};
+    ProbeDx11DxvkCapabilities(dev, &dxvkProbe);
+    totalUploads += RunDx11DxvkSimulationPhases(
+        dev, ctx, opt, dxvkProbe, recordRow,
+        /*runPhases1To7=*/(!opt.quick || !opt.sim.empty()),
+        &diag);
+
+    char metaBuf[128];
+    std::snprintf(metaBuf, sizeof(metaBuf), "# content=fnv1a:%08x uploads=%d", (unsigned)contentHash, totalUploads);
+    emitLine(metaBuf);
+    emitLine(FormatEngageResultComment("dx11", CollectDxvkEngageInfo(API_DX11)));
 
     for (const auto& dl : diag.FormatAllLines()) {
         emitLine(dl);
@@ -1289,16 +1319,7 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
     std::string sumLine = FormatSummary(passCount, failCount, skippedCount, limitedCount,
                                         totalUploads, requiredSkippedCount);
     emitLine(sumLine);
-
-    HANDLE hf = CreateFileA(out_path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (hf != INVALID_HANDLE_VALUE) {
-        std::string fullText = std::string(hdr) + "\r\n";
-        for (const auto& l : lines) fullText += l + "\r\n";
-        DWORD written = 0;
-        WriteFile(hf, fullText.data(), (DWORD)fullText.size(), &written, nullptr);
-        FlushFileBuffers(hf);
-        CloseHandle(hf);
-    }
+    writer.Close();
 
     int exitCode = ExitCode(failCount, requiredSkippedCount);
     if (summary_out) {
@@ -1309,6 +1330,8 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
         summary_out->limited = limitedCount;
         summary_out->uploads = totalUploads;
         summary_out->exit_code = exitCode;
+        summary_out->not_run = notRunCount;
+        summary_out->info_skipped = infoSkippedCount;
         for (int i = 0; i < DIAG_COUNT; i++) summary_out->per_format[i] = perFmt[i];
     }
     return exitCode;

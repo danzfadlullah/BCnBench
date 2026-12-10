@@ -6,8 +6,11 @@
 
 #include "bcn_dx9.hpp"
 #include "bcn_diag.hpp"
+#include "bcn_dxvk_d3d9.hpp"
+#include "bcn_dxvk_env.hpp"
 #include "bcn_png.hpp"
 #include "bcn_result.hpp"
+#include "bcn_unified_report.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -268,6 +271,9 @@ void ProbeCapabilitiesDx9(ApiCapabilities* out) {
     rep += "BC6H (HDR)   | N/A (DX9) | Not exposed in Direct3D 9\r\n";
     rep += "BC7 (BPTC)   | N/A (DX9) | Not exposed in Direct3D 9\r\n";
     rep += "\r\nLegend: 0x01=TEX2D (D3DRTYPE_TEXTURE), 0x02=VOLTEX (D3DRTYPE_VOLUMETEXTURE), 0x04=SRGBREAD (D3DUSAGE_QUERY_SRGBREAD)\r\n";
+    Dx9DxvkProbe dxvkProbe{};
+    ProbeDx9DxvkCapabilities(d3d, dm.Format, &dxvkProbe);
+    rep += FormatDx9DxvkCapsSection(dxvkProbe);
     out->capsClipboardReport = rep;
     out->available = true;
 
@@ -683,74 +689,24 @@ static bool UploadDx9Tex2DMip(IDirect3DTexture9* tex, UINT level, const uint8_t*
 }
 
 int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* summary_out) {
-    std::vector<std::string> lines;
+    // Configure DXVK logs and opt-in DXVK_CONFIG BEFORE first D3D9 device creation (Decision 4 & 6)
+    PrepareDxvkVerifyEnvironment(opt, API_DX9);
+
+    IncrementalResultWriter writer;
+    writer.Open(out_path);
     auto emitLine = [&](const std::string& s) {
-        lines.push_back(s);
+        writer.WriteLine(s);
         OutputDebugStringA((s + "\n").c_str());
     };
 
     ShaderDiagLog diag;
-    auto failExit = [&](const char* reason) {
-        for (const auto& dl : diag.FormatAllLines()) {
-            emitLine(dl);
-        }
-        emitLine(std::string("# error=") + reason);
-        emitLine("SUMMARY pass=0 fail=0 skipped=1 limited=0 uploads=0 exit=2");
-        HANDLE hf = CreateFileA(out_path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (hf != INVALID_HANDLE_VALUE) {
-            std::string fullText;
-            for (const auto& l : lines) fullText += l + "\r\n";
-            DWORD written = 0;
-            WriteFile(hf, fullText.data(), (DWORD)fullText.size(), &written, nullptr);
-            FlushFileBuffers(hf);
-            CloseHandle(hf);
-        }
-        if (summary_out) *summary_out = VerifySummary{ 0, 0, 1, 1, 0, 0, 2, {} };
-        return 2;
-    };
-
-    PFN_Direct3DCreate9 pCreate9 = LoadD3D9Create();
-    if (!pCreate9) {
-        diag.Record("dx9", "d3d9_load", "d3d9.dll", (uint32_t)HRESULT_FROM_WIN32(GetLastError()), "none", "LoadLibrary(d3d9.dll) failed");
-        return failExit("d3d9_dll_missing");
-    }
-    IDirect3D9* d3d = pCreate9(D3D_SDK_VERSION);
-    if (!d3d) {
-        diag.Record("dx9", "d3d9_create", "D3D_SDK_VERSION", (uint32_t)E_FAIL, "none", "Direct3DCreate9 returned null");
-        return failExit("Direct3DCreate9_failed");
-    }
-
-    HWND dummy = CreateHiddenDx9Window();
-    IDirect3DDevice9* dev = nullptr;
-    D3DDISPLAYMODE dm{};
-    HRESULT devHr = S_OK;
-    if (!dummy || !CreateDx9DeviceOnHwnd(d3d, dummy, 64, 64, false, &dev, &dm, &devHr)) {
-        diag.Record("dx9", "create_device", "HAL", (uint32_t)devHr, "none",
-                    !dummy ? "CreateWindowA failed" : "IDirect3D9::CreateDevice failed");
-        if (dummy) DestroyWindow(dummy);
-        d3d->Release();
-        return failExit("d3d9_create_device_failed");
-    }
-
-    std::string adapterName = "Unknown D3D9 Adapter";
-    D3DADAPTER_IDENTIFIER9 ident{};
-    if (SUCCEEDED(d3d->GetAdapterIdentifier(D3DADAPTER_DEFAULT, 0, &ident)) && ident.Description[0]) {
-        adapterName = ident.Description;
-    }
-
-    Dx9VerifyPipe pipe;
-    if (!pipe.Init(d3d, dev, dm.Format, opt.rt_pref, &diag)) {
-        dev->Release();
-        DestroyWindow(dummy);
-        d3d->Release();
-        return failExit(pipe.rtUnsupported ? "rt_format_unsupported" : "d3d9_shader_init_failed");
-    }
-
     uint32_t contentHash = 2166136261u;
     int passCount = 0;
     int failCount = 0;
     int skippedCount = 0;
     int requiredSkippedCount = 0;
+    int infoSkippedCount = 0;
+    int notRunCount = 0;
     int limitedCount = 0;
     int totalUploads = 0;
     FormatDiagStats perFmt[DIAG_COUNT]{};
@@ -768,6 +724,10 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
 
     auto recordRow = [&](const ResultRow& r, bool requiredIfSkipped) {
         emitLine(FormatResult(r));
+        if (r.not_run) {
+            notRunCount++;
+            return;
+        }
         int df = mapDiagFamily(r.fmt);
         if (df >= 0 && df < DIAG_COUNT) {
             perFmt[df].total++;
@@ -779,6 +739,7 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
         if (r.skipped) {
             skippedCount++;
             if (requiredIfSkipped) requiredSkippedCount++;
+            else infoSkippedCount++;
             if (df >= 0 && df < DIAG_COUNT) perFmt[df].skipped++;
         } else {
             bool ok = (r.max_delta <= r.limit && r.reason.empty());
@@ -792,6 +753,90 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
         }
         if (r.known_limitation || r.forced) limitedCount++;
     };
+
+    bool headerEmitted = false;
+    auto emitHeader = [&](const std::string& adpName) {
+        if (headerEmitted) return;
+        headerEmitted = true;
+        char hdr[512];
+        std::snprintf(hdr, sizeof(hdr),
+            "%s 1.0.0 api=dx9 arch=%s adapter=%s mode=%s rt=%s%s%s%s%s%s",
+            VariantAppTitle(),
+            VariantArchTag(),
+            adpName.c_str(),
+            opt.quick ? "quick" : "full",
+            RtPrefName(opt.rt_pref),
+            opt.legacy ? " legacy=1" : "",
+            opt.force_bc ? " force_bc=1" : "",
+            opt.dump_png ? " dump_png=1" : "",
+            opt.heavy ? " heavy=1" : "",
+            opt.sim.empty() ? "" : (std::string(" sim=") + opt.sim).c_str());
+        emitLine(hdr);
+    };
+
+    auto failExit = [&](const char* reason, const std::string& adpName) -> int {
+        emitHeader(adpName);
+        AppendDx9DeviceUnavailableRows(opt, recordRow);
+        emitLine(FormatEngageResultComment("dx9", CollectDxvkEngageInfo(API_DX9)));
+        for (const auto& dl : diag.FormatAllLines()) {
+            emitLine(dl);
+        }
+        emitLine(std::string("# error=") + reason);
+        int effReqSkip = std::max(1, requiredSkippedCount);
+        emitLine(FormatSummary(passCount, failCount, skippedCount, limitedCount,
+                               totalUploads, effReqSkip));
+        writer.Close();
+        int ec = ExitCode(failCount, effReqSkip);
+        if (summary_out) {
+            *summary_out = VerifySummary{
+                passCount, failCount, skippedCount, effReqSkip,
+                limitedCount, totalUploads, ec, {}, notRunCount, infoSkippedCount
+            };
+            for (int i = 0; i < DIAG_COUNT; i++) summary_out->per_format[i] = perFmt[i];
+        }
+        return ec;
+    };
+
+    PFN_Direct3DCreate9 pCreate9 = LoadD3D9Create();
+    if (!pCreate9) {
+        diag.Record("dx9", "d3d9_load", "d3d9.dll", (uint32_t)HRESULT_FROM_WIN32(GetLastError()), "none", "LoadLibrary(d3d9.dll) failed");
+        return failExit("d3d9_dll_missing", "Unknown D3D9 Adapter");
+    }
+    IDirect3D9* d3d = pCreate9(D3D_SDK_VERSION);
+    if (!d3d) {
+        diag.Record("dx9", "d3d9_create", "D3D_SDK_VERSION", (uint32_t)E_FAIL, "none", "Direct3DCreate9 returned null");
+        return failExit("Direct3DCreate9_failed", "Unknown D3D9 Adapter");
+    }
+
+    std::string adapterName = "Unknown D3D9 Adapter";
+    D3DADAPTER_IDENTIFIER9 ident{};
+    if (SUCCEEDED(d3d->GetAdapterIdentifier(D3DADAPTER_DEFAULT, 0, &ident)) && ident.Description[0]) {
+        adapterName = ident.Description;
+    }
+
+    HWND dummy = CreateHiddenDx9Window();
+    IDirect3DDevice9* dev = nullptr;
+    D3DDISPLAYMODE dm{};
+    HRESULT devHr = S_OK;
+    if (!dummy || !CreateDx9DeviceOnHwnd(d3d, dummy, 64, 64, false, &dev, &dm, &devHr)) {
+        diag.Record("dx9", "create_device", "HAL", (uint32_t)devHr, "none",
+                    !dummy ? "CreateWindowA failed" : "IDirect3D9::CreateDevice failed");
+        if (dummy) DestroyWindow(dummy);
+        d3d->Release();
+        return failExit("d3d9_create_device_failed", adapterName);
+    }
+
+    emitHeader(adapterName);
+
+    Dx9VerifyPipe pipe;
+    if (opt.sim.empty()) {
+        if (!pipe.Init(d3d, dev, dm.Format, opt.rt_pref, &diag)) {
+            dev->Release();
+            DestroyWindow(dummy);
+            d3d->Release();
+            return failExit(pipe.rtUnsupported ? "rt_format_unsupported" : "d3d9_shader_init_failed", adapterName);
+        }
+    }
 
     auto computeRangeAndDelta = [](const float* rgba, int w, int h, unsigned chans, const RefImage& ref,
                                    float* rawMinOut, float* rawMaxOut) -> float {
@@ -818,7 +863,7 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
         return worst;
     };
 
-    const auto& cases = VerificationCases(opt);
+    const auto& cases = opt.sim.empty() ? VerificationCases(opt) : std::vector<VerifyCase>{};
     for (const auto& vc : cases) {
         contentHash = Dx9Fnv1aStr(contentHash, vc.name);
         ResultRow row{};
@@ -1067,7 +1112,7 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
         recordRow(row, false);
     }
 
-    if (!opt.quick) {
+    if (!opt.quick && opt.sim.empty()) {
         if (FormatEnabled(opt, "viewformat_dual")) {
             ResultRow r{};
             r.case_name = "viewformat_dual";
@@ -1280,20 +1325,18 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
         }
     }
 
-    char hdr[512];
-    std::snprintf(hdr, sizeof(hdr),
-        "%s 1.0.0 api=dx9 arch=%s adapter=%s mode=%s rt=%s%s%s%s content=fnv1a:%08x uploads=%d",
-        VariantAppTitle(),
-        VariantArchTag(),
-        adapterName.c_str(),
-        opt.quick ? "quick" : "full",
-        RtPrefName(opt.rt_pref),
-        opt.legacy ? " legacy=1" : "",
-        opt.force_bc ? " force_bc=1" : "",
-        opt.dump_png ? " dump_png=1" : "",
-        (unsigned)contentHash,
-        totalUploads);
-    OutputDebugStringA((std::string(hdr) + "\n").c_str());
+    // D3D9 DXVK Feature Suite (D9-0..D9-5; D9-4 runs last)
+    Dx9DxvkProbe dxvkProbe{};
+    ProbeDx9DxvkCapabilities(d3d, dm.Format, &dxvkProbe);
+    totalUploads += RunDx9DxvkSimulationPhases(
+        d3d, dev, dm.Format, opt, dxvkProbe, recordRow,
+        /*runPhases1To5=*/(!opt.quick || !opt.sim.empty()),
+        &diag);
+
+    char metaBuf[128];
+    std::snprintf(metaBuf, sizeof(metaBuf), "# content=fnv1a:%08x uploads=%d", (unsigned)contentHash, totalUploads);
+    emitLine(metaBuf);
+    emitLine(FormatEngageResultComment("dx9", CollectDxvkEngageInfo(API_DX9)));
 
     for (const auto& dl : diag.FormatAllLines()) {
         emitLine(dl);
@@ -1302,16 +1345,7 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
     std::string sumLine = FormatSummary(passCount, failCount, skippedCount, limitedCount,
                                         totalUploads, requiredSkippedCount);
     emitLine(sumLine);
-
-    HANDLE hf = CreateFileA(out_path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (hf != INVALID_HANDLE_VALUE) {
-        std::string fullText = std::string(hdr) + "\r\n";
-        for (const auto& l : lines) fullText += l + "\r\n";
-        DWORD written = 0;
-        WriteFile(hf, fullText.data(), (DWORD)fullText.size(), &written, nullptr);
-        FlushFileBuffers(hf);
-        CloseHandle(hf);
-    }
+    writer.Close();
 
     int exitCode = ExitCode(failCount, requiredSkippedCount);
     if (summary_out) {
@@ -1322,6 +1356,8 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
         summary_out->limited = limitedCount;
         summary_out->uploads = totalUploads;
         summary_out->exit_code = exitCode;
+        summary_out->not_run = notRunCount;
+        summary_out->info_skipped = infoSkippedCount;
         for (int i = 0; i < DIAG_COUNT; i++) summary_out->per_format[i] = perFmt[i];
     }
 

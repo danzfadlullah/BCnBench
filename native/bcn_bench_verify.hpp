@@ -176,6 +176,8 @@ struct VerifySummary {
     int uploads = 0;
     int exit_code = 0;
     FormatDiagStats per_format[DIAG_COUNT]{};
+    int not_run = 0;
+    int info_skipped = 0;
 };
 
 inline int CalcMaxMips(int w, int h) {

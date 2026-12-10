@@ -1,4 +1,4 @@
-// bcn_dx12_sim.hpp — DX12 Phase 0–8 real-game workload simulation & vkd3d-proton capability probe
+// bcn_dx12_sim.hpp — DX12 Phase 0-9 real-game workload simulation & vkd3d-proton capability probe
 #pragma once
 
 #include "bcn_options.hpp"
@@ -126,7 +126,7 @@ std::string FormatDx12CapsReport(const Dx12ProbeReport& rep, const char* appTitl
 
 using SimRowCallback = std::function<void(const ResultRow& row, bool requiredIfSkipped)>;
 
-// Emits full Phases 0–8 schema cleanly when device creation failed completely
+// Emits full Phases 0-9 schema cleanly when device creation failed completely
 // so RESULT files remain machine-parseable and end with exit=2.
 void AppendDeviceUnavailableSimRows(const Options& opt,
                                     const Dx12ProbeReport& probe,
@@ -144,7 +144,7 @@ Dx12ProbeReport ProbeDx12CapabilitiesFull(PFN_D3D12CreateDeviceFn createDeviceFn
                                           ID3D12Device** outDevice = nullptr,
                                           IDXGIFactory4** outFactory = nullptr);
 
-// Runs selected Phases 0–8 (filtered by opt.sim and intersected with opt.formats).
+// Runs selected Phases 0-9 (filtered by opt.sim and intersected with opt.formats).
 // Returns total GPU uploads performed by simulation phases.
 int RunDx12SimulationPhases(ID3D12Device* dev,
                             PFN_D3D12SerializeRootSignatureFn serializeRsFn,

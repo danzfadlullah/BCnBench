@@ -7,6 +7,8 @@ Generates:
   1. kDxilBindlessCs65 (cs_6_5): Phase 1 non-uniform bindless SRV/UAV probe
   2. kDxilMeshMs65     (ms_6_5): Phase 8 minimal mesh shader probe
   3. kDxilMeshPs65     (ps_6_5): Phase 8 minimal mesh pixel shader probe
+  4. kDxilWaveOpsCs65  (cs_6_5): Phase 9 SM 6.5 WaveOps compute probe
+  5. kDxilInt64Cs65    (cs_6_5): Phase 9 SM 6.5 Int64 compute probe
 """
 
 import math
@@ -188,12 +190,15 @@ CST_FLOAT = 6
 
 FN_DECLAREBLOCKS = 1
 FN_BINOP = 2
+FN_CAST = 3
 FN_RET = 10
 FN_EXTRACTVAL = 26
 FN_CALL = 34
 
 BINOP_ADD = 0
+BINOP_LSHR = 8
 BINOP_XOR = 12
+CAST_TRUNC = 0
 
 MD_STRING = 1
 MD_VALUE = 2
@@ -454,6 +459,12 @@ class DxilModuleBuilder:
                     lv = inst_vids[lhs_key] if isinstance(lhs_key, str) else lhs_key
                     rv = inst_vids[rhs_key] if isinstance(rhs_key, str) else rhs_key
                     w.emit_record(FN_BINOP, [cur_vid - lv, cur_vid - rv, binop_code])
+                    inst_vids[key] = cur_vid
+                    cur_vid += 1
+                elif kind == "cast":
+                    val_key, dest_ty, cast_op = ops
+                    vv = inst_vids[val_key] if isinstance(val_key, str) else val_key
+                    w.emit_record(FN_CAST, [cur_vid - vv, dest_ty, cast_op])
                     inst_vids[key] = cur_vid
                     cur_vid += 1
                 elif kind == "ret":
@@ -976,6 +987,200 @@ def build_mesh_ps_6_5() -> bytes:
     return build_dxbc_container([("SFI0", sfi0), ("ISG1", isg1), ("OSG1", osg1), ("PSV0", psv0), ("DXIL", dxil)])
 
 
+def build_wave_ops_cs_6_5() -> bytes:
+    m = DxilModuleBuilder()
+    t_void = m.t_void()
+    t_i1 = m.t_int(1)
+    t_i8 = m.t_int(8)
+    t_i32 = m.t_int(32)
+    t_i64 = m.t_int(64)
+    t_handle = m.t_struct_named("dx.types.Handle", [m.t_ptr(t_i8)])
+    t_rwsbuf_u = m.t_struct_named("struct.RWStructuredBuffer<unsigned int>", [t_i32])
+
+    t_main = m.t_fn(t_void, [])
+    t_create_handle = m.t_fn(t_handle, [t_i32, t_i8, t_i32, t_i32, t_i1])
+    t_wave_cnt = m.t_fn(t_i32, [t_i32])
+    t_wave_act = m.t_fn(t_i32, [t_i32, t_i32, t_i8, t_i8])
+    t_raw_store = m.t_fn(t_void, [t_i32, t_handle, t_i32, t_i32, t_i32, t_i32, t_i32, t_i32, t_i8, t_i32])
+
+    attr_main = m.add_attr_group(0, [18])       # nounwind
+    attr_ro = m.add_attr_group(1, [18, 23])     # nounwind readonly
+    attr_rn = m.add_attr_group(2, [18, 22])     # nounwind readnone
+
+    fn_main = m.add_fn("CSWave", t_main, False, attr_main)
+    fn_create = m.add_fn("dx.op.createHandle", t_create_handle, True, attr_ro)
+    fn_wcnt = m.add_fn("dx.op.waveGetLaneCount", t_wave_cnt, True, attr_rn)
+    fn_wact = m.add_fn("dx.op.waveActiveOp.i32", t_wave_act, True, attr_rn)
+    fn_rstore = m.add_fn("dx.op.rawBufferStore.i32", t_raw_store, True, attr_main)
+
+    c_op_ch = m.const_val_id(m.c_int(t_i32, 57))
+    c_op_wcnt = m.const_val_id(m.c_int(t_i32, 112))
+    c_op_wact = m.const_val_id(m.c_int(t_i32, 119))
+    c_op_rs = m.const_val_id(m.c_int(t_i32, 140))
+    c_cls_uav = m.const_val_id(m.c_int(t_i8, 1))
+    c_i32_0 = m.const_val_id(m.c_int(t_i32, 0))
+    c_i32_1 = m.const_val_id(m.c_int(t_i32, 1))
+    c_i32_4 = m.const_val_id(m.c_int(t_i32, 4))
+    c_i32_undef = m.const_val_id(m.c_undef(t_i32))
+    c_i8_0 = m.const_val_id(m.c_int(t_i8, 0))
+    c_i8_1 = m.const_val_id(m.c_int(t_i8, 1))
+    c_i1_0 = m.const_val_id(m.c_int(t_i1, 0))
+
+    cid_0 = m.c_int(t_i32, 0)
+    cid_1 = m.c_int(t_i32, 1)
+    cid_4 = m.c_int(t_i32, 4)
+    cid_5 = m.c_int(t_i32, 5)
+    cid_6 = m.c_int(t_i32, 6)
+    cid_12 = m.c_int(t_i32, 12)
+    cid_flags = m.c_int(t_i64, 0x80010)  # RawAndStructuredBuffers | WaveOps
+    cid_rwsbuf_undef = m.c_undef(m.t_ptr(t_rwsbuf_u))
+
+    m.functions[fn_main]["body"] = [
+        ("uav_h", "call", (attr_ro, fn_create, [c_op_ch, c_cls_uav, c_i32_0, c_i32_0, c_i1_0], True)),
+        ("wsum", "call", (attr_rn, fn_wact, [c_op_wact, c_i32_1, c_i8_0, c_i8_1], True)),
+        ("wcnt", "call", (attr_rn, fn_wcnt, [c_op_wcnt], True)),
+        ("st0", "call", (attr_main, fn_rstore, [c_op_rs, "uav_h", c_i32_0, c_i32_0, "wsum", c_i32_undef, c_i32_undef, c_i32_undef, c_i8_1, c_i32_4], False)),
+        ("st1", "call", (attr_main, fn_rstore, [c_op_rs, "uav_h", c_i32_1, c_i32_0, "wcnt", c_i32_undef, c_i32_undef, c_i32_undef, c_i8_1, c_i32_4], False)),
+        ("ret", "ret", ()),
+    ]
+
+    m.add_named_md("dx.version", [m.md_node([m.md_val_const(t_i32, cid_1), m.md_val_const(t_i32, cid_5)])])
+    m.add_named_md("dx.shaderModel", [m.md_node([m.md_str("cs"), m.md_val_const(t_i32, cid_6), m.md_val_const(t_i32, cid_5)])])
+
+    md_sbuf_tag = m.md_node([m.md_val_const(t_i32, cid_1), m.md_val_const(t_i32, cid_4)])
+    md_uav0 = m.md_node([
+        m.md_val_const(t_i32, cid_0),
+        m.md_val_const(m.t_ptr(t_rwsbuf_u), cid_rwsbuf_undef),
+        m.md_str("gOutput"),
+        m.md_val_const(t_i32, cid_0),
+        m.md_val_const(t_i32, cid_0),
+        m.md_val_const(t_i32, cid_1),
+        m.md_val_const(t_i32, cid_12),
+        m.md_val_const(t_i1, m.c_int(t_i1, 0)),
+        m.md_val_const(t_i1, m.c_int(t_i1, 0)),
+        m.md_val_const(t_i1, m.c_int(t_i1, 0)),
+        md_sbuf_tag,
+    ])
+    md_res = m.md_node([-1, m.md_node([md_uav0]), -1, -1])
+    m.add_named_md("dx.resources", [md_res])
+
+    md_nt = m.md_node([m.md_val_const(t_i32, cid_1), m.md_val_const(t_i32, cid_1), m.md_val_const(t_i32, cid_1)])
+    md_props = m.md_node([
+        m.md_val_const(t_i32, cid_0),
+        m.md_val_const(t_i64, cid_flags),
+        m.md_val_const(t_i32, cid_4),
+        md_nt,
+    ])
+    md_ep = m.md_node([m.md_val_fn(m.t_ptr(t_main), fn_main), m.md_str("CSWave"), -1, md_res, md_props])
+    m.add_named_md("dx.entryPoints", [md_ep])
+
+    bitcode = m.build_bitcode()
+    sfi0 = struct.pack("<Q", 0x80010)
+    isg1 = make_sig_chunk([])
+    osg1 = make_sig_chunk([])
+    psv0 = make_psv0_chunk(shader_stage=5, resources=[(5, 0, 0, 0, 12, 0)])
+    dxil = make_dxil_part(shader_kind=5, major=6, minor=5, dxil_ver_minor=5, bitcode=bitcode)
+    return build_dxbc_container([("SFI0", sfi0), ("ISG1", isg1), ("OSG1", osg1), ("PSV0", psv0), ("DXIL", dxil)])
+
+
+def build_int64_cs_6_5() -> bytes:
+    m = DxilModuleBuilder()
+    t_void = m.t_void()
+    t_i1 = m.t_int(1)
+    t_i8 = m.t_int(8)
+    t_i32 = m.t_int(32)
+    t_i64 = m.t_int(64)
+    t_handle = m.t_struct_named("dx.types.Handle", [m.t_ptr(t_i8)])
+    t_rwsbuf_u = m.t_struct_named("struct.RWStructuredBuffer<unsigned int>", [t_i32])
+
+    t_main = m.t_fn(t_void, [])
+    t_create_handle = m.t_fn(t_handle, [t_i32, t_i8, t_i32, t_i32, t_i1])
+    t_raw_store = m.t_fn(t_void, [t_i32, t_handle, t_i32, t_i32, t_i32, t_i32, t_i32, t_i32, t_i8, t_i32])
+
+    attr_main = m.add_attr_group(0, [18])       # nounwind
+    attr_ro = m.add_attr_group(1, [18, 23])     # nounwind readonly
+
+    fn_main = m.add_fn("CSInt64", t_main, False, attr_main)
+    fn_create = m.add_fn("dx.op.createHandle", t_create_handle, True, attr_ro)
+    fn_rstore = m.add_fn("dx.op.rawBufferStore.i32", t_raw_store, True, attr_main)
+
+    c_op_ch = m.const_val_id(m.c_int(t_i32, 57))
+    c_op_rs = m.const_val_id(m.c_int(t_i32, 140))
+    c_cls_uav = m.const_val_id(m.c_int(t_i8, 1))
+    c_i32_0 = m.const_val_id(m.c_int(t_i32, 0))
+    c_i32_1 = m.const_val_id(m.c_int(t_i32, 1))
+    c_i32_4 = m.const_val_id(m.c_int(t_i32, 4))
+    c_i32_undef = m.const_val_id(m.c_undef(t_i32))
+    c_i8_1 = m.const_val_id(m.c_int(t_i8, 1))
+    c_i1_0 = m.const_val_id(m.c_int(t_i1, 0))
+    c_i64_a = m.const_val_id(m.c_int(t_i64, 0x123456789ABCDEF0))
+    c_i64_b = m.const_val_id(m.c_int(t_i64, 0x0FEDCBA987654321))
+    c_i64_x = m.const_val_id(m.c_int(t_i64, 0x0000000100000002))
+    c_i64_32 = m.const_val_id(m.c_int(t_i64, 32))
+
+    cid_0 = m.c_int(t_i32, 0)
+    cid_1 = m.c_int(t_i32, 1)
+    cid_4 = m.c_int(t_i32, 4)
+    cid_5 = m.c_int(t_i32, 5)
+    cid_6 = m.c_int(t_i32, 6)
+    cid_12 = m.c_int(t_i32, 12)
+    cid_flags = m.c_int(t_i64, 0x20010)  # RawAndStructuredBuffers | Int64Ops
+    cid_rwsbuf_undef = m.c_undef(m.t_ptr(t_rwsbuf_u))
+
+    # sum64 = 0x123456789ABCDEF0 + 0x0FEDCBA987654321 = 0x2222222222222211
+    # xor64 = sum64 ^ 0x0000000100000002 = 0x2222222322222213
+    # lo32 = 0x22222213, hi32 = 0x22222223
+    m.functions[fn_main]["body"] = [
+        ("uav_h", "call", (attr_ro, fn_create, [c_op_ch, c_cls_uav, c_i32_0, c_i32_0, c_i1_0], True)),
+        ("sum64", "binop", (c_i64_a, c_i64_b, BINOP_ADD)),
+        ("xor64", "binop", ("sum64", c_i64_x, BINOP_XOR)),
+        ("lo32", "cast", ("xor64", t_i32, CAST_TRUNC)),
+        ("hi64", "binop", ("xor64", c_i64_32, BINOP_LSHR)),
+        ("hi32", "cast", ("hi64", t_i32, CAST_TRUNC)),
+        ("st0", "call", (attr_main, fn_rstore, [c_op_rs, "uav_h", c_i32_0, c_i32_0, "lo32", c_i32_undef, c_i32_undef, c_i32_undef, c_i8_1, c_i32_4], False)),
+        ("st1", "call", (attr_main, fn_rstore, [c_op_rs, "uav_h", c_i32_1, c_i32_0, "hi32", c_i32_undef, c_i32_undef, c_i32_undef, c_i8_1, c_i32_4], False)),
+        ("ret", "ret", ()),
+    ]
+
+    m.add_named_md("dx.version", [m.md_node([m.md_val_const(t_i32, cid_1), m.md_val_const(t_i32, cid_5)])])
+    m.add_named_md("dx.shaderModel", [m.md_node([m.md_str("cs"), m.md_val_const(t_i32, cid_6), m.md_val_const(t_i32, cid_5)])])
+
+    md_sbuf_tag = m.md_node([m.md_val_const(t_i32, cid_1), m.md_val_const(t_i32, cid_4)])
+    md_uav0 = m.md_node([
+        m.md_val_const(t_i32, cid_0),
+        m.md_val_const(m.t_ptr(t_rwsbuf_u), cid_rwsbuf_undef),
+        m.md_str("gOutput"),
+        m.md_val_const(t_i32, cid_0),
+        m.md_val_const(t_i32, cid_0),
+        m.md_val_const(t_i32, cid_1),
+        m.md_val_const(t_i32, cid_12),
+        m.md_val_const(t_i1, m.c_int(t_i1, 0)),
+        m.md_val_const(t_i1, m.c_int(t_i1, 0)),
+        m.md_val_const(t_i1, m.c_int(t_i1, 0)),
+        md_sbuf_tag,
+    ])
+    md_res = m.md_node([-1, m.md_node([md_uav0]), -1, -1])
+    m.add_named_md("dx.resources", [md_res])
+
+    md_nt = m.md_node([m.md_val_const(t_i32, cid_1), m.md_val_const(t_i32, cid_1), m.md_val_const(t_i32, cid_1)])
+    md_props = m.md_node([
+        m.md_val_const(t_i32, cid_0),
+        m.md_val_const(t_i64, cid_flags),
+        m.md_val_const(t_i32, cid_4),
+        md_nt,
+    ])
+    md_ep = m.md_node([m.md_val_fn(m.t_ptr(t_main), fn_main), m.md_str("CSInt64"), -1, md_res, md_props])
+    m.add_named_md("dx.entryPoints", [md_ep])
+
+    bitcode = m.build_bitcode()
+    sfi0 = struct.pack("<Q", 0x20010)
+    isg1 = make_sig_chunk([])
+    osg1 = make_sig_chunk([])
+    psv0 = make_psv0_chunk(shader_stage=5, resources=[(5, 0, 0, 0, 12, 0)])
+    dxil = make_dxil_part(shader_kind=5, major=6, minor=5, dxil_ver_minor=5, bitcode=bitcode)
+    return build_dxbc_container([("SFI0", sfi0), ("ISG1", isg1), ("OSG1", osg1), ("PSV0", psv0), ("DXIL", dxil)])
+
+
 def format_cpp_array(name: str, data: bytes) -> str:
     lines = [f"static constexpr uint8_t {name}[] = {{"]
     for i in range(0, len(data), 16):
@@ -990,6 +1195,8 @@ def main() -> None:
     cs = build_bindless_cs_6_5()
     ms = build_mesh_ms_6_5()
     ps = build_mesh_ps_6_5()
+    cs_wave = build_wave_ops_cs_6_5()
+    cs_int64 = build_int64_cs_6_5()
 
     out_path = os.path.join(os.path.dirname(__file__), "..", "native", "bcn_dx12_dxil.hpp")
     content = """// bcn_dx12_dxil.hpp — Precompiled SM 6.5 DXIL bytecode containers
@@ -1006,6 +1213,8 @@ namespace bcn {
     content += format_cpp_array("kDxilBindlessCs65", cs) + "\n\n"
     content += format_cpp_array("kDxilMeshMs65", ms) + "\n\n"
     content += format_cpp_array("kDxilMeshPs65", ps) + "\n\n"
+    content += format_cpp_array("kDxilWaveOpsCs65", cs_wave) + "\n\n"
+    content += format_cpp_array("kDxilInt64Cs65", cs_int64) + "\n\n"
     content += """inline uint32_t ReadLe32(const uint8_t* p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }

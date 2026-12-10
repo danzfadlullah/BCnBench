@@ -9,8 +9,10 @@
 #include "bcn_diag.hpp"
 #include "bcn_dx12.hpp"
 #include "bcn_dx12_sim.hpp"
+#include "bcn_dxvk_env.hpp"
 #include "bcn_png.hpp"
 #include "bcn_result.hpp"
+#include "bcn_unified_report.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -825,9 +827,13 @@ struct Dx12VerifyRuntime {
 };
 
 int RunVerificationDx12(const Options& opt, const char* out_path, VerifySummary* summary_out) {
-    std::vector<std::string> lines;
+    // Configure VKD3D/DXVK logs and opt-in VKD3D_CONFIG BEFORE device/probe creation (Decision 4 & 6)
+    PrepareDxvkVerifyEnvironment(opt, API_DX12);
+
+    IncrementalResultWriter writer;
+    writer.Open(out_path);
     auto emitLine = [&](const std::string& s) {
-        lines.push_back(s);
+        writer.WriteLine(s);
         OutputDebugStringA((s + "\n").c_str());
     };
 
@@ -856,6 +862,8 @@ int RunVerificationDx12(const Options& opt, const char* out_path, VerifySummary*
     int failCount = 0;
     int skippedCount = 0;
     int requiredSkippedCount = 0;
+    int infoSkippedCount = 0;
+    int notRunCount = 0;
     int limitedCount = 0;
     int totalUploads = 0;
     FormatDiagStats perFmt[DIAG_COUNT]{};
@@ -874,8 +882,7 @@ int RunVerificationDx12(const Options& opt, const char* out_path, VerifySummary*
     auto recordRow = [&](const ResultRow& r, bool requiredIfSkipped) {
         emitLine(FormatResult(r));
         if (r.not_run) {
-            // Omitted opt-in workload (e.g. 1M heap without --dx12-heavy):
-            // recorded in RESULT for schema completeness, never triggers pass/fail/exit=2.
+            notRunCount++;
             return;
         }
         int df = mapDiagFamily(r.fmt);
@@ -889,6 +896,7 @@ int RunVerificationDx12(const Options& opt, const char* out_path, VerifySummary*
         if (r.skipped) {
             skippedCount++;
             if (requiredIfSkipped) requiredSkippedCount++;
+            else infoSkippedCount++;
             if (df >= 0 && df < DIAG_COUNT) perFmt[df].skipped++;
         } else {
             bool ok = (r.max_delta <= r.limit && r.reason.empty());
@@ -903,17 +911,38 @@ int RunVerificationDx12(const Options& opt, const char* out_path, VerifySummary*
         if (r.known_limitation || r.forced) limitedCount++;
     };
 
+    bool headerEmitted = false;
+    auto emitHeader = [&](const std::string& adpName) {
+        if (headerEmitted) return;
+        headerEmitted = true;
+        char hdr[512];
+        std::snprintf(hdr, sizeof(hdr),
+            "%s 1.0.0 api=dx12 arch=%s adapter=%s mode=%s rt=%s%s%s%s%s%s%s",
+            VariantAppTitle(),
+            VariantArchTag(),
+            adpName.c_str(),
+            opt.quick ? "quick" : "full",
+            RtPrefName(opt.rt_pref),
+            opt.legacy ? " legacy=1" : "",
+            opt.force_bc ? " force_bc=1" : "",
+            opt.dump_png ? " dump_png=1" : "",
+            opt.heavy ? " heavy=1" : "",
+            opt.dx12_heavy ? " dx12_heavy=1" : "",
+            opt.sim.empty() ? "" : (std::string(" sim=") + opt.sim).c_str());
+        emitLine(hdr);
+    };
+
     auto failExitWithSchema = [&](const char* reason) {
+        emitHeader(probe.adapterName.empty() ? "Unknown D3D12 Adapter" : probe.adapterName);
         AppendDeviceUnavailableSimRows(opt, probe, recordRow);
+        emitLine(FormatEngageResultComment("dx12", CollectDxvkEngageInfo(API_DX12)));
         for (const auto& dl : diag.FormatAllLines()) {
             emitLine(dl);
         }
         emitLine(std::string("# error=") + reason);
         emitLine(FormatSummary(passCount, failCount, skippedCount, limitedCount,
                                totalUploads, requiredSkippedCount));
-        std::string fullText;
-        for (const auto& l : lines) fullText += l + "\r\n";
-        writeOutText(out_path, fullText);
+        writer.Close();
         int ec = ExitCode(failCount, requiredSkippedCount);
         if (ec == 0) ec = 2;
         if (summary_out) {
@@ -924,6 +953,8 @@ int RunVerificationDx12(const Options& opt, const char* out_path, VerifySummary*
             summary_out->limited = limitedCount;
             summary_out->uploads = totalUploads;
             summary_out->exit_code = ec;
+            summary_out->not_run = notRunCount;
+            summary_out->info_skipped = infoSkippedCount;
             for (int i = 0; i < DIAG_COUNT; i++) summary_out->per_format[i] = perFmt[i];
         }
         return ec;
@@ -937,6 +968,7 @@ int RunVerificationDx12(const Options& opt, const char* out_path, VerifySummary*
     }
 
     std::string adapterName = probe.adapterName;
+    emitHeader(adapterName);
     Dx12VerifyRuntime rt;
     if (!rt.Init(ldr, &diag)) return failExitWithSchema("d3d12_init_failed");
 
@@ -1735,22 +1767,10 @@ int RunVerificationDx12(const Options& opt, const char* out_path, VerifySummary*
         /*runPhases1To7=*/(!opt.quick || !opt.sim.empty()),
         /*runPhase8Probes=*/true);
 
-    char hdr[512];
-    std::snprintf(hdr, sizeof(hdr),
-        "%s 1.0.0 api=dx12 arch=%s adapter=%s mode=%s rt=%s%s%s%s%s%s content=fnv1a:%08x uploads=%d",
-        VariantAppTitle(),
-        VariantArchTag(),
-        adapterName.c_str(),
-        opt.quick ? "quick" : "full",
-        RtPrefName(opt.rt_pref),
-        opt.legacy ? " legacy=1" : "",
-        opt.force_bc ? " force_bc=1" : "",
-        opt.dump_png ? " dump_png=1" : "",
-        opt.dx12_heavy ? " dx12_heavy=1" : "",
-        opt.sim.empty() ? "" : (std::string(" sim=") + opt.sim).c_str(),
-        (unsigned)contentHash,
-        totalUploads);
-    OutputDebugStringA((std::string(hdr) + "\n").c_str());
+    char metaBuf[128];
+    std::snprintf(metaBuf, sizeof(metaBuf), "# content=fnv1a:%08x uploads=%d", (unsigned)contentHash, totalUploads);
+    emitLine(metaBuf);
+    emitLine(FormatEngageResultComment("dx12", CollectDxvkEngageInfo(API_DX12)));
 
     for (const auto& dl : diag.FormatAllLines()) {
         emitLine(dl);
@@ -1759,16 +1779,7 @@ int RunVerificationDx12(const Options& opt, const char* out_path, VerifySummary*
     std::string sumLine = FormatSummary(passCount, failCount, skippedCount, limitedCount,
                                         totalUploads, requiredSkippedCount);
     emitLine(sumLine);
-
-    HANDLE hf = CreateFileA(out_path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (hf != INVALID_HANDLE_VALUE) {
-        std::string fullText = std::string(hdr) + "\r\n";
-        for (const auto& l : lines) fullText += l + "\r\n";
-        DWORD written = 0;
-        WriteFile(hf, fullText.data(), (DWORD)fullText.size(), &written, nullptr);
-        FlushFileBuffers(hf);
-        CloseHandle(hf);
-    }
+    writer.Close();
 
     int exitCode = ExitCode(failCount, requiredSkippedCount);
     if (summary_out) {
@@ -1779,6 +1790,8 @@ int RunVerificationDx12(const Options& opt, const char* out_path, VerifySummary*
         summary_out->limited = limitedCount;
         summary_out->uploads = totalUploads;
         summary_out->exit_code = exitCode;
+        summary_out->not_run = notRunCount;
+        summary_out->info_skipped = infoSkippedCount;
         for (int i = 0; i < DIAG_COUNT; i++) summary_out->per_format[i] = perFmt[i];
     }
     return exitCode;

@@ -83,6 +83,8 @@ struct Options {
     bool force_bc = false;
     bool dump_png = false;
     bool dx12_heavy = false;
+    bool heavy = false;
+    bool api_all = false;
     std::string formats;
     std::string sim;
     const char* error = nullptr;
@@ -104,10 +106,18 @@ inline int ParseSimPhaseToken(const std::string& rawTok) {
     while (!tok.empty() && tok.back() == ' ') tok.pop_back();
     if (tok.empty()) return -1;
     if (EqualsIgnoreCaseAscii(tok.c_str(), "all")) return 99;
-    for (int p = 0; p <= 8; p++) {
+    for (int p = 0; p <= 9; p++) {
         char pbuf[16];
         std::snprintf(pbuf, sizeof(pbuf), "phase%d", p);
         if (EqualsIgnoreCaseAscii(tok.c_str(), pbuf)) return p;
+        if (p <= 5) {
+            std::snprintf(pbuf, sizeof(pbuf), "d9_%d", p);
+            if (EqualsIgnoreCaseAscii(tok.c_str(), pbuf)) return p;
+        }
+        if (p <= 7) {
+            std::snprintf(pbuf, sizeof(pbuf), "d11_%d", p);
+            if (EqualsIgnoreCaseAscii(tok.c_str(), pbuf)) return p;
+        }
     }
     return -1;
 }
@@ -120,7 +130,7 @@ inline Options ParseOptions(int argc, char** argv) {
         if (std::strcmp(arg, "--quick") == 0) {
             opt.quick = true;
             opt.verify = true;
-        } else if (std::strcmp(arg, "--full") == 0) {
+        } else if (std::strcmp(arg, "--full") == 0 || std::strcmp(arg, "--verify") == 0) {
             opt.full = true;
             opt.verify = true;
         } else if (std::strcmp(arg, "--legacy") == 0) {
@@ -129,8 +139,11 @@ inline Options ParseOptions(int argc, char** argv) {
             opt.force_bc = true;
         } else if (std::strcmp(arg, "--dump-png") == 0) {
             opt.dump_png = true;
-        } else if (std::strcmp(arg, "--dx12-heavy") == 0) {
+        } else if (std::strcmp(arg, "--dx12-heavy") == 0 ||
+                   std::strcmp(arg, "--dxvk-heavy") == 0 ||
+                   std::strcmp(arg, "--heavy") == 0) {
             opt.dx12_heavy = true;
+            opt.heavy = true;
         } else if (std::strncmp(arg, "--scene=", 8) == 0) {
             const char* val = arg + 8;
             if (EqualsIgnoreCaseAscii(val, "cube")) {
@@ -187,7 +200,7 @@ inline Options ParseOptions(int argc, char** argv) {
                 size_t len = (comma == std::string::npos) ? (s.size() - start) : (comma - start);
                 std::string tok = s.substr(start, len);
                 if (ParseSimPhaseToken(tok) < 0) {
-                    opt.error = "Invalid --sim= value (use phase0..phase8 or all)";
+                    opt.error = "Invalid --sim= value (use phase0..phase9, d9_0..5, d11_0..7, or all)";
                     return opt;
                 }
                 anyValid = true;
@@ -204,12 +217,18 @@ inline Options ParseOptions(int argc, char** argv) {
             const char* val = arg + 6;
             if (EqualsIgnoreCaseAscii(val, "dx9") || EqualsIgnoreCaseAscii(val, "d3d9")) {
                 opt.api = API_DX9;
+                opt.api_all = false;
             } else if (EqualsIgnoreCaseAscii(val, "dx11") || EqualsIgnoreCaseAscii(val, "d3d11")) {
                 opt.api = API_DX11;
+                opt.api_all = false;
             } else if (EqualsIgnoreCaseAscii(val, "dx12") || EqualsIgnoreCaseAscii(val, "d3d12")) {
                 opt.api = API_DX12;
+                opt.api_all = false;
+            } else if (EqualsIgnoreCaseAscii(val, "all")) {
+                opt.api_all = true;
+                opt.verify = true;
             } else {
-                opt.error = "Invalid --api= value (use dx9, dx11, or dx12)";
+                opt.error = "Invalid --api= value (use dx9, dx11, dx12, or all)";
                 return opt;
             }
         } else {
@@ -238,7 +257,7 @@ inline bool FormatEnabled(const Options& opt, const char* name) {
 }
 
 inline bool SimPhaseEnabled(const Options& opt, int phase) {
-    if (phase < 0 || phase > 8) return false;
+    if (phase < 0 || phase > 9) return false;
     if (opt.sim.empty()) return true;
     size_t start = 0;
     while (start <= opt.sim.size()) {

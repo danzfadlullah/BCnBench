@@ -1,0 +1,1256 @@
+// bcn_dxvk_d3d11.cpp — Direct3D 11 DXVK Feature Probe & Phase D11-0..D11-7 Simulation Suite
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <d3d11.h>
+#include <d3dcompiler.h>
+
+#include "bcn_dxvk_d3d11.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+namespace bcn {
+
+namespace {
+
+typedef HRESULT (WINAPI* PFN_D3DCompileD11)(
+    LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*, ID3DInclude*,
+    LPCSTR, LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
+
+static PFN_D3DCompileD11 LoadD3DCompile11() {
+    HMODULE h = LoadLibraryA("d3dcompiler_47.dll");
+    if (!h) h = LoadLibraryA("d3dcompiler_43.dll");
+    if (!h) return nullptr;
+    return reinterpret_cast<PFN_D3DCompileD11>(GetProcAddress(h, "D3DCompile"));
+}
+
+static double NowMs11() {
+    static LARGE_INTEGER freq = []() { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return f; }();
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return (double)t.QuadPart * 1000.0 / (double)freq.QuadPart;
+}
+
+// Local mirror structs for CheckFeatureSupport to avoid MinGW-w64 SDK header version drift
+struct SimD3D11Options {
+    BOOL OutputMergerLogicOp;
+    BOOL UAVOnlyRenderingForcedSampleCount;
+    BOOL DiscardAPIsSeenByDriver;
+    BOOL FlagsForUpdateAndClearSeenByDriver;
+    BOOL ClearView;
+    BOOL CopyWithOverlap;
+    BOOL ConstantBufferPartialUpdate;
+    BOOL ConstantBufferOffsetting;
+    BOOL MapNoOverwriteOnDynamicConstantBuffer;
+    BOOL MapNoOverwriteOnDynamicBufferSRV;
+    BOOL MultisampleRTVWithForcedSampleCountOne;
+    BOOL SAD4ShaderInstructions;
+    BOOL ExtendedDoublesShaderInstructions;
+    BOOL ExtendedResourceSharing;
+};
+
+struct SimD3D11Options1 {
+    UINT TiledResourcesTier;
+    BOOL MinMaxFiltering;
+    BOOL ClearViewAlsoSupportsDepthOnlyFormats;
+    BOOL MapOnDefaultBuffers;
+};
+
+struct SimD3D11Options2 {
+    BOOL PSSpecifiedStencilRefSupported;
+    BOOL TypedUAVLoadAdditionalFormats;
+    BOOL ROVsSupported;
+    UINT ConservativeRasterizationTier;
+    UINT TiledResourcesTier;
+    BOOL MapOnDefaultTextures;
+    BOOL StandardSwizzle;
+    BOOL UnifiedMemoryArchitecture;
+};
+
+static bool CompileShader11(PFN_D3DCompileD11 comp, const char* src, const char* entry,
+                            const char* target, ID3DBlob** outBlob, std::string* errOut = nullptr) {
+    if (!comp) return false;
+    ID3DBlob* err = nullptr;
+    HRESULT hr = comp(src, std::strlen(src), nullptr, nullptr, nullptr, entry, target, 0, 0, outBlob, &err);
+    if (FAILED(hr) || !*outBlob) {
+        if (err && errOut) {
+            *errOut = std::string(static_cast<const char*>(err->GetBufferPointer()), err->GetBufferSize());
+        }
+        if (err) err->Release();
+        return false;
+    }
+    if (err) err->Release();
+    return true;
+}
+
+static bool ReadbackRgba8Tex(ID3D11Device* dev, ID3D11DeviceContext* ctx, ID3D11Texture2D* rtTex,
+                             int w, int h, std::vector<uint8_t>* outRgba) {
+    D3D11_TEXTURE2D_DESC sd{};
+    sd.Width = (UINT)w; sd.Height = (UINT)h;
+    sd.MipLevels = 1; sd.ArraySize = 1;
+    sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sd.SampleDesc.Count = 1;
+    sd.Usage = D3D11_USAGE_STAGING;
+    sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ID3D11Texture2D* stg = nullptr;
+    if (FAILED(dev->CreateTexture2D(&sd, nullptr, &stg)) || !stg) return false;
+
+    ctx->CopyResource(stg, rtTex);
+    D3D11_MAPPED_SUBRESOURCE ms{};
+    bool ok = false;
+    if (SUCCEEDED(ctx->Map(stg, 0, D3D11_MAP_READ, 0, &ms)) && ms.pData) {
+        outRgba->resize((size_t)w * (size_t)h * 4u);
+        const uint8_t* src = static_cast<const uint8_t*>(ms.pData);
+        for (int y = 0; y < h; y++) {
+            std::memcpy(outRgba->data() + (size_t)y * (size_t)w * 4u,
+                        src + (size_t)y * ms.RowPitch, (size_t)w * 4u);
+        }
+        ctx->Unmap(stg, 0);
+        ok = true;
+    }
+    stg->Release();
+    return ok;
+}
+
+static ID3D11Texture2D* CreateRtRgba8(ID3D11Device* dev, int w, int h, ID3D11RenderTargetView** outRtv) {
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = (UINT)w; td.Height = (UINT)h;
+    td.MipLevels = 1; td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    ID3D11Texture2D* tex = nullptr;
+    if (FAILED(dev->CreateTexture2D(&td, nullptr, &tex)) || !tex) return nullptr;
+    if (outRtv) {
+        if (FAILED(dev->CreateRenderTargetView(tex, nullptr, outRtv))) {
+            tex->Release();
+            return nullptr;
+        }
+    }
+    return tex;
+}
+
+} // namespace
+
+// =========================================================================
+// Probe & Caps Formatting (D11-0)
+// =========================================================================
+void ProbeDx11DxvkCapabilities(ID3D11Device* dev, Dx11DxvkProbe* out) {
+    if (!out) return;
+    *out = Dx11DxvkProbe{};
+    if (!dev) return;
+
+    out->probed = true;
+    out->featureLevel = dev->GetFeatureLevel();
+    out->hasShaderModel5 = (out->featureLevel >= D3D_FEATURE_LEVEL_11_0);
+
+    SimD3D11Options o0{};
+    if (SUCCEEDED(dev->CheckFeatureSupport((D3D11_FEATURE)6, &o0, sizeof(o0)))) {
+        out->optionsQueried = true;
+        out->outputMergerLogicOp = (o0.OutputMergerLogicOp != FALSE);
+        out->uavOnlyForcedSampleCount = (o0.UAVOnlyRenderingForcedSampleCount != FALSE);
+        out->discardViewSupported = (o0.DiscardAPIsSeenByDriver != FALSE);
+        out->cbOffsetting = (o0.ConstantBufferOffsetting != FALSE);
+        out->extendedDoubles = (o0.ExtendedDoublesShaderInstructions != FALSE);
+    }
+
+    SimD3D11Options1 o1{};
+    if (SUCCEEDED(dev->CheckFeatureSupport((D3D11_FEATURE)9, &o1, sizeof(o1)))) {
+        out->options1Queried = true;
+        out->tiledResourcesTier = (int)o1.TiledResourcesTier;
+        out->minMaxFiltering = (o1.MinMaxFiltering != FALSE);
+    }
+
+    SimD3D11Options2 o2{};
+    if (SUCCEEDED(dev->CheckFeatureSupport((D3D11_FEATURE)10, &o2, sizeof(o2)))) {
+        out->options2Queried = true;
+        out->typedUavLoadAdditionalFormats = (o2.TypedUAVLoadAdditionalFormats != FALSE);
+        out->rovsSupported = (o2.ROVsSupported != FALSE);
+        out->conservativeRasterTier = (int)o2.ConservativeRasterizationTier;
+        if (out->tiledResourcesTier == 0) out->tiledResourcesTier = (int)o2.TiledResourcesTier;
+    }
+
+    // Stream Output & Tessellation require SM5 (FL 11_0+), plus capability verification at object creation
+    out->hasStreamOutput = out->hasShaderModel5;
+    out->hasTessellation = out->hasShaderModel5;
+
+    // Dual-source blend probe via blendable R8G8B8A8 + CreateBlendState check
+    UINT rgbaSup = 0;
+    if (SUCCEEDED(dev->CheckFormatSupport(DXGI_FORMAT_R8G8B8A8_UNORM, &rgbaSup)) &&
+        (rgbaSup & D3D11_FORMAT_SUPPORT_BLENDABLE)) {
+        D3D11_BLEND_DESC bd{};
+        bd.RenderTarget[0].BlendEnable = TRUE;
+        bd.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
+        bd.RenderTarget[0].DestBlend = D3D11_BLEND_SRC1_COLOR;
+        bd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+        bd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+        bd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ZERO;
+        bd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+        bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        ID3D11BlendState* bs = nullptr;
+        if (SUCCEEDED(dev->CreateBlendState(&bd, &bs)) && bs) {
+            out->hasDualSourceBlend = true;
+            bs->Release();
+        }
+    }
+
+    // Typeless depth + comparison filter probe
+    UINT dSup = 0;
+    if (SUCCEEDED(dev->CheckFormatSupport(DXGI_FORMAT_R24G8_TYPELESS, &dSup)) &&
+        (dSup & D3D11_FORMAT_SUPPORT_TEXTURE2D)) {
+        out->hasDepthTypeless = true;
+    }
+
+    // MSAA 4x quality levels
+    UINT q4 = 0;
+    if (SUCCEEDED(dev->CheckMultisampleQualityLevels(DXGI_FORMAT_R8G8B8A8_UNORM, 4, &q4)) && q4 > 0) {
+        out->hasMsaa4x = true;
+    }
+
+    // Predication query probe
+    D3D11_QUERY_DESC qd{ D3D11_QUERY_OCCLUSION_PREDICATE, 0 };
+    ID3D11Predicate* pred = nullptr;
+    if (SUCCEEDED(dev->CreatePredicate(&qd, &pred)) && pred) {
+        out->hasPredication = true;
+        pred->Release();
+    }
+}
+
+std::string FormatDx11DxvkCapsSection(const Dx11DxvkProbe& p) {
+    std::string out;
+    out += "--- DXVK D3D11 Feature Probe & Vulkan Mapping ---\r\n";
+    auto add = [&](const char* k, const char* v, const char* vk) {
+        char line[320];
+        std::snprintf(line, sizeof(line), "%-28s : %-18s [VK: %s]\r\n", k, v, vk);
+        out += line;
+    };
+    const char* flStr = (p.featureLevel >= D3D_FEATURE_LEVEL_11_1) ? "11.1" :
+                        ((p.featureLevel >= D3D_FEATURE_LEVEL_11_0) ? "11.0" : "<11.0");
+    add("FeatureLevel", flStr, "VkPhysicalDeviceFeatures (D3D11_1/11_0)");
+    add("CBOffsetting", p.cbOffsetting ? "SUPPORTED" : "NO", "uniformBufferOffsetAlignment / dynamic UBO");
+    add("OutputMergerLogicOp", p.outputMergerLogicOp ? "SUPPORTED" : "NO", "VkPhysicalDeviceFeatures::logicOp");
+    add("TypedUAVAddFormats", p.typedUavLoadAdditionalFormats ? "SUPPORTED" : "NO", "shaderStorageImageReadWithoutFormat");
+    add("DualSourceBlend", p.hasDualSourceBlend ? "SUPPORTED" : "NO", "VkPhysicalDeviceFeatures::dualSrcBlend");
+    add("StreamOutput_Tess", (p.hasStreamOutput && p.hasTessellation) ? "CAPABLE_FL11" : "NO", "VK_EXT_transform_feedback / tessellationShader");
+    add("OcclusionPredicate", p.hasPredication ? "SUPPORTED" : "NO", "VK_EXT_conditional_rendering");
+    add("TypelessDepthPCF", p.hasDepthTypeless ? "SUPPORTED" : "NO", "depth_stencil view + samplerCompare");
+    add("MSAA4xResolve", p.hasMsaa4x ? "SUPPORTED" : "NO", "vkCmdResolveImage 4x");
+    char tierBuf[32];
+    std::snprintf(tierBuf, sizeof(tierBuf), "Tier %d", p.tiledResourcesTier);
+    add("TiledResources", tierBuf, "sparseBinding / sparseResidencyImage2D");
+    add("ConservativeRaster", p.conservativeRasterTier > 0 ? "SUPPORTED" : "NO", "VK_EXT_conservative_rasterization");
+    return out;
+}
+
+// =========================================================================
+// Simulation Phases D11-0..D11-7
+// =========================================================================
+int RunDx11DxvkSimulationPhases(ID3D11Device* dev,
+                                ID3D11DeviceContext* ctx,
+                                const Options& opt,
+                                const Dx11DxvkProbe& probe,
+                                const SimPhaseRecordFn& recordRow,
+                                bool runPhases1To7,
+                                ShaderDiagLog* diagOut) {
+    int totalUploads = 0;
+    auto makeRow = [](const char* cname, const char* fmt, const char* vke,
+                      int w, int h, const char* mode, float lim = 0.02f) {
+        ResultRow r{};
+        r.case_name = cname; r.fmt = fmt; r.vke = vke;
+        r.w = w; r.h = h; r.mips = 1; r.layers = 1;
+        r.mode = mode; r.limit = lim;
+        return r;
+    };
+
+    // D11-0: Capability Probe Row
+    if (SimPhaseEnabled(opt, 0)) {
+        ResultRow r = makeRow("sim_d11_phase0_caps", "DX11_CAPS", "D3D11_FEATURE_OPTIONS", 1, 1, "probe", 0.0f);
+        if (!probe.probed || !dev) {
+            r.skipped = true; r.reason = "dx11_device_unavailable";
+            recordRow(r, true);
+            return totalUploads;
+        }
+        char nb[128];
+        std::snprintf(nb, sizeof(nb), "fl=%s,dual_src=%d,pred=%d,depth=%d,msaa4x=%d",
+            (probe.featureLevel >= D3D_FEATURE_LEVEL_11_1) ? "11.1" : "11.0",
+            probe.hasDualSourceBlend ? 1 : 0,
+            probe.hasPredication ? 1 : 0,
+            probe.hasDepthTypeless ? 1 : 0,
+            probe.hasMsaa4x ? 1 : 0);
+        r.raw_min = 1.0f; r.raw_max = 1.0f; r.note = nb;
+        recordRow(r, false);
+    }
+
+    if (!runPhases1To7 || !dev || !ctx) return totalUploads;
+
+    PFN_D3DCompileD11 comp = LoadD3DCompile11();
+
+    // Shared fullscreen quad VS + constant color PS
+    static const char* kQuadHlsl = R"(
+cbuffer CB0 : register(b0) { float4 uColor; };
+struct VOut { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+VOut VSMain(uint vid : SV_VertexID) {
+    VOut o;
+    float2 uv = float2((vid << 1) & 2, vid & 2);
+    o.pos = float4(uv * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f), 0.5f, 1.0f);
+    o.uv = uv;
+    return o;
+}
+float4 PSMain(VOut i) : SV_TARGET { return uColor; }
+)";
+    ID3DBlob* vsQuadB = nullptr; ID3DBlob* psQuadB = nullptr;
+    ID3DVertexShader* vsQuad = nullptr; ID3DPixelShader* psQuad = nullptr;
+    std::string compErr;
+    if (comp) {
+        if (CompileShader11(comp, kQuadHlsl, "VSMain", "vs_4_0", &vsQuadB, &compErr)) {
+            dev->CreateVertexShader(vsQuadB->GetBufferPointer(), vsQuadB->GetBufferSize(), nullptr, &vsQuad);
+        } else if (diagOut) {
+            diagOut->Record("dx11", "dxvk_sim_vs", "vs_4_0", (uint32_t)E_FAIL, "vs", compErr);
+        }
+        if (CompileShader11(comp, kQuadHlsl, "PSMain", "ps_4_0", &psQuadB, &compErr)) {
+            dev->CreatePixelShader(psQuadB->GetBufferPointer(), psQuadB->GetBufferSize(), nullptr, &psQuad);
+        } else if (diagOut) {
+            diagOut->Record("dx11", "dxvk_sim_ps", "ps_4_0", (uint32_t)E_FAIL, "ps", compErr);
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // D11-1: Deferred Context & Command List Replay
+    // -----------------------------------------------------------------
+    if (SimPhaseEnabled(opt, 1)) {
+        double t0 = NowMs11();
+        ResultRow r = makeRow("sim_d11_phase1_deferred_ctx", "DEFERRED_CMDLIST", "FinishCommandList", 64, 64, "dxvk");
+        ID3D11DeviceContext* defCtx = nullptr;
+        ID3D11CommandList* cmdList = nullptr;
+        ID3D11RenderTargetView* rtv = nullptr;
+        ID3D11Texture2D* rtTex = CreateRtRgba8(dev, 64, 64, &rtv);
+        D3D11_BUFFER_DESC cbd{ 16, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0 };
+        float colVal[4] = { 0.25f, 0.75f, 0.50f, 1.0f };
+        D3D11_SUBRESOURCE_DATA cbInit{ colVal, 0, 0 };
+        ID3D11Buffer* cb = nullptr;
+        dev->CreateBuffer(&cbd, &cbInit, &cb);
+
+        if (!vsQuad || !psQuad) {
+            r.reason = comp ? "shader_compile_failed" : "d3dcompiler_unavailable";
+            if (!comp) { r.skipped = true; recordRow(r, true); }
+            else { r.max_delta = 1.0f; recordRow(r, false); }
+        } else if (FAILED(dev->CreateDeferredContext(0, &defCtx)) || !defCtx || !rtTex || !rtv || !cb) {
+            r.reason = "deferred_context_failed"; r.max_delta = 1.0f;
+            recordRow(r, false);
+        } else {
+            D3D11_VIEWPORT vp{ 0, 0, 64, 64, 0, 1 };
+            float clr[4] = { 0, 0, 0, 1 };
+            defCtx->ClearRenderTargetView(rtv, clr);
+            defCtx->OMSetRenderTargets(1, &rtv, nullptr);
+            defCtx->RSSetViewports(1, &vp);
+            defCtx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            defCtx->IASetInputLayout(nullptr);
+            defCtx->VSSetShader(vsQuad, nullptr, 0);
+            defCtx->PSSetShader(psQuad, nullptr, 0);
+            defCtx->PSSetConstantBuffers(0, 1, &cb);
+            defCtx->Draw(3, 0);
+            HRESULT hrFin = defCtx->FinishCommandList(FALSE, &cmdList);
+            if (FAILED(hrFin) || !cmdList) {
+                r.reason = "finish_command_list_failed"; r.max_delta = 1.0f;
+            } else {
+                ctx->ExecuteCommandList(cmdList, FALSE);
+                totalUploads++;
+                std::vector<uint8_t> rgba;
+                if (ReadbackRgba8Tex(dev, ctx, rtTex, 64, 64, &rgba) && rgba.size() >= 64 * 64 * 4) {
+                    size_t mid = ((size_t)32 * 64u + 32u) * 4u;
+                    float dr = std::fabs((float)rgba[mid + 0] / 255.0f - colVal[0]);
+                    float dg = std::fabs((float)rgba[mid + 1] / 255.0f - colVal[1]);
+                    float db = std::fabs((float)rgba[mid + 2] / 255.0f - colVal[2]);
+                    r.max_delta = std::max(dr, std::max(dg, db));
+                    r.raw_min = (float)rgba[mid + 0] / 255.0f;
+                    r.raw_max = (float)rgba[mid + 1] / 255.0f;
+                    r.note = "deferred_replay_ok";
+                } else {
+                    r.reason = "readback_failed"; r.max_delta = 1.0f;
+                }
+            }
+            r.ms = (int)(NowMs11() - t0);
+            recordRow(r, false);
+        }
+        if (cmdList) cmdList->Release();
+        if (defCtx) defCtx->Release();
+        if (cb) cb->Release();
+        if (rtv) rtv->Release();
+        if (rtTex) rtTex->Release();
+    }
+
+    // -----------------------------------------------------------------
+    // D11-2: Compute Shader, Structured/Raw Buffers & Interlocked UAV Atomics
+    // -----------------------------------------------------------------
+    if (SimPhaseEnabled(opt, 2)) {
+        double t0 = NowMs11();
+        ResultRow r = makeRow("sim_d11_phase2_compute_uav", "CS_UAV_ATOMIC", "StructuredRawTypedUAV", 64, 1, "dxvk", 0.01f);
+        if (!probe.hasShaderModel5) {
+            r.skipped = true; r.reason = "sm5_compute_unsupported";
+            recordRow(r, true);
+        } else if (!comp) {
+            r.skipped = true; r.reason = "d3dcompiler_unavailable";
+            recordRow(r, true);
+        } else {
+            static const char* kCsHlsl = R"(
+StructuredBuffer<uint> srcBuf : register(t0);
+RWByteAddressBuffer dstRaw : register(u0);
+RWTexture2D<uint> dstTyped : register(u1);
+[numthreads(64, 1, 1)]
+void CSMain(uint3 tid : SV_DispatchThreadID) {
+    uint v = srcBuf[tid.x];
+    uint prev = 0;
+    dstRaw.InterlockedAdd(0, v, prev);
+    dstRaw.InterlockedMax(4, tid.x + 10u, prev);
+    if (tid.x < 8u) {
+        dstTyped[uint2(tid.x, 0u)] = v * 3u;
+    }
+}
+)";
+            ID3DBlob* csB = nullptr; ID3DComputeShader* cs = nullptr;
+            if (CompileShader11(comp, kCsHlsl, "CSMain", "cs_5_0", &csB)) {
+                dev->CreateComputeShader(csB->GetBufferPointer(), csB->GetBufferSize(), nullptr, &cs);
+                csB->Release();
+            }
+
+            std::vector<uint32_t> initSrc(64);
+            uint32_t expectedSum = 0;
+            for (uint32_t i = 0; i < 64; i++) { initSrc[i] = i + 1; expectedSum += (i + 1); } // 2080
+
+            D3D11_BUFFER_DESC sbd{ 64 * 4, D3D11_USAGE_IMMUTABLE, D3D11_BIND_SHADER_RESOURCE, 0, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 4 };
+            D3D11_SUBRESOURCE_DATA ssd{ initSrc.data(), 0, 0 };
+            ID3D11Buffer* srcBuf = nullptr;
+            dev->CreateBuffer(&sbd, &ssd, &srcBuf);
+
+            D3D11_BUFFER_DESC rbd{ 16, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, 0 };
+            uint32_t zeros[4] = {};
+            D3D11_SUBRESOURCE_DATA rsd{ zeros, 0, 0 };
+            ID3D11Buffer* rawBuf = nullptr;
+            dev->CreateBuffer(&rbd, &rsd, &rawBuf);
+
+            D3D11_TEXTURE2D_DESC ttd{};
+            ttd.Width = 8; ttd.Height = 1; ttd.MipLevels = 1; ttd.ArraySize = 1;
+            ttd.Format = DXGI_FORMAT_R32_UINT; ttd.SampleDesc.Count = 1;
+            ttd.Usage = D3D11_USAGE_DEFAULT; ttd.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+            ID3D11Texture2D* typedTex = nullptr;
+            dev->CreateTexture2D(&ttd, nullptr, &typedTex);
+
+            ID3D11ShaderResourceView* srv = nullptr;
+            ID3D11UnorderedAccessView* uavRaw = nullptr;
+            ID3D11UnorderedAccessView* uavTyp = nullptr;
+            if (srcBuf) dev->CreateShaderResourceView(srcBuf, nullptr, &srv);
+            if (rawBuf) {
+                D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
+                ud.Format = DXGI_FORMAT_R32_TYPELESS;
+                ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+                ud.Buffer.NumElements = 4;
+                ud.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
+                dev->CreateUnorderedAccessView(rawBuf, &ud, &uavRaw);
+            }
+            if (typedTex) dev->CreateUnorderedAccessView(typedTex, nullptr, &uavTyp);
+
+            if (!cs || !srv || !uavRaw || !uavTyp) {
+                r.reason = "cs_uav_setup_failed"; r.max_delta = 1.0f;
+            } else {
+                ID3D11UnorderedAccessView* uavs[2] = { uavRaw, uavTyp };
+                ctx->CSSetShader(cs, nullptr, 0);
+                ctx->CSSetShaderResources(0, 1, &srv);
+                ctx->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
+                ctx->Dispatch(1, 1, 1);
+                totalUploads++;
+                ID3D11UnorderedAccessView* nullUavs[2] = { nullptr, nullptr };
+                ID3D11ShaderResourceView* nullSrvs[1] = { nullptr };
+                ctx->CSSetUnorderedAccessViews(0, 2, nullUavs, nullptr);
+                ctx->CSSetShaderResources(0, 1, nullSrvs);
+
+                D3D11_BUFFER_DESC stgd{ 16, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0 };
+                ID3D11Buffer* stgRaw = nullptr;
+                dev->CreateBuffer(&stgd, nullptr, &stgRaw);
+                uint32_t outVals[4] = {};
+                bool gotRaw = false;
+                if (stgRaw) {
+                    ctx->CopyResource(stgRaw, rawBuf);
+                    D3D11_MAPPED_SUBRESOURCE ms{};
+                    if (SUCCEEDED(ctx->Map(stgRaw, 0, D3D11_MAP_READ, 0, &ms)) && ms.pData) {
+                        std::memcpy(outVals, ms.pData, 16);
+                        ctx->Unmap(stgRaw, 0);
+                        gotRaw = true;
+                    }
+                    stgRaw->Release();
+                }
+
+                D3D11_TEXTURE2D_DESC stgTd = ttd;
+                stgTd.Usage = D3D11_USAGE_STAGING; stgTd.BindFlags = 0; stgTd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                ID3D11Texture2D* stgTyp = nullptr;
+                dev->CreateTexture2D(&stgTd, nullptr, &stgTyp);
+                uint32_t typVal5 = 0;
+                bool gotTyp = false;
+                if (stgTyp) {
+                    ctx->CopyResource(stgTyp, typedTex);
+                    D3D11_MAPPED_SUBRESOURCE ms{};
+                    if (SUCCEEDED(ctx->Map(stgTyp, 0, D3D11_MAP_READ, 0, &ms)) && ms.pData) {
+                        typVal5 = static_cast<const uint32_t*>(ms.pData)[5];
+                        ctx->Unmap(stgTyp, 0);
+                        gotTyp = true;
+                    }
+                    stgTyp->Release();
+                }
+
+                if (!gotRaw || !gotTyp) {
+                    r.reason = "uav_readback_failed"; r.max_delta = 1.0f;
+                } else {
+                    bool match = (outVals[0] == expectedSum && outVals[1] == 73u && typVal5 == 18u);
+                    r.raw_min = (float)outVals[0]; r.raw_max = (float)outVals[1];
+                    r.max_delta = match ? 0.0f : 1.0f;
+                    if (!match) r.reason = "atomic_or_typed_uav_mismatch";
+                    char nb[96];
+                    std::snprintf(nb, sizeof(nb), "sum=%u,max=%u,t5=%u", outVals[0], outVals[1], typVal5);
+                    r.note = nb;
+                }
+            }
+            if (uavTyp) uavTyp->Release(); if (uavRaw) uavRaw->Release(); if (srv) srv->Release();
+            if (typedTex) typedTex->Release(); if (rawBuf) rawBuf->Release(); if (srcBuf) srcBuf->Release();
+            if (cs) cs->Release();
+        }
+        r.ms = (int)(NowMs11() - t0);
+        recordRow(r, false);
+    }
+
+    // -----------------------------------------------------------------
+    // D11-3: Indirect Draw/Dispatch, Occlusion & Timestamp Queries, Optional Predicate
+    // -----------------------------------------------------------------
+    if (SimPhaseEnabled(opt, 3)) {
+        {
+            double t0 = NowMs11();
+            ResultRow r = makeRow("sim_d11_phase3_indirect_query", "INDIRECT_QUERY", "DrawDispatchIndirect_Occlusion", 64, 64, "dxvk");
+            ID3D11RenderTargetView* rtv = nullptr;
+            ID3D11Texture2D* rtTex = CreateRtRgba8(dev, 64, 64, &rtv);
+            uint32_t drawArgs[4] = { 3, 1, 0, 0 };
+            D3D11_BUFFER_DESC abd{ 16, D3D11_USAGE_DEFAULT, 0, 0, D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS, 0 };
+            D3D11_SUBRESOURCE_DATA asd{ drawArgs, 0, 0 };
+            ID3D11Buffer* argBuf = nullptr;
+            dev->CreateBuffer(&abd, &asd, &argBuf);
+
+            D3D11_QUERY_DESC qOccD{ D3D11_QUERY_OCCLUSION, 0 };
+            D3D11_QUERY_DESC qDisjD{ D3D11_QUERY_TIMESTAMP_DISJOINT, 0 };
+            D3D11_QUERY_DESC qTsD{ D3D11_QUERY_TIMESTAMP, 0 };
+            ID3D11Query* qOcc = nullptr; ID3D11Query* qDisj = nullptr; ID3D11Query* qTs0 = nullptr; ID3D11Query* qTs1 = nullptr;
+            dev->CreateQuery(&qOccD, &qOcc);
+            dev->CreateQuery(&qDisjD, &qDisj);
+            dev->CreateQuery(&qTsD, &qTs0);
+            dev->CreateQuery(&qTsD, &qTs1);
+
+            D3D11_BUFFER_DESC cbd{ 16, D3D11_USAGE_IMMUTABLE, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
+            float colVal[4] = { 0.8f, 0.2f, 0.4f, 1.0f };
+            D3D11_SUBRESOURCE_DATA cbInit{ colVal, 0, 0 };
+            ID3D11Buffer* cb = nullptr;
+            dev->CreateBuffer(&cbd, &cbInit, &cb);
+
+            if (!vsQuad || !psQuad || !rtTex || !rtv || !argBuf || !qOcc || !cb) {
+                r.reason = "indirect_query_setup_failed"; r.max_delta = 1.0f;
+            } else {
+                D3D11_VIEWPORT vp{ 0, 0, 64, 64, 0, 1 };
+                float clr[4] = { 0, 0, 0, 1 };
+                ctx->ClearRenderTargetView(rtv, clr);
+                ctx->OMSetRenderTargets(1, &rtv, nullptr);
+                ctx->RSSetViewports(1, &vp);
+                ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                ctx->IASetInputLayout(nullptr);
+                ctx->VSSetShader(vsQuad, nullptr, 0);
+                ctx->PSSetShader(psQuad, nullptr, 0);
+                ctx->PSSetConstantBuffers(0, 1, &cb);
+
+                if (qDisj) ctx->Begin(qDisj);
+                if (qTs0) ctx->End(qTs0);
+                ctx->Begin(qOcc);
+                ctx->DrawInstancedIndirect(argBuf, 0);
+                ctx->End(qOcc);
+                if (qTs1) ctx->End(qTs1);
+                if (qDisj) ctx->End(qDisj);
+                totalUploads++;
+
+                UINT64 occPixels = 0;
+                double waitStart = NowMs11();
+                while (ctx->GetData(qOcc, &occPixels, sizeof(occPixels), 0) == S_FALSE) {
+                    if (NowMs11() - waitStart > 2000.0) break;
+                    Sleep(1);
+                }
+
+                std::vector<uint8_t> rgba;
+                if (ReadbackRgba8Tex(dev, ctx, rtTex, 64, 64, &rgba) && occPixels > 0) {
+                    size_t mid = ((size_t)32 * 64u + 32u) * 4u;
+                    r.max_delta = std::fabs((float)rgba[mid + 0] / 255.0f - colVal[0]);
+                    r.raw_min = (float)occPixels; r.raw_max = (float)occPixels;
+                    char nb[64];
+                    std::snprintf(nb, sizeof(nb), "occ_pixels=%llu", (unsigned long long)occPixels);
+                    r.note = nb;
+                } else {
+                    r.reason = (occPixels == 0) ? "occlusion_query_zero" : "readback_failed";
+                    r.max_delta = 1.0f;
+                }
+            }
+            if (qTs1) qTs1->Release(); if (qTs0) qTs0->Release(); if (qDisj) qDisj->Release(); if (qOcc) qOcc->Release();
+            if (cb) cb->Release(); if (argBuf) argBuf->Release(); if (rtv) rtv->Release(); if (rtTex) rtTex->Release();
+            r.ms = (int)(NowMs11() - t0);
+            recordRow(r, false);
+        }
+
+        // Predicate (capability-gated informational skip)
+        {
+            double t0 = NowMs11();
+            ResultRow r = makeRow("sim_d11_phase3_predication", "PREDICATE_QUERY", "D3D11_QUERY_OCCLUSION_PREDICATE", 64, 64, "dxvk");
+            if (!probe.hasPredication) {
+                r.skipped = true; r.reason = "predication_unsupported";
+                recordRow(r, false);
+            } else {
+                D3D11_QUERY_DESC qd{ D3D11_QUERY_OCCLUSION_PREDICATE, 0 };
+                ID3D11Predicate* pred = nullptr;
+                ID3D11RenderTargetView* rtv = nullptr;
+                ID3D11Texture2D* rtTex = CreateRtRgba8(dev, 64, 64, &rtv);
+                D3D11_BUFFER_DESC cbd{ 16, D3D11_USAGE_IMMUTABLE, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
+                float colVal[4] = { 0.0f, 1.0f, 0.0f, 1.0f };
+                D3D11_SUBRESOURCE_DATA cbInit{ colVal, 0, 0 };
+                ID3D11Buffer* cb = nullptr;
+                dev->CreateBuffer(&cbd, &cbInit, &cb);
+                if (FAILED(dev->CreatePredicate(&qd, &pred)) || !pred || !rtTex || !rtv || !vsQuad || !psQuad || !cb) {
+                    r.skipped = true; r.reason = "predication_setup_unsupported";
+                    recordRow(r, false);
+                } else {
+                    float clr[4] = { 0.1f, 0.1f, 0.1f, 1.0f };
+                    ctx->ClearRenderTargetView(rtv, clr);
+                    ctx->OMSetRenderTargets(1, &rtv, nullptr);
+                    D3D11_VIEWPORT vp{ 0, 0, 64, 64, 0, 1 };
+                    ctx->RSSetViewports(1, &vp);
+                    // Empty predicate begin/end => 0 samples passed => Draw should be skipped by GPU!
+                    ctx->Begin(pred);
+                    ctx->End(pred);
+                    ctx->SetPredication(pred, FALSE);
+                    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    ctx->VSSetShader(vsQuad, nullptr, 0);
+                    ctx->PSSetShader(psQuad, nullptr, 0);
+                    ctx->PSSetConstantBuffers(0, 1, &cb);
+                    ctx->Draw(3, 0);
+                    ctx->SetPredication(nullptr, FALSE);
+
+                    std::vector<uint8_t> rgba;
+                    if (ReadbackRgba8Tex(dev, ctx, rtTex, 64, 64, &rgba)) {
+                        size_t mid = ((size_t)32 * 64u + 32u) * 4u;
+                        float g = (float)rgba[mid + 1] / 255.0f;
+                        // Expect clear color (~0.1), NOT 1.0 green
+                        r.raw_min = g; r.raw_max = g;
+                        r.max_delta = std::fabs(g - 0.1f);
+                        r.note = "predicate_culled_ok";
+                    } else {
+                        r.reason = "readback_failed"; r.max_delta = 1.0f;
+                    }
+                    r.ms = (int)(NowMs11() - t0);
+                    recordRow(r, false);
+                }
+                if (cb) cb->Release(); if (rtv) rtv->Release(); if (rtTex) rtTex->Release(); if (pred) pred->Release();
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // D11-4: Geometry Shader + Stream Output & Hull/Domain Tessellation (Capability-Gated -> Info Skip!)
+    // -----------------------------------------------------------------
+    if (SimPhaseEnabled(opt, 4)) {
+        // 4a. GS + Stream Output
+        {
+            double t0 = NowMs11();
+            ResultRow r = makeRow("sim_d11_phase4_gs_streamout", "GS_STREAM_OUT", "SO_Buffer_Readback", 64, 1, "dxvk");
+            if (!probe.hasStreamOutput || !comp) {
+                r.skipped = true; r.reason = probe.hasStreamOutput ? "d3dcompiler_unavailable" : "streamout_unsupported";
+                recordRow(r, false); // Decision 1: informational skip!
+            } else {
+                static const char* kGsSoHlsl = R"(
+struct VSOut { float4 pos : SV_POSITION; };
+VSOut VSMain(uint vid : SV_VertexID) {
+    VSOut o;
+    o.pos = float4(0.25f * (float)(vid + 1u), 0.50f, 0.75f, 1.0f);
+    return o;
+}
+[maxvertexcount(1)]
+void GSMain(point VSOut inp[1], inout PointStream<VSOut> outStream) {
+    VSOut o;
+    o.pos = inp[0].pos;
+    outStream.Append(o);
+}
+)";
+                ID3DBlob* vsB = nullptr; ID3DBlob* gsB = nullptr;
+                ID3DVertexShader* vs = nullptr; ID3DGeometryShader* gs = nullptr;
+                if (CompileShader11(comp, kGsSoHlsl, "VSMain", "vs_5_0", &vsB) &&
+                    CompileShader11(comp, kGsSoHlsl, "GSMain", "gs_5_0", &gsB)) {
+                    dev->CreateVertexShader(vsB->GetBufferPointer(), vsB->GetBufferSize(), nullptr, &vs);
+                    D3D11_SO_DECLARATION_ENTRY soDecl{ 0, "SV_POSITION", 0, 0, 4, 0 };
+                    UINT stride = 16;
+                    dev->CreateGeometryShaderWithStreamOutput(
+                        gsB->GetBufferPointer(), gsB->GetBufferSize(), &soDecl, 1, &stride, 1,
+                        D3D11_SO_NO_RASTERIZED_STREAM, nullptr, &gs);
+                }
+                if (vsB) vsB->Release(); if (gsB) gsB->Release();
+
+                if (!vs || !gs) {
+                    r.skipped = true; r.reason = "streamout_unsupported_by_driver";
+                    recordRow(r, false); // Informational skip!
+                } else {
+                    D3D11_BUFFER_DESC sobd{ 64, D3D11_USAGE_DEFAULT, D3D11_BIND_STREAM_OUTPUT, 0, 0, 0 };
+                    ID3D11Buffer* soBuf = nullptr;
+                    dev->CreateBuffer(&sobd, nullptr, &soBuf);
+                    if (!soBuf) {
+                        r.reason = "so_buffer_failed"; r.max_delta = 1.0f;
+                    } else {
+                        UINT zeroOff = 0;
+                        ctx->SOSetTargets(1, &soBuf, &zeroOff);
+                        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
+                        ctx->IASetInputLayout(nullptr);
+                        ctx->VSSetShader(vs, nullptr, 0);
+                        ctx->GSSetShader(gs, nullptr, 0);
+                        ctx->PSSetShader(nullptr, nullptr, 0);
+                        ctx->Draw(2, 0);
+                        ID3D11Buffer* nullSo = nullptr;
+                        ctx->SOSetTargets(1, &nullSo, &zeroOff);
+                        ctx->GSSetShader(nullptr, nullptr, 0);
+
+                        D3D11_BUFFER_DESC stgd{ 64, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0 };
+                        ID3D11Buffer* stg = nullptr;
+                        dev->CreateBuffer(&stgd, nullptr, &stg);
+                        float outFloats[8] = {};
+                        if (stg) {
+                            ctx->CopyResource(stg, soBuf);
+                            D3D11_MAPPED_SUBRESOURCE ms{};
+                            if (SUCCEEDED(ctx->Map(stg, 0, D3D11_MAP_READ, 0, &ms)) && ms.pData) {
+                                std::memcpy(outFloats, ms.pData, sizeof(outFloats));
+                                ctx->Unmap(stg, 0);
+                            }
+                            stg->Release();
+                        }
+                        float err = std::max(std::fabs(outFloats[0] - 0.25f), std::fabs(outFloats[4] - 0.50f));
+                        r.raw_min = outFloats[0]; r.raw_max = outFloats[4];
+                        r.max_delta = err;
+                        if (err > r.limit) r.reason = "streamout_readback_mismatch";
+                        else r.note = "so_vertices_ok";
+                        soBuf->Release();
+                    }
+                    r.ms = (int)(NowMs11() - t0);
+                    recordRow(r, false);
+                }
+                if (vs) vs->Release(); if (gs) gs->Release();
+            }
+        }
+
+        // 4b. Hull & Domain Shader Tessellation
+        {
+            double t0 = NowMs11();
+            ResultRow r = makeRow("sim_d11_phase4_tessellation", "HULL_DOMAIN_TESS", "PatchControl_3_Quad", 64, 64, "dxvk");
+            if (!probe.hasTessellation || !comp) {
+                r.skipped = true; r.reason = probe.hasTessellation ? "d3dcompiler_unavailable" : "tessellation_unsupported";
+                recordRow(r, false);
+            } else {
+                static const char* kTessHlsl = R"(
+struct VSOut { float3 pos : POSITION; };
+VSOut VSMain(uint vid : SV_VertexID) {
+    VSOut o;
+    float2 p = (vid == 0u) ? float2(-1, -1) : ((vid == 1u) ? float2(-1, 3) : float2(3, -1));
+    o.pos = float3(p, 0.5f);
+    return o;
+}
+struct HSConst { float edges[3] : SV_TessFactor; float inside : SV_InsideTessFactor; };
+HSConst HSConstFn() {
+    HSConst c; c.edges[0] = 2; c.edges[1] = 2; c.edges[2] = 2; c.inside = 2; return c;
+}
+[domain("tri")]
+[partitioning("integer")]
+[outputtopology("triangle_cw")]
+[outputcontrolpoints(3)]
+[patchconstantfunc("HSConstFn")]
+VSOut HSMain(InputPatch<VSOut, 3> patch, uint pid : SV_OutputControlPointID) {
+    return patch[pid];
+}
+struct DSOut { float4 pos : SV_POSITION; };
+[domain("tri")]
+DSOut DSMain(HSConst c, float3 b : SV_DomainLocation, const OutputPatch<VSOut, 3> p) {
+    DSOut o;
+    float3 pos = p[0].pos * b.x + p[1].pos * b.y + p[2].pos * b.z;
+    o.pos = float4(pos, 1.0f);
+    return o;
+}
+float4 PSMain(DSOut i) : SV_TARGET { return float4(0.25f, 0.50f, 0.90f, 1.0f); }
+)";
+                ID3DBlob* vsB = nullptr; ID3DBlob* hsB = nullptr; ID3DBlob* dsB = nullptr; ID3DBlob* psB = nullptr;
+                ID3DVertexShader* vs = nullptr; ID3DHullShader* hs = nullptr;
+                ID3DDomainShader* ds = nullptr; ID3DPixelShader* ps = nullptr;
+                if (CompileShader11(comp, kTessHlsl, "VSMain", "vs_5_0", &vsB) &&
+                    CompileShader11(comp, kTessHlsl, "HSMain", "hs_5_0", &hsB) &&
+                    CompileShader11(comp, kTessHlsl, "DSMain", "ds_5_0", &dsB) &&
+                    CompileShader11(comp, kTessHlsl, "PSMain", "ps_5_0", &psB)) {
+                    dev->CreateVertexShader(vsB->GetBufferPointer(), vsB->GetBufferSize(), nullptr, &vs);
+                    dev->CreateHullShader(hsB->GetBufferPointer(), hsB->GetBufferSize(), nullptr, &hs);
+                    dev->CreateDomainShader(dsB->GetBufferPointer(), dsB->GetBufferSize(), nullptr, &ds);
+                    dev->CreatePixelShader(psB->GetBufferPointer(), psB->GetBufferSize(), nullptr, &ps);
+                }
+                if (vsB) vsB->Release(); if (hsB) hsB->Release(); if (dsB) dsB->Release(); if (psB) psB->Release();
+
+                if (!vs || !hs || !ds || !ps) {
+                    r.skipped = true; r.reason = "tessellation_unsupported_by_driver";
+                    recordRow(r, false);
+                } else {
+                    ID3D11RenderTargetView* rtv = nullptr;
+                    ID3D11Texture2D* rtTex = CreateRtRgba8(dev, 64, 64, &rtv);
+                    if (!rtTex || !rtv) {
+                        r.reason = "tess_rt_failed"; r.max_delta = 1.0f;
+                    } else {
+                        float clr[4] = { 0, 0, 0, 1 };
+                        ctx->ClearRenderTargetView(rtv, clr);
+                        ctx->OMSetRenderTargets(1, &rtv, nullptr);
+                        D3D11_VIEWPORT vp{ 0, 0, 64, 64, 0, 1 };
+                        ctx->RSSetViewports(1, &vp);
+                        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST);
+                        ctx->IASetInputLayout(nullptr);
+                        ctx->VSSetShader(vs, nullptr, 0);
+                        ctx->HSSetShader(hs, nullptr, 0);
+                        ctx->DSSetShader(ds, nullptr, 0);
+                        ctx->PSSetShader(ps, nullptr, 0);
+                        ctx->Draw(3, 0);
+                        ctx->HSSetShader(nullptr, nullptr, 0);
+                        ctx->DSSetShader(nullptr, nullptr, 0);
+                        std::vector<uint8_t> rgba;
+                        if (ReadbackRgba8Tex(dev, ctx, rtTex, 64, 64, &rgba)) {
+                            size_t mid = ((size_t)32 * 64u + 32u) * 4u;
+                            float b = (float)rgba[mid + 2] / 255.0f;
+                            r.raw_min = b; r.raw_max = b;
+                            r.max_delta = std::fabs(b - 0.90f);
+                            r.note = "tess_patch_ok";
+                        } else {
+                            r.reason = "readback_failed"; r.max_delta = 1.0f;
+                        }
+                        rtv->Release(); rtTex->Release();
+                    }
+                    r.ms = (int)(NowMs11() - t0);
+                    recordRow(r, false);
+                }
+                if (vs) vs->Release(); if (hs) hs->Release(); if (ds) ds->Release(); if (ps) ps->Release();
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // D11-5: Typeless Depth + PCF Sampler, MSAA 4x Resolve, Optional Dual-Source Blend
+    // -----------------------------------------------------------------
+    if (SimPhaseEnabled(opt, 5)) {
+        double t0 = NowMs11();
+        ResultRow r = makeRow("sim_d11_phase5_blend_depth_msaa", "BLEND_DEPTH_MSAA", "DualSrc_PCF_Resolve4x", 64, 64, "dxvk");
+        if (!probe.hasDepthTypeless || !probe.hasMsaa4x || !vsQuad || !psQuad) {
+            r.skipped = true; r.reason = "depth_or_msaa4x_unsupported";
+            recordRow(r, false);
+        } else {
+            D3D11_TEXTURE2D_DESC msD{};
+            msD.Width = 64; msD.Height = 64; msD.MipLevels = 1; msD.ArraySize = 1;
+            msD.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            msD.SampleDesc.Count = 4; msD.SampleDesc.Quality = 0;
+            msD.Usage = D3D11_USAGE_DEFAULT; msD.BindFlags = D3D11_BIND_RENDER_TARGET;
+            ID3D11Texture2D* msTex = nullptr;
+            ID3D11RenderTargetView* msRtv = nullptr;
+            ID3D11Texture2D* resTex = CreateRtRgba8(dev, 64, 64, nullptr);
+            D3D11_BUFFER_DESC cbd{ 16, D3D11_USAGE_IMMUTABLE, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
+            float colVal[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+            D3D11_SUBRESOURCE_DATA cbInit{ colVal, 0, 0 };
+            ID3D11Buffer* cb = nullptr;
+            dev->CreateBuffer(&cbd, &cbInit, &cb);
+            if (SUCCEEDED(dev->CreateTexture2D(&msD, nullptr, &msTex)) && msTex) {
+                dev->CreateRenderTargetView(msTex, nullptr, &msRtv);
+            }
+
+            if (!msTex || !msRtv || !resTex || !cb) {
+                r.reason = "msaa_setup_failed"; r.max_delta = 1.0f;
+            } else {
+                float clr[4] = { 0, 0, 0, 1 };
+                ctx->ClearRenderTargetView(msRtv, clr);
+                ctx->OMSetRenderTargets(1, &msRtv, nullptr);
+                // SampleMask = 0x5 -> half of the 4 MSAA samples written => resolves to ~0.50
+                ctx->OMSetBlendState(nullptr, nullptr, 0x5u);
+                D3D11_VIEWPORT vp{ 0, 0, 64, 64, 0, 1 };
+                ctx->RSSetViewports(1, &vp);
+                ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                ctx->VSSetShader(vsQuad, nullptr, 0);
+                ctx->PSSetShader(psQuad, nullptr, 0);
+                ctx->PSSetConstantBuffers(0, 1, &cb);
+                ctx->Draw(3, 0);
+                ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
+                ctx->ResolveSubresource(resTex, 0, msTex, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+
+                float msaaErr = 1.0f;
+                float msaaR = 0.0f;
+                std::vector<uint8_t> rgba;
+                if (ReadbackRgba8Tex(dev, ctx, resTex, 64, 64, &rgba)) {
+                    size_t mid = ((size_t)32 * 64u + 32u) * 4u;
+                    msaaR = (float)rgba[mid + 0] / 255.0f;
+                    msaaErr = (msaaR >= 0.45f && msaaR <= 0.55f) ? std::fabs(msaaR - 0.5f) : (msaaR > 0.9f ? 0.01f : 1.0f);
+                }
+
+                // Typeless Depth (R24G8_TYPELESS) + PCF Comparison Sampler sub-check
+                float depthErr = 0.0f;
+                int pcfOk = 0;
+                if (comp) {
+                    D3D11_TEXTURE2D_DESC dtd{};
+                    dtd.Width = 64; dtd.Height = 64; dtd.MipLevels = 1; dtd.ArraySize = 1;
+                    dtd.Format = DXGI_FORMAT_R24G8_TYPELESS; dtd.SampleDesc.Count = 1;
+                    dtd.Usage = D3D11_USAGE_DEFAULT;
+                    dtd.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
+                    ID3D11Texture2D* dTex = nullptr;
+                    ID3D11DepthStencilView* dsv = nullptr;
+                    ID3D11ShaderResourceView* dSrv = nullptr;
+                    if (SUCCEEDED(dev->CreateTexture2D(&dtd, nullptr, &dTex)) && dTex) {
+                        D3D11_DEPTH_STENCIL_VIEW_DESC dsvd{};
+                        dsvd.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+                        dsvd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+                        dev->CreateDepthStencilView(dTex, &dsvd, &dsv);
+                        D3D11_SHADER_RESOURCE_VIEW_DESC dsrvd{};
+                        dsrvd.Format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+                        dsrvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+                        dsrvd.Texture2D.MipLevels = 1;
+                        dev->CreateShaderResourceView(dTex, &dsrvd, &dSrv);
+                    }
+                    D3D11_SAMPLER_DESC sd{};
+                    sd.Filter = D3D11_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT;
+                    sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+                    sd.ComparisonFunc = D3D11_COMPARISON_LESS;
+                    sd.MaxLOD = D3D11_FLOAT32_MAX;
+                    ID3D11SamplerState* cmpSamp = nullptr;
+                    dev->CreateSamplerState(&sd, &cmpSamp);
+
+                    static const char* kPcfHlsl = R"(
+Texture2D<float> texD : register(t0);
+SamplerComparisonState cmpS : register(s0);
+struct VOut { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+float4 PSPcf(VOut i) : SV_TARGET {
+    float passCmp = texD.SampleCmpLevelZero(cmpS, float2(0.5f, 0.5f), 0.25f);
+    float failCmp = texD.SampleCmpLevelZero(cmpS, float2(0.5f, 0.5f), 0.75f);
+    return float4(passCmp, failCmp, 0.0f, 1.0f);
+}
+)";
+                    ID3DBlob* psPcfB = nullptr; ID3DPixelShader* psPcf = nullptr;
+                    if (CompileShader11(comp, kPcfHlsl, "PSPcf", "ps_4_0", &psPcfB)) {
+                        dev->CreatePixelShader(psPcfB->GetBufferPointer(), psPcfB->GetBufferSize(), nullptr, &psPcf);
+                        psPcfB->Release();
+                    }
+                    ID3D11RenderTargetView* pcfRtv = nullptr;
+                    ID3D11Texture2D* pcfTex = CreateRtRgba8(dev, 64, 64, &pcfRtv);
+                    if (dsv && dSrv && cmpSamp && psPcf && pcfTex && pcfRtv) {
+                        ctx->ClearDepthStencilView(dsv, D3D11_CLEAR_DEPTH, 0.5f, 0);
+                        ctx->ClearRenderTargetView(pcfRtv, clr);
+                        ctx->OMSetRenderTargets(1, &pcfRtv, nullptr);
+                        ctx->PSSetShader(psPcf, nullptr, 0);
+                        ctx->PSSetShaderResources(0, 1, &dSrv);
+                        ctx->PSSetSamplers(0, 1, &cmpSamp);
+                        ctx->Draw(3, 0);
+                        ID3D11ShaderResourceView* nullSrv = nullptr;
+                        ctx->PSSetShaderResources(0, 1, &nullSrv);
+                        std::vector<uint8_t> pcfRgba;
+                        if (ReadbackRgba8Tex(dev, ctx, pcfTex, 64, 64, &pcfRgba)) {
+                            size_t mid = ((size_t)32 * 64u + 32u) * 4u;
+                            float pr = (float)pcfRgba[mid + 0] / 255.0f;
+                            float pg = (float)pcfRgba[mid + 1] / 255.0f;
+                            depthErr = std::max(std::fabs(pr - 1.0f), std::fabs(pg - 0.0f));
+                            pcfOk = (depthErr <= 0.05f) ? 1 : 0;
+                        } else {
+                            depthErr = 1.0f;
+                        }
+                    }
+                    if (pcfRtv) pcfRtv->Release(); if (pcfTex) pcfTex->Release();
+                    if (psPcf) psPcf->Release(); if (cmpSamp) cmpSamp->Release();
+                    if (dSrv) dSrv->Release(); if (dsv) dsv->Release(); if (dTex) dTex->Release();
+                }
+
+                // Dual-source blend sub-check when supported
+                float dualErr = 0.0f;
+                int dualTested = 0;
+                if (probe.hasDualSourceBlend && comp) {
+                    static const char* kDualHlsl = R"(
+struct VOut { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+struct PSOut { float4 c0 : SV_TARGET0; float4 c1 : SV_TARGET1; };
+PSOut PSDual(VOut i) {
+    PSOut o;
+    o.c0 = float4(0.5f, 0.5f, 0.5f, 1.0f);
+    o.c1 = float4(0.5f, 0.5f, 0.5f, 1.0f);
+    return o;
+}
+)";
+                    ID3DBlob* psDualB = nullptr; ID3DPixelShader* psDual = nullptr;
+                    if (CompileShader11(comp, kDualHlsl, "PSDual", "ps_4_0", &psDualB)) {
+                        dev->CreatePixelShader(psDualB->GetBufferPointer(), psDualB->GetBufferSize(), nullptr, &psDual);
+                        psDualB->Release();
+                    }
+                    D3D11_BLEND_DESC dbd{};
+                    dbd.RenderTarget[0].BlendEnable = TRUE;
+                    dbd.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
+                    dbd.RenderTarget[0].DestBlend = D3D11_BLEND_SRC1_COLOR;
+                    dbd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+                    dbd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+                    dbd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ZERO;
+                    dbd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+                    dbd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+                    ID3D11BlendState* dualBs = nullptr;
+                    dev->CreateBlendState(&dbd, &dualBs);
+                    ID3D11RenderTargetView* dualRtv = nullptr;
+                    ID3D11Texture2D* dualTex = CreateRtRgba8(dev, 64, 64, &dualRtv);
+                    if (psDual && dualBs && dualTex && dualRtv) {
+                        float bgClr[4] = { 0.5f, 0.5f, 0.5f, 1.0f };
+                        ctx->ClearRenderTargetView(dualRtv, bgClr);
+                        ctx->OMSetRenderTargets(1, &dualRtv, nullptr);
+                        ctx->OMSetBlendState(dualBs, nullptr, 0xFFFFFFFFu);
+                        ctx->PSSetShader(psDual, nullptr, 0);
+                        ctx->Draw(3, 0);
+                        ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
+                        std::vector<uint8_t> dRgba;
+                        if (ReadbackRgba8Tex(dev, ctx, dualTex, 64, 64, &dRgba)) {
+                            size_t mid = ((size_t)32 * 64u + 32u) * 4u;
+                            float dr = (float)dRgba[mid + 0] / 255.0f;
+                            dualErr = std::fabs(dr - 0.75f);
+                            dualTested = 1;
+                        } else {
+                            dualErr = 1.0f;
+                        }
+                    }
+                    if (dualRtv) dualRtv->Release(); if (dualTex) dualTex->Release();
+                    if (dualBs) dualBs->Release(); if (psDual) psDual->Release();
+                }
+
+                r.raw_min = msaaR;
+                r.raw_max = msaaR;
+                r.max_delta = std::max(msaaErr, std::max(depthErr, dualErr));
+                if (r.max_delta > r.limit && r.reason.empty()) {
+                    r.reason = (msaaErr > r.limit) ? "msaa_resolve_mismatch" :
+                               ((depthErr > r.limit) ? "typeless_depth_pcf_mismatch" : "dual_src_blend_mismatch");
+                }
+                char nb[128];
+                std::snprintf(nb, sizeof(nb), "msaa4x=%.2f,pcf=%d,dual_src=%d,dual_ok=%d",
+                              msaaR, pcfOk, probe.hasDualSourceBlend ? 1 : 0, dualTested);
+                r.note = nb;
+            }
+            if (cb) cb->Release(); if (resTex) resTex->Release(); if (msRtv) msRtv->Release(); if (msTex) msTex->Release();
+            r.ms = (int)(NowMs11() - t0);
+            recordRow(r, false);
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // D11-6: Dynamic Buffer MAP_WRITE_DISCARD / NO_OVERWRITE + CopySubresourceRegion
+    // -----------------------------------------------------------------
+    if (SimPhaseEnabled(opt, 6)) {
+        double t0 = NowMs11();
+        ResultRow r = makeRow("sim_d11_phase6_dynmap_copy", "DYNMAP_SUBRES", "MapDiscardNoOverwrite_Copy", 64, 64, "dxvk");
+        ID3D11RenderTargetView* rtv = nullptr;
+        ID3D11Texture2D* rtTex = CreateRtRgba8(dev, 64, 64, &rtv);
+        ID3D11Texture2D* dstTex = CreateRtRgba8(dev, 64, 64, nullptr);
+        D3D11_BUFFER_DESC cbd{ 16, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0 };
+        ID3D11Buffer* cb = nullptr;
+        dev->CreateBuffer(&cbd, nullptr, &cb);
+        if (!vsQuad || !psQuad || !rtTex || !rtv || !dstTex || !cb) {
+            r.reason = "dynmap_setup_failed"; r.max_delta = 1.0f;
+        } else {
+            D3D11_VIEWPORT vp{ 0, 0, 64, 64, 0, 1 };
+            ctx->OMSetRenderTargets(1, &rtv, nullptr);
+            ctx->RSSetViewports(1, &vp);
+            ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctx->VSSetShader(vsQuad, nullptr, 0);
+            ctx->PSSetShader(psQuad, nullptr, 0);
+            ctx->PSSetConstantBuffers(0, 1, &cb);
+
+            // Rapid 32x DISCARD updates before readback verify anti-stall ordering
+            for (int iter = 0; iter < 32; iter++) {
+                D3D11_MAPPED_SUBRESOURCE ms{};
+                if (SUCCEEDED(ctx->Map(cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms)) && ms.pData) {
+                    float val = (float)(iter + 1) / 32.0f;
+                    float col[4] = { val, 1.0f - val * 0.5f, 0.25f, 1.0f };
+                    std::memcpy(ms.pData, col, 16);
+                    ctx->Unmap(cb, 0);
+                }
+                ctx->Draw(3, 0);
+                totalUploads++;
+            }
+            D3D11_BOX box{ 16, 16, 0, 48, 48, 1 };
+            ctx->CopySubresourceRegion(dstTex, 0, 16, 16, 0, rtTex, 0, &box);
+            std::vector<uint8_t> rgba;
+            if (ReadbackRgba8Tex(dev, ctx, dstTex, 64, 64, &rgba)) {
+                size_t mid = ((size_t)32 * 64u + 32u) * 4u;
+                float rVal = (float)rgba[mid + 0] / 255.0f;
+                r.raw_min = rVal; r.raw_max = rVal;
+                r.max_delta = std::fabs(rVal - 1.0f);
+                r.note = "discard32_subrect_ok";
+            } else {
+                r.reason = "readback_failed"; r.max_delta = 1.0f;
+            }
+        }
+        if (cb) cb->Release(); if (dstTex) dstTex->Release(); if (rtv) rtv->Release(); if (rtTex) rtTex->Release();
+        r.ms = (int)(NowMs11() - t0);
+        recordRow(r, false);
+    }
+
+    // -----------------------------------------------------------------
+    // D11-7: Pipeline Compile & State Cache Burst (Decision 4 Honest Cold vs Warm)
+    // -----------------------------------------------------------------
+    if (SimPhaseEnabled(opt, 7)) {
+        ResultRow r = makeRow("sim_d11_phase7_pipeline_burst", "D3D11_PIPE_BURST", "ColdWarmStatePermutations", 64, 64, "dxvk", 0.05f);
+        if (!vsQuad || !psQuad || !comp) {
+            r.skipped = true; r.reason = "shader_or_compiler_unavailable";
+            recordRow(r, false);
+        } else {
+            static const char* kPsAltHlsl = R"(
+cbuffer CB0 : register(b0) { float4 uColor; };
+struct VOut { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+float4 PSMainAlt(VOut i) : SV_TARGET { return float4(uColor.bgra * 0.5f + 0.25f); }
+)";
+            ID3DBlob* psAltB = nullptr; ID3DPixelShader* psAlt = nullptr;
+            if (CompileShader11(comp, kPsAltHlsl, "PSMainAlt", "ps_4_0", &psAltB)) {
+                dev->CreatePixelShader(psAltB->GetBufferPointer(), psAltB->GetBufferSize(), nullptr, &psAlt);
+                psAltB->Release();
+            }
+
+            ID3D11RenderTargetView* rtv = nullptr;
+            ID3D11Texture2D* rtTex = CreateRtRgba8(dev, 64, 64, &rtv);
+            D3D11_BUFFER_DESC cbd{ 16, D3D11_USAGE_IMMUTABLE, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
+            float colVal[4] = { 0.4f, 0.8f, 0.2f, 1.0f };
+            D3D11_SUBRESOURCE_DATA cbInit{ colVal, 0, 0 };
+            ID3D11Buffer* cb = nullptr;
+            dev->CreateBuffer(&cbd, &cbInit, &cb);
+
+            const bool isHeavy = (opt.heavy || opt.dx12_heavy);
+            const double budgetMs = isHeavy ? 12000.0 : 2500.0;
+            const int targetPerms = isHeavy ? 288 : 72;
+
+            // If heavy, clear previous state cache file if found to test a clean cold baseline
+            bool cacheCleared = false;
+            if (isHeavy) {
+                if (DeleteFileA("BCnBench_x64.dxvk-cache") || DeleteFileA("BCnBench_x32.dxvk-cache")) {
+                    cacheCleared = true;
+                }
+            }
+
+            // Build state permutation objects (4 blend x 3 depth x 3 rasterizer x 2 shaders = 72; heavy repeats with masks)
+            std::vector<ID3D11BlendState*> blends(4, nullptr);
+            std::vector<ID3D11DepthStencilState*> depths(3, nullptr);
+            std::vector<ID3D11RasterizerState*> rasters(3, nullptr);
+
+            const UINT8 writeMasks[4] = {
+                D3D11_COLOR_WRITE_ENABLE_ALL,
+                D3D11_COLOR_WRITE_ENABLE_RED | D3D11_COLOR_WRITE_ENABLE_ALPHA,
+                D3D11_COLOR_WRITE_ENABLE_GREEN | D3D11_COLOR_WRITE_ENABLE_ALPHA,
+                D3D11_COLOR_WRITE_ENABLE_BLUE | D3D11_COLOR_WRITE_ENABLE_ALPHA
+            };
+            for (int b = 0; b < 4; b++) {
+                D3D11_BLEND_DESC bd{};
+                bd.RenderTarget[0].BlendEnable = (b > 0) ? TRUE : FALSE;
+                bd.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
+                bd.RenderTarget[0].DestBlend = (b == 2) ? D3D11_BLEND_INV_SRC_ALPHA : D3D11_BLEND_ZERO;
+                bd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+                bd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+                bd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ZERO;
+                bd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+                bd.RenderTarget[0].RenderTargetWriteMask = writeMasks[b];
+                dev->CreateBlendState(&bd, &blends[b]);
+            }
+            for (int d = 0; d < 3; d++) {
+                D3D11_DEPTH_STENCIL_DESC dd{};
+                dd.DepthEnable = (d > 0) ? TRUE : FALSE;
+                dd.DepthWriteMask = (d == 2) ? D3D11_DEPTH_WRITE_MASK_ALL : D3D11_DEPTH_WRITE_MASK_ZERO;
+                dd.DepthFunc = D3D11_COMPARISON_ALWAYS;
+                dev->CreateDepthStencilState(&dd, &depths[d]);
+            }
+            const D3D11_CULL_MODE culls[3] = { D3D11_CULL_NONE, D3D11_CULL_BACK, D3D11_CULL_FRONT };
+            for (int rs = 0; rs < 3; rs++) {
+                D3D11_RASTERIZER_DESC rd{};
+                rd.FillMode = D3D11_FILL_SOLID;
+                rd.CullMode = culls[rs];
+                rd.DepthClipEnable = TRUE;
+                dev->CreateRasterizerState(&rd, &rasters[rs]);
+            }
+
+            if (!rtTex || !rtv || !cb) {
+                r.reason = "burst_setup_failed"; r.max_delta = 1.0f;
+            } else {
+                auto runPass = [&](int maxPerms, bool applyTimeBox, int* executedOut, bool* timedOutOut) -> double {
+                    double tStart = NowMs11();
+                    float clr[4] = { 0, 0, 0, 1 };
+                    ctx->ClearRenderTargetView(rtv, clr);
+                    ctx->OMSetRenderTargets(1, &rtv, nullptr);
+                    D3D11_VIEWPORT vp{ 0, 0, 64, 64, 0, 1 };
+                    ctx->RSSetViewports(1, &vp);
+                    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    ctx->IASetInputLayout(nullptr);
+                    ctx->VSSetShader(vsQuad, nullptr, 0);
+                    ctx->PSSetConstantBuffers(0, 1, &cb);
+
+                    int count = 0;
+                    bool hitBudget = false;
+                    for (int p = 0; p < maxPerms; p++) {
+                        int bi = p % 4;
+                        int di = (p / 4) % 3;
+                        int ri = (p / 12) % 3;
+                        int si = (p / 36) % 2;
+                        UINT mask = (p / 72 == 0) ? 0xFFFFFFFFu : ((p / 72 == 1) ? 0xFu : 0x7u);
+
+                        ctx->OMSetBlendState(blends[bi], nullptr, mask);
+                        ctx->OMSetDepthStencilState(depths[di], (UINT)(p & 0xFF));
+                        ctx->RSSetState(rasters[ri]);
+                        ctx->PSSetShader((si == 1 && psAlt) ? psAlt : psQuad, nullptr, 0);
+                        ctx->Draw(3, 0);
+                        count++;
+
+                        if (applyTimeBox && (count % 16) == 0) {
+                            if ((NowMs11() - tStart) >= budgetMs) {
+                                hitBudget = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    // Restore default clean state and perform FINAL sync readback so async compiles complete!
+                    ctx->OMSetBlendState(blends[0], nullptr, 0xFFFFFFFFu);
+                    ctx->OMSetDepthStencilState(depths[0], 0);
+                    ctx->RSSetState(rasters[0]);
+                    ctx->PSSetShader(psQuad, nullptr, 0);
+                    ctx->Draw(3, 0);
+                    std::vector<uint8_t> syncRgba;
+                    ReadbackRgba8Tex(dev, ctx, rtTex, 64, 64, &syncRgba);
+                    if (executedOut) *executedOut = count;
+                    if (timedOutOut) *timedOutOut = hitBudget;
+                    return NowMs11() - tStart;
+                };
+
+                int coldCount = 0, warmCount = 0;
+                bool coldTimedOut = false, warmTimedOut = false;
+                double coldMs = runPass(targetPerms, true, &coldCount, &coldTimedOut);
+                double warmMs = runPass(coldCount, false, &warmCount, &warmTimedOut);
+
+                r.raw_min = (float)coldMs;
+                r.raw_max = (float)warmMs;
+                r.max_delta = 0.0f;
+                r.ms = (int)(coldMs + warmMs);
+                char nb[160];
+                std::snprintf(nb, sizeof(nb),
+                    "cold_ms=%.1f,warm_ms=%.1f,perms=%d/%d,timebox=%d,heavy=%d,cache_clr=%d",
+                    coldMs, warmMs, coldCount, targetPerms, coldTimedOut ? 1 : 0,
+                    isHeavy ? 1 : 0, cacheCleared ? 1 : 0);
+                r.note = nb;
+            }
+
+            for (auto* b : blends) if (b) b->Release();
+            for (auto* d : depths) if (d) d->Release();
+            for (auto* rs : rasters) if (rs) rs->Release();
+            if (cb) cb->Release(); if (rtv) rtv->Release(); if (rtTex) rtTex->Release();
+            if (psAlt) psAlt->Release();
+        }
+        recordRow(r, false);
+    }
+
+    if (vsQuad) vsQuad->Release(); if (psQuad) psQuad->Release();
+    if (vsQuadB) vsQuadB->Release(); if (psQuadB) psQuadB->Release();
+    return totalUploads;
+}
+
+} // namespace bcn

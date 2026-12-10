@@ -19,10 +19,14 @@
 #include "bcn_diag.hpp"
 #include "bcn_dx9.hpp"
 #include "bcn_dx12.hpp"
+#include "bcn_dxvk_d3d11.hpp"
+#include "bcn_dxvk_env.hpp"
 #include "bcn_i18n.hpp"
 #include "bcn_options.hpp"
 #include "bcn_png.hpp"
+#include "bcn_result.hpp"
 #include "bcn_scene.hpp"
+#include "bcn_unified_report.hpp"
 
 #ifndef D3D_FEATURE_LEVEL_11_1
 #define D3D_FEATURE_LEVEL_11_1 ((D3D_FEATURE_LEVEL)0xb100)
@@ -401,6 +405,9 @@ static void ProbeCapabilitiesDx11(bcn::ApiCapabilities* out) {
             ok ? 1 : 0);
         rep += lineBuf;
     }
+    bcn::Dx11DxvkProbe dxvkProbe{};
+    bcn::ProbeDx11DxvkCapabilities(dev, &dxvkProbe);
+    rep += bcn::FormatDx11DxvkCapsSection(dxvkProbe);
     out->capsClipboardReport = rep;
     out->available = true;
 
@@ -1148,7 +1155,8 @@ enum ControlIds {
     ID_CHK_DUMP_PNG      = 214,
     ID_CHK_DX12_HEAVY    = 215,
     ID_LAUNCH_COPY_CAPS  = 216,
-    ID_LAUNCH_SAVE       = 217
+    ID_LAUNCH_SAVE       = 217,
+    ID_LAUNCH_RUN_ALL    = 218
 };
 
 static constexpr int kTopBarH = 46;
@@ -1188,6 +1196,7 @@ struct AppState {
     HWND chkDx12Heavy = nullptr;
     HWND btnLaunchCopyCaps = nullptr;
     HWND btnLaunchSave = nullptr;
+    HWND btnLaunchRunAll = nullptr;
 
     bool showTechDetails = false;
     bool showAdvanced = false;
@@ -1259,8 +1268,9 @@ static void SyncLanguageUI() {
     if (gApp.btnTabDx11) SetWindowTextW(gApp.btnTabDx11, bcn::TrW(bcn::STR_TAB_DX11, l).c_str());
     if (gApp.btnTabDx12) SetWindowTextW(gApp.btnTabDx12, bcn::TrW(bcn::STR_TAB_DX12, l).c_str());
 
-    if (gApp.btnLaunchVerify) SetWindowTextW(gApp.btnLaunchVerify, bcn::TrW(bcn::STR_BTN_RUN_VERIFY, l).c_str());
-    if (gApp.btnToggleTech)   SetWindowTextW(gApp.btnToggleTech, gApp.showTechDetails ? bcn::TrW(bcn::STR_BTN_TECH_DETAILS_HIDE, l).c_str() : bcn::TrW(bcn::STR_BTN_TECH_DETAILS_SHOW, l).c_str());
+    if (gApp.btnLaunchVerify)   SetWindowTextW(gApp.btnLaunchVerify,   bcn::TrW(bcn::STR_BTN_RUN_VERIFY, l).c_str());
+    if (gApp.btnLaunchRunAll)   SetWindowTextW(gApp.btnLaunchRunAll,   bcn::TrW(bcn::STR_BTN_RUN_ALL, l).c_str());
+    if (gApp.btnToggleTech)     SetWindowTextW(gApp.btnToggleTech, gApp.showTechDetails ? bcn::TrW(bcn::STR_BTN_TECH_DETAILS_HIDE, l).c_str() : bcn::TrW(bcn::STR_BTN_TECH_DETAILS_SHOW, l).c_str());
 
     if (gApp.btnLaunchRun) SetWindowTextW(gApp.btnLaunchRun, bcn::TrW(bcn::STR_BTN_RUN_BENCH, l).c_str());
     if (gApp.btnToggleAdv) SetWindowTextW(gApp.btnToggleAdv, gApp.showAdvanced ? bcn::TrW(bcn::STR_BTN_ADV_OPTIONS_HIDE, l).c_str() : bcn::TrW(bcn::STR_BTN_ADV_OPTIONS_SHOW, l).c_str());
@@ -1300,6 +1310,7 @@ static void SyncLauncherButtons() {
     const bcn::ApiCapabilities& c = gApp.caps[gApp.activeApi];
     BOOL canRun = (c.available && !gApp.verifyRunning) ? TRUE : FALSE;
     if (gApp.btnLaunchVerify)   EnableWindow(gApp.btnLaunchVerify, canRun);
+    if (gApp.btnLaunchRunAll)   EnableWindow(gApp.btnLaunchRunAll, gApp.verifyRunning ? FALSE : TRUE);
     if (gApp.btnLaunchRun)      EnableWindow(gApp.btnLaunchRun, canRun);
     if (gApp.btnLaunchCopyCaps) EnableWindow(gApp.btnLaunchCopyCaps, gApp.verifyRunning ? FALSE : TRUE);
     if (gApp.btnLaunchSave)     EnableWindow(gApp.btnLaunchSave, gApp.verifyRunning ? FALSE : TRUE);
@@ -1551,21 +1562,183 @@ static void SwitchSelectedApi(bcn::GraphicsApi nextApi) {
     }
 }
 
-static void RunVerificationFromLauncher() {
-    bcn::GraphicsApi api = gApp.activeApi;
-    EnsureApiProbed(api);
-    if (!gApp.caps[api].available) {
-        SyncLauncherButtons();
-        return;
+static int EmitDx11DeviceUnavailableResult(const bcn::Options& opt, const char* outPath, bcn::VerifySummary* summaryOut) {
+    bcn::IncrementalResultWriter writer;
+    writer.Open(outPath);
+    int passCount = 0, failCount = 0, skippedCount = 0, requiredSkippedCount = 0;
+    int infoSkippedCount = 0, notRunCount = 0, limitedCount = 0;
+    auto emit = [&](const std::string& s) {
+        writer.WriteLine(s);
+        OutputDebugStringA((s + "\n").c_str());
+    };
+    char hdr[512];
+    std::snprintf(hdr, sizeof(hdr),
+        "%s 1.0.0 api=dx11 arch=%s adapter=Unknown D3D11 Adapter mode=%s rt=%s%s%s%s%s%s",
+        bcn::VariantAppTitle(),
+        bcn::VariantArchTag(),
+        opt.quick ? "quick" : "full",
+        bcn::RtPrefName(opt.rt_pref),
+        opt.legacy ? " legacy=1" : "",
+        opt.force_bc ? " force_bc=1" : "",
+        opt.dump_png ? " dump_png=1" : "",
+        opt.heavy ? " heavy=1" : "",
+        opt.sim.empty() ? "" : (std::string(" sim=") + opt.sim).c_str());
+    emit(hdr);
+
+    auto recordRow = [&](const bcn::ResultRow& r, bool requiredIfSkipped) {
+        emit(bcn::FormatResult(r));
+        if (r.not_run) { notRunCount++; return; }
+        if (r.skipped) {
+            skippedCount++;
+            if (requiredIfSkipped) requiredSkippedCount++;
+            else infoSkippedCount++;
+        } else {
+            if (r.max_delta <= r.limit && r.reason.empty()) passCount++;
+            else failCount++;
+        }
+        if (r.known_limitation || r.forced) limitedCount++;
+    };
+    bcn::AppendDx11DeviceUnavailableRows(opt, recordRow);
+    emit(bcn::FormatEngageResultComment("dx11", bcn::CollectDxvkEngageInfo(bcn::API_DX11)));
+    emit("# error=d3d11_create_device_failed");
+    int effReqSkip = std::max(1, requiredSkippedCount);
+    emit(bcn::FormatSummary(passCount, failCount, skippedCount, limitedCount, 0, effReqSkip));
+    writer.Close();
+    int ec = bcn::ExitCode(failCount, effReqSkip);
+    if (summaryOut) {
+        *summaryOut = bcn::VerifySummary{
+            passCount, failCount, skippedCount, effReqSkip,
+            limitedCount, 0, ec, {}, notRunCount, infoSkippedCount
+        };
+    }
+    return ec;
+}
+
+static bool SpawnVerifySubprocess(const bcn::Options& baseOpt, bcn::GraphicsApi api, int* outExitCode, bool* outProcessDied) {
+    char exePath[MAX_PATH] = {};
+    if (GetModuleFileNameA(nullptr, exePath, MAX_PATH) == 0) {
+        if (outExitCode) *outExitCode = 2;
+        if (outProcessDied) *outProcessDied = true;
+        return false;
     }
 
-    gApp.verifyRunning = true;
-    SyncLauncherButtons();
-    gApp.statusText = std::string("Running ") + bcn::ApiDisplayName(api) +
-                      " BC1-BC7 verification -> " + bcn::VariantResultFilename(api) + "...";
-    InvalidateRect(gApp.hwnd, nullptr, FALSE);
-    UpdateWindow(gApp.hwnd);
+    std::string cmd = std::string("\"") + exePath + "\" --verify --api=" + bcn::ApiTag(api);
+    if (baseOpt.quick) cmd += " --quick";
+    if (baseOpt.heavy) cmd += " --heavy";
+    if (baseOpt.dx12_heavy) cmd += " --dx12-heavy";
+    if (baseOpt.force_bc) cmd += " --force-bc";
+    if (baseOpt.dump_png) cmd += " --dump-png";
+    if (baseOpt.rt_pref != bcn::RT_AUTO) cmd += std::string(" --rt=") + bcn::RtPrefName(baseOpt.rt_pref);
+    if (!baseOpt.sim.empty()) cmd += std::string(" --sim=") + baseOpt.sim;
+    if (!baseOpt.formats.empty()) cmd += std::string(" --formats=") + baseOpt.formats;
 
+    STARTUPINFOA si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    std::vector<char> mutableCmd(cmd.begin(), cmd.end());
+    mutableCmd.push_back('\0');
+
+    if (!CreateProcessA(exePath, mutableCmd.data(), nullptr, nullptr, FALSE,
+                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        if (outExitCode) *outExitCode = 2;
+        if (outProcessDied) *outProcessDied = true;
+        return false;
+    }
+
+    DWORD waitRes = WaitForSingleObject(pi.hProcess, 180000);
+    DWORD exitCode = 2;
+    bool died = false;
+    if (waitRes == WAIT_TIMEOUT) {
+        TerminateProcess(pi.hProcess, 0xC0000102u);
+        exitCode = 0xC0000102u;
+        died = true;
+    } else if (!GetExitCodeProcess(pi.hProcess, &exitCode)) {
+        exitCode = 2;
+        died = true;
+    } else if (exitCode >= 0xC0000000u) {
+        died = true;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+
+    if (outExitCode) *outExitCode = (int)exitCode;
+    if (outProcessDied) *outProcessDied = died;
+    return !died;
+}
+
+static void RefreshUnifiedReportFromDisk(bool heavyMode) {
+    const bcn::GraphicsApi apis[3] = { bcn::API_DX9, bcn::API_DX11, bcn::API_DX12 };
+    const char* tags[3] = { "DX9", "DX11", "DX12" };
+    std::vector<bcn::ParsedApiResult> entries;
+    for (int i = 0; i < 3; i++) {
+        const char* rp = bcn::VariantResultFilename(apis[i]);
+        bcn::ParsedApiResult pr = bcn::LoadAndParseApiResultFile(tags[i], rp, false, 0);
+        if (pr.fileFound) entries.push_back(pr);
+    }
+    if (!entries.empty()) {
+        bcn::WriteUnifiedSuiteReportFile(
+            bcn::UnifiedReportFilename(bcn::VariantArchTag()),
+            entries, bcn::VariantArchTag(), heavyMode);
+    }
+}
+
+static int RunUnifiedAllApis(const bcn::Options& opt, bool fromGui, bcn::VerifySummary perApiOut[3]) {
+    const bcn::GraphicsApi apis[3] = { bcn::API_DX9, bcn::API_DX11, bcn::API_DX12 };
+    const char* tags[3] = { "DX9", "DX11", "DX12" };
+    std::vector<bcn::ParsedApiResult> entries;
+    entries.reserve(3);
+
+    int totalFail = 0;
+    int totalReqSkip = 0;
+    bool anyDied = false;
+
+    for (int i = 0; i < 3; i++) {
+        bcn::GraphicsApi api = apis[i];
+        const char* outFile = bcn::VariantResultFilename(api);
+        DeleteFileA(outFile);
+
+        if (fromGui && gApp.hwnd) {
+            gApp.statusText = std::string("Running All Suite [") + tags[i] + "] -> " + outFile + "...";
+            InvalidateRect(gApp.hwnd, nullptr, FALSE);
+            UpdateWindow(gApp.hwnd);
+        }
+
+        int childExit = 2;
+        bool childDied = false;
+        bool spawnedOk = SpawnVerifySubprocess(opt, api, &childExit, &childDied);
+        bcn::ParsedApiResult pr = bcn::LoadAndParseApiResultFile(
+            tags[i], outFile, spawnedOk && !childDied, childExit);
+        if (childDied) pr.processDied = true;
+        entries.push_back(pr);
+
+        if (pr.processDied) anyDied = true;
+        totalFail += pr.fail;
+        totalReqSkip += pr.requiredSkipped;
+
+        if (perApiOut) {
+            perApiOut[api] = bcn::VerifySummary{};
+            perApiOut[api].pass = pr.pass;
+            perApiOut[api].fail = pr.fail;
+            perApiOut[api].skipped = pr.skipped;
+            perApiOut[api].required_skipped = pr.requiredSkipped;
+            perApiOut[api].limited = pr.limited;
+            perApiOut[api].uploads = pr.uploads;
+            perApiOut[api].not_run = pr.notRun;
+            perApiOut[api].exit_code = pr.processDied ? 1 : pr.summaryExitCode;
+        }
+    }
+
+    const bool heavyMode = (opt.heavy || opt.dx12_heavy);
+    bcn::WriteUnifiedSuiteReportFile(
+        bcn::UnifiedReportFilename(bcn::VariantArchTag()),
+        entries, bcn::VariantArchTag(), heavyMode);
+
+    if (totalFail > 0 || anyDied) return 1;
+    if (totalReqSkip > 0) return 2;
+    return 0;
+}
+
+static bcn::Options CollectLauncherVerifyOptions(bcn::GraphicsApi api) {
     bcn::Options opt{};
     opt.full = true;
     opt.verify = true;
@@ -1578,6 +1751,26 @@ static void RunVerificationFromLauncher() {
     opt.force_bc = (gApp.chkForceBc && SendMessageW(gApp.chkForceBc, BM_GETCHECK, 0, 0) == BST_CHECKED);
     opt.dump_png = (gApp.chkDumpPng && SendMessageW(gApp.chkDumpPng, BM_GETCHECK, 0, 0) == BST_CHECKED);
     opt.dx12_heavy = (gApp.chkDx12Heavy && SendMessageW(gApp.chkDx12Heavy, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    if (opt.dx12_heavy) opt.heavy = true;
+    return opt;
+}
+
+static void RunVerificationFromLauncher() {
+    bcn::GraphicsApi api = gApp.activeApi;
+    EnsureApiProbed(api);
+    if (!gApp.caps[api].available) {
+        SyncLauncherButtons();
+        return;
+    }
+
+    gApp.verifyRunning = true;
+    SyncLauncherButtons();
+    gApp.statusText = std::string("Running ") + bcn::ApiDisplayName(api) +
+                      " verification -> " + bcn::VariantResultFilename(api) + "...";
+    InvalidateRect(gApp.hwnd, nullptr, FALSE);
+    UpdateWindow(gApp.hwnd);
+
+    bcn::Options opt = CollectLauncherVerifyOptions(api);
     bcn::VerifySummary summary{};
     const char* outPath = bcn::VariantResultFilename(api);
     int code = 2;
@@ -1587,6 +1780,7 @@ static void RunVerificationFromLauncher() {
     } else if (api == bcn::API_DX12) {
         code = bcn::RunVerificationDx12(opt, outPath, &summary);
     } else {
+        bcn::PrepareDxvkVerifyEnvironment(opt, bcn::API_DX11);
         D3D_FEATURE_LEVEL reqLevels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0 };
         D3D_FEATURE_LEVEL fl{};
         ID3D11Device* offDev = nullptr;
@@ -1596,8 +1790,12 @@ static void RunVerificationFromLauncher() {
             code = bcn::RunVerification(offDev, offCtx, opt, outPath, &summary);
             offCtx->Release();
             offDev->Release();
+        } else {
+            code = EmitDx11DeviceUnavailableResult(opt, outPath, &summary);
         }
     }
+
+    RefreshUnifiedReportFromDisk(opt.heavy || opt.dx12_heavy);
 
     gApp.verifyRunning = false;
     gApp.hasVerifySummary[api] = true;
@@ -1608,6 +1806,36 @@ static void RunVerificationFromLauncher() {
     std::snprintf(sbuf, sizeof(sbuf),
         "Verification (%s): %d PASS | %d FAIL | %d SKIP -> %s (exit=%d)",
         bcn::ApiDisplayName(api), summary.pass, summary.fail, summary.skipped, outPath, code);
+    gApp.statusText = sbuf;
+    InvalidateRect(gApp.hwnd, nullptr, FALSE);
+}
+
+static void RunAllSuiteFromLauncher() {
+    gApp.verifyRunning = true;
+    SyncLauncherButtons();
+
+    bcn::Options opt = CollectLauncherVerifyOptions(bcn::API_DX11);
+    opt.api_all = true;
+
+    bcn::VerifySummary perApi[3]{};
+    int exitCode = RunUnifiedAllApis(opt, true, perApi);
+    int totalPass = 0, totalFail = 0, totalSkip = 0;
+    for (int i = 0; i < 3; i++) {
+        gApp.hasVerifySummary[i] = true;
+        gApp.lastVerify[i] = perApi[i];
+        totalPass += perApi[i].pass;
+        totalFail += perApi[i].fail;
+        totalSkip += perApi[i].skipped;
+    }
+
+    gApp.verifyRunning = false;
+    SyncLauncherButtons();
+
+    char sbuf[256];
+    std::snprintf(sbuf, sizeof(sbuf),
+        "All Suite (DXVK+VKD3D): %d PASS | %d FAIL | %d SKIP -> %s (exit=%d)",
+        totalPass, totalFail, totalSkip,
+        bcn::UnifiedReportFilename(bcn::VariantArchTag()), exitCode);
     gApp.statusText = sbuf;
     InvalidateRect(gApp.hwnd, nullptr, FALSE);
 }
@@ -1803,7 +2031,7 @@ static void PaintSceneOffscreen(HDC hdc, int cw, int ch) {
     DeleteObject(topDivPen);
 
     // Active Tab accent underline (3px)
-    int tabW = 120;
+    int tabW = 110;
     int tabGap = 6;
     int activeTabIdx = (gApp.activeApi == bcn::API_DX9) ? 0 : ((gApp.activeApi == bcn::API_DX11) ? 1 : 2);
     int actX = 0;
@@ -2077,7 +2305,7 @@ static void PaintSceneOffscreen(HDC hdc, int cw, int ch) {
             SelectObject(hdc, gApp.monoFont);
             SetTextColor(hdc, RGB(71, 85, 105));
             RECT simR{ bannerX, dtY + tblH + 4, bannerX + dtW, dtY + tblH + 22 };
-            DrawTextA(hdc, "DX12 Sim: Phase 0..8 (Device, Heap, CS, Indirect, Mesh, Invariants) PASS", -1, &simR, DT_LEFT | DT_SINGLELINE);
+            DrawTextA(hdc, "VKD3D/DX12 Sim: Phase 0..9 (Heaps, Indirect, Mesh, VRS, Barriers, Cache)", -1, &simR, DT_LEFT | DT_SINGLELINE);
         }
     } else {
         // Simplified Beginner Guidance Card
@@ -2193,20 +2421,24 @@ static void LayoutLauncherControls(int cw, int ch) {
     bcn::UiLanguage lang = bcn::GetCurrentLanguage();
     bool rtl = bcn::IsRtl(lang);
 
-    // Top Bar tabs
-    int tabW = 120;
+    // Top Bar tabs + Run All suite button
+    int tabW = 110;
     int tabH = 30;
     int tabGap = 6;
+    int runAllW = 200;
+    int runAllGap = 14;
     if (!rtl) {
-        if (gApp.btnTabDx9)  MoveWindow(gApp.btnTabDx9,  18, 8, tabW, tabH, TRUE);
-        if (gApp.btnTabDx11) MoveWindow(gApp.btnTabDx11, 18 + tabW + tabGap, 8, tabW, tabH, TRUE);
-        if (gApp.btnTabDx12) MoveWindow(gApp.btnTabDx12, 18 + (tabW + tabGap) * 2, 8, tabW, tabH, TRUE);
-        if (gApp.comboLang)  MoveWindow(gApp.comboLang,  cw - 178, 8, 160, 160, TRUE);
+        if (gApp.btnTabDx9)       MoveWindow(gApp.btnTabDx9,  18, 8, tabW, tabH, TRUE);
+        if (gApp.btnTabDx11)      MoveWindow(gApp.btnTabDx11, 18 + tabW + tabGap, 8, tabW, tabH, TRUE);
+        if (gApp.btnTabDx12)      MoveWindow(gApp.btnTabDx12, 18 + (tabW + tabGap) * 2, 8, tabW, tabH, TRUE);
+        if (gApp.btnLaunchRunAll) MoveWindow(gApp.btnLaunchRunAll, 18 + tabW * 3 + tabGap * 2 + runAllGap, 8, runAllW, tabH, TRUE);
+        if (gApp.comboLang)       MoveWindow(gApp.comboLang,  cw - 178, 8, 160, 160, TRUE);
     } else {
-        if (gApp.btnTabDx9)  MoveWindow(gApp.btnTabDx9,  cw - 18 - tabW, 8, tabW, tabH, TRUE);
-        if (gApp.btnTabDx11) MoveWindow(gApp.btnTabDx11, cw - 18 - tabW * 2 - tabGap, 8, tabW, tabH, TRUE);
-        if (gApp.btnTabDx12) MoveWindow(gApp.btnTabDx12, cw - 18 - tabW * 3 - tabGap * 2, 8, tabW, tabH, TRUE);
-        if (gApp.comboLang)  MoveWindow(gApp.comboLang,  18, 8, 160, 160, TRUE);
+        if (gApp.btnTabDx9)       MoveWindow(gApp.btnTabDx9,  cw - 18 - tabW, 8, tabW, tabH, TRUE);
+        if (gApp.btnTabDx11)      MoveWindow(gApp.btnTabDx11, cw - 18 - tabW * 2 - tabGap, 8, tabW, tabH, TRUE);
+        if (gApp.btnTabDx12)      MoveWindow(gApp.btnTabDx12, cw - 18 - tabW * 3 - tabGap * 2, 8, tabW, tabH, TRUE);
+        if (gApp.btnLaunchRunAll) MoveWindow(gApp.btnLaunchRunAll, cw - 18 - tabW * 3 - tabGap * 2 - runAllGap - runAllW, 8, runAllW, tabH, TRUE);
+        if (gApp.comboLang)       MoveWindow(gApp.comboLang,  18, 8, 160, 160, TRUE);
     }
 
     int yCards = kTopBarH + 12;
@@ -2303,6 +2535,10 @@ static void CreateUIControls(HWND hWnd, HINSTANCE hInst) {
         WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, 0, 0, 0, 0, hWnd, (HMENU)(intptr_t)ID_TAB_DX12, hInst, nullptr);
     SendMessageW(gApp.btnTabDx12, WM_SETFONT, (WPARAM)gApp.uiBoldFont, TRUE);
 
+    gApp.btnLaunchRunAll = CreateWindowW(L"BUTTON", bcn::TrW(bcn::STR_BTN_RUN_ALL).c_str(),
+        WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, 0, 0, 0, 0, hWnd, (HMENU)(intptr_t)ID_LAUNCH_RUN_ALL, hInst, nullptr);
+    SendMessageW(gApp.btnLaunchRunAll, WM_SETFONT, (WPARAM)gApp.uiBoldFont, TRUE);
+
     // Language selector combo
     gApp.comboLang = CreateWindowW(L"COMBOBOX", L"",
         WS_CHILD | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, 0, 0, 0, 0, hWnd, (HMENU)(intptr_t)ID_COMBO_LANG, hInst, nullptr);
@@ -2384,7 +2620,7 @@ static void CreateUIControls(HWND hWnd, HINSTANCE hInst) {
     SendMessageW(gApp.chkDx12Heavy, WM_SETFONT, (WPARAM)gApp.uiFont, TRUE);
 
     gApp.launcherCtrls = {
-        gApp.btnTabDx9, gApp.btnTabDx11, gApp.btnTabDx12, gApp.comboLang,
+        gApp.btnTabDx9, gApp.btnTabDx11, gApp.btnTabDx12, gApp.btnLaunchRunAll, gApp.comboLang,
         gApp.btnLaunchVerify, gApp.btnToggleTech, gApp.btnLaunchCopyCaps, gApp.btnLaunchSave,
         gApp.comboScene, gApp.comboRes, gApp.comboVsync,
         gApp.btnLaunchRun, gApp.btnToggleAdv,
@@ -2484,6 +2720,8 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
                 StartBenchmarkFromLauncher();
             } else if (id == ID_LAUNCH_VERIFY) {
                 RunVerificationFromLauncher();
+            } else if (id == ID_LAUNCH_RUN_ALL) {
+                RunAllSuiteFromLauncher();
             } else if (id == ID_LAUNCH_COPY_CAPS) {
                 CopyCapsToClipboardAndFile();
             } else if (id == ID_LAUNCH_SAVE || id == ID_BTN_SAVE) {
@@ -2563,6 +2801,10 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
     }
 
     if (cliOpt.verify) {
+        if (cliOpt.api_all) {
+            int exitCode = RunUnifiedAllApis(cliOpt, false, nullptr);
+            ExitProcess((UINT)exitCode);
+        }
         int exitCode = 2;
         const char* outPath = bcn::VariantResultFilename(cliOpt.api);
         if (cliOpt.api == bcn::API_DX9) {
@@ -2570,13 +2812,15 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
         } else if (cliOpt.api == bcn::API_DX12) {
             exitCode = bcn::RunVerificationDx12(cliOpt, outPath);
         } else {
+            bcn::PrepareDxvkVerifyEnvironment(cliOpt, bcn::API_DX11);
             D3D_FEATURE_LEVEL reqLevels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0 };
             D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
             ID3D11Device* offDev = nullptr;
             ID3D11DeviceContext* offCtx = nullptr;
             if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
                                          reqLevels, 3, D3D11_SDK_VERSION, &offDev, &fl, &offCtx))) {
-                ExitProcess(2);
+                exitCode = EmitDx11DeviceUnavailableResult(cliOpt, outPath, nullptr);
+                ExitProcess((UINT)exitCode);
             }
             exitCode = bcn::RunVerification(offDev, offCtx, cliOpt, outPath);
             offCtx->Release();
