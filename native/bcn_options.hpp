@@ -82,6 +82,7 @@ struct Options {
     bool verify = false;
     bool force_bc = false;
     bool dump_png = false;
+    int dump_png_explicit = -1; // -1: default, 0: explicit no, 1: explicit yes
     bool dx12_heavy = false;
     bool heavy = false;
     bool api_all = false;
@@ -137,8 +138,20 @@ inline Options ParseOptions(int argc, char** argv) {
             opt.legacy = true;
         } else if (std::strcmp(arg, "--force-bc") == 0) {
             opt.force_bc = true;
+        } else if (std::strcmp(arg, "--no-dump-png") == 0) {
+            opt.dump_png_explicit = 0;
         } else if (std::strcmp(arg, "--dump-png") == 0) {
-            opt.dump_png = true;
+            opt.dump_png_explicit = 1;
+        } else if (std::strncmp(arg, "--dump-png=", 11) == 0) {
+            const char* val = arg + 11;
+            if (EqualsIgnoreCaseAscii(val, "1") || EqualsIgnoreCaseAscii(val, "true")) {
+                opt.dump_png_explicit = 1;
+            } else if (EqualsIgnoreCaseAscii(val, "0") || EqualsIgnoreCaseAscii(val, "false")) {
+                opt.dump_png_explicit = 0;
+            } else {
+                opt.error = "Unknown CLI option";
+                return opt;
+            }
         } else if (std::strcmp(arg, "--dx12-heavy") == 0 ||
                    std::strcmp(arg, "--dxvk-heavy") == 0 ||
                    std::strcmp(arg, "--heavy") == 0) {
@@ -235,6 +248,11 @@ inline Options ParseOptions(int argc, char** argv) {
             opt.error = "Unknown CLI option";
             return opt;
         }
+    }
+    if (opt.dump_png_explicit >= 0) {
+        opt.dump_png = (opt.dump_png_explicit == 1);
+    } else {
+        opt.dump_png = (opt.verify || opt.full || opt.quick || opt.api_all);
     }
     return opt;
 }

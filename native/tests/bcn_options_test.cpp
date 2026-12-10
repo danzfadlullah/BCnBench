@@ -13,6 +13,8 @@ int main() {
         assert(!o.quick);
         assert(!o.full);
         assert(!o.legacy);
+        assert(!o.dump_png);
+        assert(o.dump_png_explicit == -1);
         assert(o.error == nullptr);
     }
     {
@@ -21,6 +23,7 @@ int main() {
         char* argv[] = { arg0, arg1 };
         bcn::Options o = bcn::ParseOptions(2, argv);
         assert(o.quick && o.verify && o.error == nullptr);
+        assert(o.dump_png && o.dump_png_explicit == -1);
     }
     {
         char arg0[] = "BCnBench";
@@ -28,6 +31,7 @@ int main() {
         char* argv[] = { arg0, arg1 };
         bcn::Options o = bcn::ParseOptions(2, argv);
         assert(o.full && o.verify && o.error == nullptr);
+        assert(o.dump_png && o.dump_png_explicit == -1);
     }
     {
         char arg0[] = "BCnBench";
@@ -219,6 +223,205 @@ int main() {
         assert(bcn::SimPhaseEnabled(o, 4));
         assert(bcn::SimPhaseEnabled(o, 7));
         assert(!bcn::SimPhaseEnabled(o, 0));
+        assert(o.dump_png && o.dump_png_explicit == -1);
+    }
+    // Default dump_png behavior on verification modes
+    {
+        char arg0[] = "BCnBench";
+        char arg1[] = "--verify";
+        char* argv[] = { arg0, arg1 };
+        bcn::Options o = bcn::ParseOptions(2, argv);
+        assert(o.error == nullptr && o.verify);
+        assert(o.dump_png && o.dump_png_explicit == -1);
+    }
+    {
+        char arg0[] = "BCnBench";
+        char arg1[] = "--api=all";
+        char* argv[] = { arg0, arg1 };
+        bcn::Options o = bcn::ParseOptions(2, argv);
+        assert(o.error == nullptr && o.api_all);
+        assert(o.dump_png && o.dump_png_explicit == -1);
+    }
+    {
+        char arg0[] = "BCnBench";
+        char arg1[] = "--scene=cube";
+        char* argv[] = { arg0, arg1 };
+        bcn::Options o = bcn::ParseOptions(2, argv);
+        assert(o.error == nullptr && !o.verify);
+        assert(!o.dump_png && o.dump_png_explicit == -1);
+    }
+    // Explicit opt-out on verification modes (--no-dump-png, --dump-png=0, --dump-png=false)
+    {
+        char arg0[] = "BCnBench";
+        char arg1[] = "--verify";
+        char arg2[] = "--no-dump-png";
+        char* argv[] = { arg0, arg1, arg2 };
+        bcn::Options o = bcn::ParseOptions(3, argv);
+        assert(o.error == nullptr && o.verify);
+        assert(!o.dump_png && o.dump_png_explicit == 0);
+    }
+    {
+        char arg0[] = "BCnBench";
+        char arg1[] = "--no-dump-png";
+        char arg2[] = "--verify";
+        char* argv[] = { arg0, arg1, arg2 };
+        bcn::Options o = bcn::ParseOptions(3, argv);
+        assert(o.error == nullptr && o.verify);
+        assert(!o.dump_png && o.dump_png_explicit == 0);
+    }
+    {
+        char arg0[] = "BCnBench";
+        char arg1[] = "--api=all";
+        char arg2[] = "--no-dump-png";
+        char* argv[] = { arg0, arg1, arg2 };
+        bcn::Options o = bcn::ParseOptions(3, argv);
+        assert(o.error == nullptr && o.api_all);
+        assert(!o.dump_png && o.dump_png_explicit == 0);
+    }
+    {
+        char arg0[] = "BCnBench";
+        char arg1[] = "--no-dump-png";
+        char arg2[] = "--api=all";
+        char* argv[] = { arg0, arg1, arg2 };
+        bcn::Options o = bcn::ParseOptions(3, argv);
+        assert(o.error == nullptr && o.api_all);
+        assert(!o.dump_png && o.dump_png_explicit == 0);
+    }
+    {
+        char arg0[] = "BCnBench";
+        char arg1[] = "--verify";
+        char arg2[] = "--dump-png=0";
+        char* argv[] = { arg0, arg1, arg2 };
+        bcn::Options o = bcn::ParseOptions(3, argv);
+        assert(o.error == nullptr && o.verify);
+        assert(!o.dump_png && o.dump_png_explicit == 0);
+    }
+    {
+        char arg0[] = "BCnBench";
+        char arg1[] = "--dump-png=0";
+        char arg2[] = "--api=all";
+        char* argv[] = { arg0, arg1, arg2 };
+        bcn::Options o = bcn::ParseOptions(3, argv);
+        assert(o.error == nullptr && o.api_all);
+        assert(!o.dump_png && o.dump_png_explicit == 0);
+    }
+    {
+        char arg0[] = "BCnBench";
+        char arg1[] = "--quick";
+        char arg2[] = "--dump-png=false";
+        char* argv[] = { arg0, arg1, arg2 };
+        bcn::Options o = bcn::ParseOptions(3, argv);
+        assert(o.error == nullptr && o.quick);
+        assert(!o.dump_png && o.dump_png_explicit == 0);
+    }
+    {
+        char arg0[] = "BCnBench";
+        char arg1[] = "--dump-png=FALSE";
+        char arg2[] = "--full";
+        char* argv[] = { arg0, arg1, arg2 };
+        bcn::Options o = bcn::ParseOptions(3, argv);
+        assert(o.error == nullptr && o.full);
+        assert(!o.dump_png && o.dump_png_explicit == 0);
+    }
+    // Explicit opt-in on non-verification modes
+    {
+        char arg0[] = "BCnBench";
+        char arg1[] = "--dump-png";
+        char* argv[] = { arg0, arg1 };
+        bcn::Options o = bcn::ParseOptions(2, argv);
+        assert(o.error == nullptr && !o.verify);
+        assert(o.dump_png && o.dump_png_explicit == 1);
+    }
+    {
+        char arg0[] = "BCnBench";
+        char arg1[] = "--dump-png=1";
+        char* argv[] = { arg0, arg1 };
+        bcn::Options o = bcn::ParseOptions(2, argv);
+        assert(o.error == nullptr && !o.verify);
+        assert(o.dump_png && o.dump_png_explicit == 1);
+    }
+    {
+        char arg0[] = "BCnBench";
+        char arg1[] = "--dump-png=true";
+        char* argv[] = { arg0, arg1 };
+        bcn::Options o = bcn::ParseOptions(2, argv);
+        assert(o.error == nullptr && !o.verify);
+        assert(o.dump_png && o.dump_png_explicit == 1);
+    }
+    {
+        char arg0[] = "BCnBench";
+        char arg1[] = "--scene=cube";
+        char arg2[] = "--dump-png=TRUE";
+        char* argv[] = { arg0, arg1, arg2 };
+        bcn::Options o = bcn::ParseOptions(3, argv);
+        assert(o.error == nullptr && !o.verify);
+        assert(o.dump_png && o.dump_png_explicit == 1);
+    }
+    // Order invariance & flag overriding
+    {
+        char arg0[] = "BCnBench";
+        char arg1[] = "--no-dump-png";
+        char arg2[] = "--dump-png";
+        char* argv[] = { arg0, arg1, arg2 };
+        bcn::Options o = bcn::ParseOptions(3, argv);
+        assert(o.error == nullptr);
+        assert(o.dump_png && o.dump_png_explicit == 1);
+    }
+    {
+        char arg0[] = "BCnBench";
+        char arg1[] = "--dump-png";
+        char arg2[] = "--no-dump-png";
+        char* argv[] = { arg0, arg1, arg2 };
+        bcn::Options o = bcn::ParseOptions(3, argv);
+        assert(o.error == nullptr);
+        assert(!o.dump_png && o.dump_png_explicit == 0);
+    }
+    {
+        char arg0[] = "BCnBench";
+        char arg1[] = "--dump-png=0";
+        char arg2[] = "--dump-png=1";
+        char* argv[] = { arg0, arg1, arg2 };
+        bcn::Options o = bcn::ParseOptions(3, argv);
+        assert(o.error == nullptr);
+        assert(o.dump_png && o.dump_png_explicit == 1);
+    }
+    {
+        char arg0[] = "BCnBench";
+        char arg1[] = "--dump-png=1";
+        char arg2[] = "--dump-png=0";
+        char* argv[] = { arg0, arg1, arg2 };
+        bcn::Options o = bcn::ParseOptions(3, argv);
+        assert(o.error == nullptr);
+        assert(!o.dump_png && o.dump_png_explicit == 0);
+    }
+    // Invalid suffix handling
+    {
+        char arg0[] = "BCnBench";
+        char arg1[] = "--dump-png=maybe";
+        char* argv[] = { arg0, arg1 };
+        bcn::Options o = bcn::ParseOptions(2, argv);
+        assert(o.error != nullptr);
+    }
+    {
+        char arg0[] = "BCnBench";
+        char arg1[] = "--dump-png=abc";
+        char* argv[] = { arg0, arg1 };
+        bcn::Options o = bcn::ParseOptions(2, argv);
+        assert(o.error != nullptr);
+    }
+    {
+        char arg0[] = "BCnBench";
+        char arg1[] = "--dump-png=";
+        char* argv[] = { arg0, arg1 };
+        bcn::Options o = bcn::ParseOptions(2, argv);
+        assert(o.error != nullptr);
+    }
+    {
+        char arg0[] = "BCnBench";
+        char arg1[] = "--dump-png=2";
+        char* argv[] = { arg0, arg1 };
+        bcn::Options o = bcn::ParseOptions(2, argv);
+        assert(o.error != nullptr);
     }
     std::printf("PASS: bcn_options_test\n");
     return 0;

@@ -1518,6 +1518,7 @@ static bool SpawnVerifySubprocess(const bcn::Options& baseOpt, bcn::GraphicsApi 
     if (baseOpt.dx12_heavy) cmd += " --dx12-heavy";
     if (baseOpt.force_bc) cmd += " --force-bc";
     if (baseOpt.dump_png) cmd += " --dump-png";
+    else cmd += " --no-dump-png";
     if (baseOpt.rt_pref != bcn::RT_AUTO) cmd += std::string(" --rt=") + bcn::RtPrefName(baseOpt.rt_pref);
     if (!baseOpt.sim.empty()) cmd += std::string(" --sim=") + baseOpt.sim;
     if (!baseOpt.formats.empty()) cmd += std::string(" --formats=") + baseOpt.formats;
@@ -2905,6 +2906,10 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
         CW_USEDEFAULT, CW_USEDEFAULT, 1060, 650, nullptr, nullptr, hInst, nullptr);
 
     CreateUIControls(gApp.hwnd, hInst);
+    if (gApp.chkDumpPng) {
+        bool initChecked = (cliOpt.dump_png_explicit != 0);
+        SendMessageW(gApp.chkDumpPng, BM_SETCHECK, initChecked ? BST_CHECKED : BST_UNCHECKED, 0);
+    }
     SwitchSelectedApi(gApp.activeApi);
     ShowWindow(gApp.hwnd, nCmdShow);
 
