@@ -421,6 +421,17 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
 
     const char* archStr = VariantArchTag();
     {
+        std::string capsText = FormatDx11CapsReportFromDevice(dev, VariantAppTitle());
+        HANDLE hf = CreateFileA(VariantCapsFilename(API_DX11), GENERIC_WRITE, 0, nullptr,
+                                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hf != INVALID_HANDLE_VALUE) {
+            DWORD written = 0;
+            WriteFile(hf, capsText.data(), (DWORD)capsText.size(), &written, nullptr);
+            FlushFileBuffers(hf);
+            CloseHandle(hf);
+        }
+    }
+    {
         char hdr[512];
         std::snprintf(hdr, sizeof(hdr),
             "%s 1.0.0 api=%s arch=%s adapter=%s mode=%s rt=%s%s%s%s%s%s",

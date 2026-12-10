@@ -27,6 +27,7 @@
 #include "bcn_result.hpp"
 #include "bcn_scene.hpp"
 #include "bcn_unified_report.hpp"
+#include "bcn_zip_bundle.hpp"
 
 #ifndef D3D_FEATURE_LEVEL_11_1
 #define D3D_FEATURE_LEVEL_11_1 ((D3D_FEATURE_LEVEL)0xb100)
@@ -262,16 +263,6 @@ struct Dx11ObjCB {
     float tintEmissive[4];
 };
 
-static bool CheckDxgiSupport(ID3D11Device* dev, DXGI_FORMAT fmt, UINT* outSup = nullptr) {
-    UINT sup = 0;
-    if (FAILED(dev->CheckFormatSupport(fmt, &sup))) {
-        if (outSup) *outSup = 0;
-        return false;
-    }
-    if (outSup) *outSup = sup;
-    return (sup & D3D11_FORMAT_SUPPORT_TEXTURE2D) && (sup & D3D11_FORMAT_SUPPORT_SHADER_SAMPLE);
-}
-
 static const char* FeatureLevelStr11(D3D_FEATURE_LEVEL fl) {
     switch (fl) {
         case D3D_FEATURE_LEVEL_11_1: return "11.1";
@@ -300,118 +291,9 @@ static void ProbeCapabilitiesDx11(bcn::ApiCapabilities* out) {
         return;
     }
 
-    IDXGIDevice* dxgiDev = nullptr;
-    IDXGIAdapter* adapter = nullptr;
-    if (SUCCEEDED(dev->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgiDev)) &&
-        SUCCEEDED(dxgiDev->GetAdapter(&adapter))) {
-        DXGI_ADAPTER_DESC desc{};
-        if (SUCCEEDED(adapter->GetDesc(&desc))) {
-            char name[128];
-            WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, name, sizeof(name), nullptr, nullptr);
-            out->gpuName = name;
-            out->vendorId = desc.VendorId;
-            out->deviceId = desc.DeviceId;
-            out->vramMB = (unsigned long long)(desc.DedicatedVideoMemory / (1024ULL * 1024ULL));
-        }
-        LARGE_INTEGER umdVer{};
-        if (SUCCEEDED(adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &umdVer))) {
-            char dv[64];
-            std::snprintf(dv, sizeof(dv), "%u.%u.%u.%u",
-                          (unsigned)HIWORD(umdVer.HighPart),
-                          (unsigned)LOWORD(umdVer.HighPart),
-                          (unsigned)HIWORD(umdVer.LowPart),
-                          (unsigned)LOWORD(umdVer.LowPart));
-            out->driverVersion = dv;
-        }
-        adapter->Release();
-        dxgiDev->Release();
-    } else if (dxgiDev) {
-        dxgiDev->Release();
-    }
+    bcn::ProbeDx11CapabilitiesFromDevice(dev, bcn::VariantAppTitle(), out);
 
-    char det[128];
-    std::snprintf(det, sizeof(det), "Direct3D 11 (FL %s, VRAM %llu MB)", FeatureLevelStr11(fl), out->vramMB);
-    out->apiDetail = det;
-
-    auto setFam = [&](bcn::DiagFamily df, DXGI_FORMAT fmt) {
-        UINT sup = 0;
-        out->fmtSupported[df] = CheckDxgiSupport(dev, fmt, &sup);
-        out->fmtMask[df] = (unsigned int)sup;
-        char lbl[24];
-        std::snprintf(lbl, sizeof(lbl), "0x%08X", (unsigned)sup);
-        out->fmtCapsLabel[df] = lbl;
-    };
-    setFam(bcn::DIAG_BC1,  DXGI_FORMAT_BC1_UNORM);
-    setFam(bcn::DIAG_BC2,  DXGI_FORMAT_BC2_UNORM);
-    setFam(bcn::DIAG_BC3,  DXGI_FORMAT_BC3_UNORM);
-    setFam(bcn::DIAG_BC4,  DXGI_FORMAT_BC4_UNORM);
-    setFam(bcn::DIAG_BC5,  DXGI_FORMAT_BC5_UNORM);
-    setFam(bcn::DIAG_BC6H, DXGI_FORMAT_BC6H_UF16);
-    setFam(bcn::DIAG_BC7,  DXGI_FORMAT_BC7_UNORM);
-
-    auto rtSup = [&](DXGI_FORMAT rtf) -> bool {
-        UINT sup = 0;
-        CheckDxgiSupport(dev, rtf, &sup);
-        return (sup & D3D11_FORMAT_SUPPORT_RENDER_TARGET) != 0;
-    };
-
-    std::string rep;
-    char hdrBuf[640];
-    std::snprintf(hdrBuf, sizeof(hdrBuf),
-        "=== %s Hardware Capability Dump ===\r\n"
-        "API        : %s\r\n"
-        "Adapter    : %s\r\n"
-        "Driver Ver : %s\r\n"
-        "Vendor/Dev : 0x%04X / 0x%04X\r\n"
-        "VRAM       : %llu MB\r\n"
-        "RT Support : R32G32B32A32F=%s | R16G16B16A16F=%s | R8G8B8A8=%s\r\n\r\n"
-        "DXGI Format    | SupportMask | Flags\r\n"
-        "---------------+-------------+-------------------------------\r\n",
-        bcn::VariantAppTitle(), det, out->gpuName.c_str(),
-        out->driverVersion.empty() ? "Unknown" : out->driverVersion.c_str(),
-        out->vendorId, out->deviceId, out->vramMB,
-        rtSup(DXGI_FORMAT_R32G32B32A32_FLOAT) ? "YES" : "NO",
-        rtSup(DXGI_FORMAT_R16G16B16A16_FLOAT) ? "YES" : "NO",
-        rtSup(DXGI_FORMAT_R8G8B8A8_UNORM) ? "YES" : "NO");
-    rep += hdrBuf;
-
-    struct Fmt14 { const char* name; DXGI_FORMAT fmt; };
-    const Fmt14 k14[14] = {
-        { "BC1_UNORM",  DXGI_FORMAT_BC1_UNORM },
-        { "BC1_SRGB",   DXGI_FORMAT_BC1_UNORM_SRGB },
-        { "BC2_UNORM",  DXGI_FORMAT_BC2_UNORM },
-        { "BC2_SRGB",   DXGI_FORMAT_BC2_UNORM_SRGB },
-        { "BC3_UNORM",  DXGI_FORMAT_BC3_UNORM },
-        { "BC3_SRGB",   DXGI_FORMAT_BC3_UNORM_SRGB },
-        { "BC4_UNORM",  DXGI_FORMAT_BC4_UNORM },
-        { "BC4_SNORM",  DXGI_FORMAT_BC4_SNORM },
-        { "BC5_UNORM",  DXGI_FORMAT_BC5_UNORM },
-        { "BC5_SNORM",  DXGI_FORMAT_BC5_SNORM },
-        { "BC6H_UF16",  DXGI_FORMAT_BC6H_UF16 },
-        { "BC6H_SF16",  DXGI_FORMAT_BC6H_SF16 },
-        { "BC7_UNORM",  DXGI_FORMAT_BC7_UNORM },
-        { "BC7_SRGB",   DXGI_FORMAT_BC7_UNORM_SRGB },
-    };
-    for (const auto& f : k14) {
-        UINT s = 0;
-        bool ok = CheckDxgiSupport(dev, f.fmt, &s);
-        char lineBuf[256];
-        std::snprintf(lineBuf, sizeof(lineBuf),
-            "%-14s | 0x%08X  | TEX2D=%d TEX3D=%d SAMPLE=%d SUP=%d\r\n",
-            f.name, (unsigned)s,
-            (s & D3D11_FORMAT_SUPPORT_TEXTURE2D) ? 1 : 0,
-            (s & D3D11_FORMAT_SUPPORT_TEXTURE3D) ? 1 : 0,
-            (s & D3D11_FORMAT_SUPPORT_SHADER_SAMPLE) ? 1 : 0,
-            ok ? 1 : 0);
-        rep += lineBuf;
-    }
-    bcn::Dx11DxvkProbe dxvkProbe{};
-    bcn::ProbeDx11DxvkCapabilities(dev, &dxvkProbe);
-    rep += bcn::FormatDx11DxvkCapsSection(dxvkProbe);
-    out->capsClipboardReport = rep;
-    out->available = true;
-
-    ctx->Release();
+    if (ctx) ctx->Release();
     dev->Release();
 }
 
@@ -1563,6 +1445,14 @@ static void SwitchSelectedApi(bcn::GraphicsApi nextApi) {
 }
 
 static int EmitDx11DeviceUnavailableResult(const bcn::Options& opt, const char* outPath, bcn::VerifySummary* summaryOut) {
+    {
+        FILE* cf = std::fopen(bcn::VariantCapsFilename(bcn::API_DX11), "wb");
+        if (cf) {
+            const char* msg = "Direct3D 11 unavailable (D3D11CreateDevice failed)\r\n";
+            std::fwrite(msg, 1, std::strlen(msg), cf);
+            std::fclose(cf);
+        }
+    }
     bcn::IncrementalResultWriter writer;
     writer.Open(outPath);
     int passCount = 0, failCount = 0, skippedCount = 0, requiredSkippedCount = 0;
@@ -1682,11 +1572,84 @@ static void RefreshUnifiedReportFromDisk(bool heavyMode) {
     }
 }
 
-static int RunUnifiedAllApis(const bcn::Options& opt, bool fromGui, bcn::VerifySummary perApiOut[3]) {
+static std::vector<std::string> CollectWrapperLogScanDirs() {
+    std::vector<std::string> dirs;
+    dirs.push_back(".");
+    char envPath[512] = {};
+    if (GetEnvironmentVariableA("DXVK_LOG_PATH", envPath, sizeof(envPath)) > 0 && envPath[0] != '\0') {
+        DWORD attrs = GetFileAttributesA(envPath);
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            std::string d(envPath);
+            while (!d.empty() && (d.back() == '\\' || d.back() == '/')) d.pop_back();
+            if (!d.empty() && d != ".") dirs.push_back(d);
+        }
+    }
+    return dirs;
+}
+
+static void CleanupWrapperLogsInKnownDirs(const std::string& exePfx) {
+    for (const auto& dir : CollectWrapperLogScanDirs()) {
+        std::string pattern = dir + "\\*.log";
+        WIN32_FIND_DATAA fd{};
+        HANDLE hFind = FindFirstFileA(pattern.c_str(), &fd);
+        if (hFind == INVALID_HANDLE_VALUE) continue;
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            if (bcn::IsWrapperLogFilename(fd.cFileName, exePfx)) {
+                std::string full = dir + "\\" + fd.cFileName;
+                DeleteFileA(full.c_str());
+            }
+        } while (FindNextFileA(hFind, &fd));
+        FindClose(hFind);
+    }
+}
+
+static void SnapshotAndRemoveApiWrapperLogs(const char* apiTag,
+                                            const std::string& exePfx,
+                                            std::vector<bcn::ZipBundleEntry>& zipEntries) {
+    for (const auto& dir : CollectWrapperLogScanDirs()) {
+        std::string pattern = dir + "\\*.log";
+        WIN32_FIND_DATAA fd{};
+        HANDLE hFind = FindFirstFileA(pattern.c_str(), &fd);
+        if (hFind == INVALID_HANDLE_VALUE) continue;
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            if (!bcn::IsWrapperLogFilename(fd.cFileName, exePfx)) continue;
+            std::string full = dir + "\\" + fd.cFileName;
+            bcn::ZipBundleEntry ze;
+            std::string archPath = bcn::MakeApiLogArchivePath(apiTag, fd.cFileName);
+            if (bcn::ReadFileToZipEntry(full.c_str(), archPath, &ze)) {
+                zipEntries.push_back(std::move(ze));
+            }
+            // Remove immediately so the next API subprocess does not delete or mix logs.
+            DeleteFileA(full.c_str());
+        } while (FindNextFileA(hFind, &fd));
+        FindClose(hFind);
+    }
+}
+
+static int RunUnifiedAllApis(const bcn::Options& opt, bool fromGui, bcn::VerifySummary perApiOut[3],
+                             bool* outBundledZip = nullptr) {
     const bcn::GraphicsApi apis[3] = { bcn::API_DX9, bcn::API_DX11, bcn::API_DX12 };
     const char* tags[3] = { "DX9", "DX11", "DX12" };
+    const std::string exePfx = bcn::CurrentExeLogPrefix();
+    const char* archTag = bcn::VariantArchTag();
+    const char* unifiedReportName = bcn::UnifiedReportFilename(archTag);
+    const char* bundleZipName = bcn::UnifiedBundleFilename(archTag);
+
+    // Clear stale single-file artifacts before starting Run All so the bundle reflects only this run.
+    CleanupWrapperLogsInKnownDirs(exePfx);
+    DeleteFileA(unifiedReportName);
+    for (int i = 0; i < 3; i++) {
+        DeleteFileA(bcn::VariantResultFilename(apis[i]));
+        DeleteFileA(bcn::VariantCapsFilename(apis[i]));
+    }
+
     std::vector<bcn::ParsedApiResult> entries;
     entries.reserve(3);
+    std::vector<bcn::ZipBundleEntry> collectedEntries;
+    std::vector<std::string> looseFilesToDelete;
+    looseFilesToDelete.push_back(unifiedReportName);
 
     int totalFail = 0;
     int totalReqSkip = 0;
@@ -1695,7 +1658,9 @@ static int RunUnifiedAllApis(const bcn::Options& opt, bool fromGui, bcn::VerifyS
     for (int i = 0; i < 3; i++) {
         bcn::GraphicsApi api = apis[i];
         const char* outFile = bcn::VariantResultFilename(api);
+        const char* capsFile = bcn::VariantCapsFilename(api);
         DeleteFileA(outFile);
+        DeleteFileA(capsFile);
 
         if (fromGui && gApp.hwnd) {
             gApp.statusText = std::string("Running All Suite [") + tags[i] + "] -> " + outFile + "...";
@@ -1710,6 +1675,20 @@ static int RunUnifiedAllApis(const bcn::Options& opt, bool fromGui, bcn::VerifyS
             tags[i], outFile, spawnedOk && !childDied, childExit);
         if (childDied) pr.processDied = true;
         entries.push_back(pr);
+
+        bcn::ZipBundleEntry resZe;
+        if (bcn::ReadFileToZipEntry(outFile, bcn::MakeApiResultArchivePath(outFile), &resZe)) {
+            collectedEntries.push_back(std::move(resZe));
+            looseFilesToDelete.push_back(outFile);
+        }
+
+        bcn::ZipBundleEntry capsZe;
+        if (bcn::ReadFileToZipEntry(capsFile, bcn::MakeApiCapsArchivePath(capsFile), &capsZe)) {
+            collectedEntries.push_back(std::move(capsZe));
+            looseFilesToDelete.push_back(capsFile);
+        }
+
+        SnapshotAndRemoveApiWrapperLogs(tags[i], exePfx, collectedEntries);
 
         if (pr.processDied) anyDied = true;
         totalFail += pr.fail;
@@ -1728,10 +1707,71 @@ static int RunUnifiedAllApis(const bcn::Options& opt, bool fromGui, bcn::VerifyS
         }
     }
 
+    if (fromGui && gApp.hwnd) {
+        gApp.statusText = std::string("Packaging Run All Bundle -> ") + bundleZipName + "...";
+        InvalidateRect(gApp.hwnd, nullptr, FALSE);
+        UpdateWindow(gApp.hwnd);
+    }
+
+    // Include any PNG/image dumps in BCnBench_Dumps/ if present
+    std::vector<std::string> dumpFilesToDelete;
+    {
+        WIN32_FIND_DATAA fd{};
+        HANDLE hDump = FindFirstFileA("BCnBench_Dumps\\*", &fd);
+        if (hDump != INVALID_HANDLE_VALUE) {
+            do {
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                std::string diskPath = std::string("BCnBench_Dumps\\") + fd.cFileName;
+                bcn::ZipBundleEntry dumpZe;
+                if (bcn::ReadFileToZipEntry(diskPath.c_str(), bcn::MakeDumpArchivePath(fd.cFileName), &dumpZe)) {
+                    collectedEntries.push_back(std::move(dumpZe));
+                    dumpFilesToDelete.push_back(std::move(diskPath));
+                }
+            } while (FindNextFileA(hDump, &fd));
+            FindClose(hDump);
+        }
+    }
+
     const bool heavyMode = (opt.heavy || opt.dx12_heavy);
-    bcn::WriteUnifiedSuiteReportFile(
-        bcn::UnifiedReportFilename(bcn::VariantArchTag()),
-        entries, bcn::VariantArchTag(), heavyMode);
+    std::string unifiedBody = bcn::FormatUnifiedSuiteReport(entries, archTag, heavyMode);
+
+    std::vector<std::string> manifestPaths;
+    manifestPaths.reserve(collectedEntries.size() + 1);
+    manifestPaths.push_back(unifiedReportName);
+    for (const auto& ce : collectedEntries) {
+        manifestPaths.push_back(ce.archivePath);
+    }
+    std::string finalReportBody = bcn::AppendBundleManifestSection(unifiedBody, manifestPaths);
+
+    std::vector<bcn::ZipBundleEntry> finalZipEntries;
+    finalZipEntries.reserve(collectedEntries.size() + 1);
+    bcn::AddTextZipEntry(finalZipEntries, unifiedReportName, finalReportBody);
+    for (auto& ce : collectedEntries) {
+        finalZipEntries.push_back(std::move(ce));
+    }
+
+    bool bundledOk = bcn::WriteZipArchiveAtomic(bundleZipName, finalZipEntries);
+    if (bundledOk) {
+        for (const auto& lp : looseFilesToDelete) {
+            DeleteFileA(lp.c_str());
+        }
+        CleanupWrapperLogsInKnownDirs(exePfx);
+        for (const auto& dp : dumpFilesToDelete) {
+            DeleteFileA(dp.c_str());
+        }
+        if (!dumpFilesToDelete.empty()) {
+            RemoveDirectoryA("BCnBench_Dumps");
+        }
+    } else {
+        // Fallback: keep all loose files and write unified plain-text report to disk.
+        std::FILE* fp = std::fopen(unifiedReportName, "wb");
+        if (fp) {
+            std::fwrite(finalReportBody.data(), 1, finalReportBody.size(), fp);
+            std::fflush(fp);
+            std::fclose(fp);
+        }
+    }
+    if (outBundledZip) *outBundledZip = bundledOk;
 
     if (totalFail > 0 || anyDied) return 1;
     if (totalReqSkip > 0) return 2;
@@ -1818,7 +1858,8 @@ static void RunAllSuiteFromLauncher() {
     opt.api_all = true;
 
     bcn::VerifySummary perApi[3]{};
-    int exitCode = RunUnifiedAllApis(opt, true, perApi);
+    bool bundledZip = false;
+    int exitCode = RunUnifiedAllApis(opt, true, perApi, &bundledZip);
     int totalPass = 0, totalFail = 0, totalSkip = 0;
     for (int i = 0; i < 3; i++) {
         gApp.hasVerifySummary[i] = true;
@@ -1835,7 +1876,9 @@ static void RunAllSuiteFromLauncher() {
     std::snprintf(sbuf, sizeof(sbuf),
         "All Suite (DXVK+VKD3D): %d PASS | %d FAIL | %d SKIP -> %s (exit=%d)",
         totalPass, totalFail, totalSkip,
-        bcn::UnifiedReportFilename(bcn::VariantArchTag()), exitCode);
+        bundledZip ? bcn::UnifiedBundleFilename(bcn::VariantArchTag())
+                   : bcn::UnifiedReportFilename(bcn::VariantArchTag()),
+        exitCode);
     gApp.statusText = sbuf;
     InvalidateRect(gApp.hwnd, nullptr, FALSE);
 }

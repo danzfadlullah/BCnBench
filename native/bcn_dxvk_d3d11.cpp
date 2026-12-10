@@ -2,6 +2,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <d3d11.h>
+#include <dxgi.h>
 #include <d3dcompiler.h>
 
 #include "bcn_dxvk_d3d11.hpp"
@@ -244,6 +245,157 @@ std::string FormatDx11DxvkCapsSection(const Dx11DxvkProbe& p) {
     add("TiledResources", tierBuf, "sparseBinding / sparseResidencyImage2D");
     add("ConservativeRaster", p.conservativeRasterTier > 0 ? "SUPPORTED" : "NO", "VK_EXT_conservative_rasterization");
     return out;
+}
+
+static bool CheckDxgiSupport11(ID3D11Device* dev, DXGI_FORMAT fmt, UINT* outSup = nullptr) {
+    UINT sup = 0;
+    if (!dev || FAILED(dev->CheckFormatSupport(fmt, &sup))) {
+        if (outSup) *outSup = 0;
+        return false;
+    }
+    if (outSup) *outSup = sup;
+    return (sup & D3D11_FORMAT_SUPPORT_TEXTURE2D) && (sup & D3D11_FORMAT_SUPPORT_SHADER_SAMPLE);
+}
+
+static const char* FeatureLevelStr11Local(D3D_FEATURE_LEVEL fl) {
+    switch (fl) {
+        case D3D_FEATURE_LEVEL_11_1: return "11.1";
+        case D3D_FEATURE_LEVEL_11_0: return "11.0";
+        case D3D_FEATURE_LEVEL_10_1: return "10.1";
+        case D3D_FEATURE_LEVEL_10_0: return "10.0";
+        default: return "11.0";
+    }
+}
+
+void ProbeDx11CapabilitiesFromDevice(ID3D11Device* dev, const char* appTitle, ApiCapabilities* out) {
+    if (!out) return;
+    *out = ApiCapabilities{};
+    out->probed = true;
+    if (!dev) {
+        out->available = false;
+        out->unavailableReason = "D3D11CreateDevice failed (ensure DXVK or DirectX 11 is available)";
+        out->apiDetail = "Direct3D 11 unavailable";
+        out->capsClipboardReport = "Direct3D 11 unavailable (D3D11CreateDevice failed)\r\n";
+        return;
+    }
+
+    D3D_FEATURE_LEVEL fl = dev->GetFeatureLevel();
+    IDXGIDevice* dxgiDev = nullptr;
+    IDXGIAdapter* adapter = nullptr;
+    if (SUCCEEDED(dev->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgiDev)) &&
+        SUCCEEDED(dxgiDev->GetAdapter(&adapter))) {
+        DXGI_ADAPTER_DESC desc{};
+        if (SUCCEEDED(adapter->GetDesc(&desc))) {
+            char name[128];
+            WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, name, sizeof(name), nullptr, nullptr);
+            out->gpuName = name;
+            out->vendorId = desc.VendorId;
+            out->deviceId = desc.DeviceId;
+            out->vramMB = (unsigned long long)(desc.DedicatedVideoMemory / (1024ULL * 1024ULL));
+        }
+        LARGE_INTEGER umdVer{};
+        if (SUCCEEDED(adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &umdVer))) {
+            char dv[64];
+            std::snprintf(dv, sizeof(dv), "%u.%u.%u.%u",
+                          (unsigned)HIWORD(umdVer.HighPart),
+                          (unsigned)LOWORD(umdVer.HighPart),
+                          (unsigned)HIWORD(umdVer.LowPart),
+                          (unsigned)LOWORD(umdVer.LowPart));
+            out->driverVersion = dv;
+        }
+        adapter->Release();
+        dxgiDev->Release();
+    } else if (dxgiDev) {
+        dxgiDev->Release();
+    }
+
+    char det[128];
+    std::snprintf(det, sizeof(det), "Direct3D 11 (FL %s, VRAM %llu MB)", FeatureLevelStr11Local(fl), out->vramMB);
+    out->apiDetail = det;
+
+    auto setFam = [&](DiagFamily df, DXGI_FORMAT fmt) {
+        UINT sup = 0;
+        out->fmtSupported[df] = CheckDxgiSupport11(dev, fmt, &sup);
+        out->fmtMask[df] = (unsigned int)sup;
+        char lbl[24];
+        std::snprintf(lbl, sizeof(lbl), "0x%08X", (unsigned)sup);
+        out->fmtCapsLabel[df] = lbl;
+    };
+    setFam(DIAG_BC1,  DXGI_FORMAT_BC1_UNORM);
+    setFam(DIAG_BC2,  DXGI_FORMAT_BC2_UNORM);
+    setFam(DIAG_BC3,  DXGI_FORMAT_BC3_UNORM);
+    setFam(DIAG_BC4,  DXGI_FORMAT_BC4_UNORM);
+    setFam(DIAG_BC5,  DXGI_FORMAT_BC5_UNORM);
+    setFam(DIAG_BC6H, DXGI_FORMAT_BC6H_UF16);
+    setFam(DIAG_BC7,  DXGI_FORMAT_BC7_UNORM);
+
+    auto rtSup = [&](DXGI_FORMAT rtf) -> bool {
+        UINT sup = 0;
+        CheckDxgiSupport11(dev, rtf, &sup);
+        return (sup & D3D11_FORMAT_SUPPORT_RENDER_TARGET) != 0;
+    };
+
+    std::string rep;
+    char hdrBuf[640];
+    std::snprintf(hdrBuf, sizeof(hdrBuf),
+        "=== %s Hardware Capability Dump ===\r\n"
+        "API        : %s\r\n"
+        "Adapter    : %s\r\n"
+        "Driver Ver : %s\r\n"
+        "Vendor/Dev : 0x%04X / 0x%04X\r\n"
+        "VRAM       : %llu MB\r\n"
+        "RT Support : R32G32B32A32F=%s | R16G16B16A16F=%s | R8G8B8A8=%s\r\n\r\n"
+        "DXGI Format    | SupportMask | Flags\r\n"
+        "---------------+-------------+-------------------------------\r\n",
+        appTitle ? appTitle : "BCn Bench", det, out->gpuName.c_str(),
+        out->driverVersion.empty() ? "Unknown" : out->driverVersion.c_str(),
+        out->vendorId, out->deviceId, out->vramMB,
+        rtSup(DXGI_FORMAT_R32G32B32A32_FLOAT) ? "YES" : "NO",
+        rtSup(DXGI_FORMAT_R16G16B16A16_FLOAT) ? "YES" : "NO",
+        rtSup(DXGI_FORMAT_R8G8B8A8_UNORM) ? "YES" : "NO");
+    rep += hdrBuf;
+
+    struct Fmt14 { const char* name; DXGI_FORMAT fmt; };
+    const Fmt14 k14[14] = {
+        { "BC1_UNORM",  DXGI_FORMAT_BC1_UNORM },
+        { "BC1_SRGB",   DXGI_FORMAT_BC1_UNORM_SRGB },
+        { "BC2_UNORM",  DXGI_FORMAT_BC2_UNORM },
+        { "BC2_SRGB",   DXGI_FORMAT_BC2_UNORM_SRGB },
+        { "BC3_UNORM",  DXGI_FORMAT_BC3_UNORM },
+        { "BC3_SRGB",   DXGI_FORMAT_BC3_UNORM_SRGB },
+        { "BC4_UNORM",  DXGI_FORMAT_BC4_UNORM },
+        { "BC4_SNORM",  DXGI_FORMAT_BC4_SNORM },
+        { "BC5_UNORM",  DXGI_FORMAT_BC5_UNORM },
+        { "BC5_SNORM",  DXGI_FORMAT_BC5_SNORM },
+        { "BC6H_UF16",  DXGI_FORMAT_BC6H_UF16 },
+        { "BC6H_SF16",  DXGI_FORMAT_BC6H_SF16 },
+        { "BC7_UNORM",  DXGI_FORMAT_BC7_UNORM },
+        { "BC7_SRGB",   DXGI_FORMAT_BC7_UNORM_SRGB },
+    };
+    for (const auto& f : k14) {
+        UINT s = 0;
+        bool ok = CheckDxgiSupport11(dev, f.fmt, &s);
+        char lineBuf[256];
+        std::snprintf(lineBuf, sizeof(lineBuf),
+            "%-14s | 0x%08X  | TEX2D=%d TEX3D=%d SAMPLE=%d SUP=%d\r\n",
+            f.name, (unsigned)s,
+            (s & D3D11_FORMAT_SUPPORT_TEXTURE2D) ? 1 : 0,
+            (s & D3D11_FORMAT_SUPPORT_TEXTURE3D) ? 1 : 0,
+            (s & D3D11_FORMAT_SUPPORT_SHADER_SAMPLE) ? 1 : 0,
+            ok ? 1 : 0);
+        rep += lineBuf;
+    }
+    Dx11DxvkProbe dxvkProbe{};
+    ProbeDx11DxvkCapabilities(dev, &dxvkProbe);
+    rep += FormatDx11DxvkCapsSection(dxvkProbe);
+    out->capsClipboardReport = rep;
+    out->available = true;
+}
+
+std::string FormatDx11CapsReportFromDevice(ID3D11Device* dev, const char* appTitle) {
+    ApiCapabilities caps{};
+    ProbeDx11CapabilitiesFromDevice(dev, appTitle, &caps);
+    return caps.capsClipboardReport;
 }
 
 // =========================================================================

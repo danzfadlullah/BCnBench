@@ -46,6 +46,8 @@ struct DxvkEngageInfo {
 
 DxvkEngageInfo ParseDxvkEngageLogText(const std::string& logText, bool logWasFound = true);
 DxvkEngageInfo ParseDxvkEngageLogFile(const char* path);
+void MergeDxvkEngageInfo(DxvkEngageInfo& dst, const DxvkEngageInfo& src);
+DxvkEngageInfo CollectDxvkEngageInfoFromPaths(const std::vector<std::string>& candidatePaths);
 std::string FormatEngageResultComment(const char* apiTag, const DxvkEngageInfo& info);
 
 // =========================================================================
@@ -113,5 +115,7 @@ using SimPhaseRecordFn = std::function<void(const ResultRow& row, bool requiredI
 
 void AppendDx9DeviceUnavailableRows(const Options& opt, const SimPhaseRecordFn& recordRow);
 void AppendDx11DeviceUnavailableRows(const Options& opt, const SimPhaseRecordFn& recordRow);
+bool TryClassifyDx9Non4pxBcSkip(int w, int h, ResultRow& row);
 
 } // namespace bcn
+

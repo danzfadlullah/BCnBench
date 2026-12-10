@@ -121,6 +121,144 @@ static bool CreateDx9DeviceOnHwnd(IDirect3D9* d3d, HWND hWnd, UINT w, UINT h, bo
     return SUCCEEDED(hr) && (*outDev != nullptr);
 }
 
+static void WriteDx9TextFile(const char* path, const std::string& text) {
+    if (!path || path[0] == '\0') return;
+    HANDLE hf = CreateFileA(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        WriteFile(hf, text.data(), (DWORD)text.size(), &written, nullptr);
+        FlushFileBuffers(hf);
+        CloseHandle(hf);
+    }
+}
+
+static std::string BuildDx9CapsReport(IDirect3D9* d3d, IDirect3DDevice9* dev,
+                                      const D3DDISPLAYMODE& dm,
+                                      const D3DADAPTER_IDENTIFIER9* ident,
+                                      ApiCapabilities* out) {
+    std::string gpuName = (ident && ident->Description[0]) ? ident->Description : "Unknown Direct3D 9 GPU";
+    unsigned int vendorId = ident ? ident->VendorId : 0;
+    unsigned int deviceId = ident ? ident->DeviceId : 0;
+    std::string driverVersion = "Unknown";
+    if (ident) {
+        char dv[192];
+        std::snprintf(dv, sizeof(dv), "%s | %u.%u.%u.%u",
+                      ident->Driver[0] ? ident->Driver : "unknown",
+                      (unsigned)HIWORD(ident->DriverVersion.HighPart),
+                      (unsigned)LOWORD(ident->DriverVersion.HighPart),
+                      (unsigned)HIWORD(ident->DriverVersion.LowPart),
+                      (unsigned)LOWORD(ident->DriverVersion.LowPart));
+        driverVersion = dv;
+    }
+
+    D3DCAPS9 caps{};
+    d3d->GetDeviceCaps(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, &caps);
+    UINT texMemBytes = dev ? dev->GetAvailableTextureMem() : 0;
+    unsigned long long vramMB = (unsigned long long)(texMemBytes / (1024ULL * 1024ULL));
+
+    int vsMaj = D3DSHADER_VERSION_MAJOR(caps.VertexShaderVersion);
+    int vsMin = D3DSHADER_VERSION_MINOR(caps.VertexShaderVersion);
+    int psMaj = D3DSHADER_VERSION_MAJOR(caps.PixelShaderVersion);
+    int psMin = D3DSHADER_VERSION_MINOR(caps.PixelShaderVersion);
+    char det[128];
+    std::snprintf(det, sizeof(det), "Direct3D 9 (SM %d.%d / %d.%d, TexMem ~%llu MB)",
+                  vsMaj, vsMin, psMaj, psMin, vramMB);
+
+    if (out) {
+        out->gpuName = gpuName;
+        out->vendorId = vendorId;
+        out->deviceId = deviceId;
+        out->driverVersion = driverVersion;
+        out->vramMB = vramMB;
+        out->apiDetail = det;
+    }
+
+    struct Dx9ProbeEntry { DiagFamily fam; const char* name; D3DFORMAT df; };
+    const Dx9ProbeEntry kEntries[5] = {
+        { DIAG_BC1, "BC1 (DXT1)", D3DFMT_DXT1 },
+        { DIAG_BC2, "BC2 (DXT3)", D3DFMT_DXT3 },
+        { DIAG_BC3, "BC3 (DXT5)", D3DFMT_DXT5 },
+        { DIAG_BC4, "BC4 (ATI1)", D3DFMT_ATI1 },
+        { DIAG_BC5, "BC5 (ATI2)", D3DFMT_ATI2 },
+    };
+
+    std::string rep;
+    char hdrBuf[640];
+    std::snprintf(hdrBuf, sizeof(hdrBuf),
+        "=== %s Hardware Capability Dump ===\r\n"
+        "API        : %s\r\n"
+        "Adapter    : %s\r\n"
+        "Driver Ver : %s\r\n"
+        "Vendor/Dev : 0x%04X / 0x%04X\r\n"
+        "ShaderCaps : VS %d.%d (0x%08X) / PS %d.%d (0x%08X)\r\n"
+        "TexMem     : ~%llu MB\r\n",
+        VariantAppTitle(),
+        det,
+        gpuName.c_str(),
+        driverVersion.c_str(),
+        vendorId, deviceId,
+        vsMaj, vsMin, (unsigned)caps.VertexShaderVersion,
+        psMaj, psMin, (unsigned)caps.PixelShaderVersion,
+        vramMB);
+    rep += hdrBuf;
+
+    auto rtOk = [&](D3DFORMAT rtf) -> bool {
+        return SUCCEEDED(d3d->CheckDeviceFormat(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, dm.Format,
+                                                D3DUSAGE_RENDERTARGET, D3DRTYPE_SURFACE, rtf));
+    };
+    char rtBuf[256];
+    std::snprintf(rtBuf, sizeof(rtBuf),
+        "RT Support : A32B32G32R32F=%s | A16B16G16R16F=%s | A8R8G8B8=%s\r\n\r\n"
+        "Format       | Mask      | Flags (CheckDeviceFormat)\r\n"
+        "-------------+-----------+--------------------------\r\n",
+        rtOk(D3DFMT_A32B32G32R32F) ? "YES" : "NO",
+        rtOk(D3DFMT_A16B16G16R16F) ? "YES" : "NO",
+        rtOk(D3DFMT_A8R8G8B8) ? "YES" : "NO");
+    rep += rtBuf;
+
+    for (const auto& e : kEntries) {
+        unsigned int mask = ProbeDx9BcMask(d3d, dm.Format, e.df);
+        char lbl[32];
+        std::snprintf(lbl, sizeof(lbl), "DX9:0x%02X", mask);
+        if (out) {
+            out->fmtSupported[e.fam] = ((mask & 0x01u) != 0);
+            out->fmtMask[e.fam] = mask;
+            out->fmtCapsLabel[e.fam] = lbl;
+        }
+
+        char lineBuf[256];
+        std::snprintf(lineBuf, sizeof(lineBuf),
+            "%-12s | %-9s | TEX2D=%d VOLTEX=%d SRGBREAD=%d\r\n",
+            e.name, lbl,
+            (mask & 0x01u) ? 1 : 0,
+            (mask & 0x02u) ? 1 : 0,
+            (mask & 0x04u) ? 1 : 0);
+        rep += lineBuf;
+    }
+
+    if (out) {
+        out->fmtSupported[DIAG_BC6H] = false;
+        out->fmtSupported[DIAG_BC7] = false;
+        out->fmtApiInapplicable[DIAG_BC6H] = true;
+        out->fmtApiInapplicable[DIAG_BC7] = true;
+        out->fmtMask[DIAG_BC6H] = 0;
+        out->fmtMask[DIAG_BC7] = 0;
+        out->fmtCapsLabel[DIAG_BC6H] = "N/A (DX9)";
+        out->fmtCapsLabel[DIAG_BC7] = "N/A (DX9)";
+    }
+    rep += "BC6H (HDR)   | N/A (DX9) | Not exposed in Direct3D 9\r\n";
+    rep += "BC7 (BPTC)   | N/A (DX9) | Not exposed in Direct3D 9\r\n";
+    rep += "\r\nLegend: 0x01=TEX2D (D3DRTYPE_TEXTURE), 0x02=VOLTEX (D3DRTYPE_VOLUMETEXTURE), 0x04=SRGBREAD (D3DUSAGE_QUERY_SRGBREAD)\r\n";
+    Dx9DxvkProbe dxvkProbe{};
+    ProbeDx9DxvkCapabilities(d3d, dm.Format, &dxvkProbe);
+    rep += FormatDx9DxvkCapsSection(dxvkProbe);
+    if (out) {
+        out->capsClipboardReport = rep;
+        out->available = true;
+    }
+    return rep;
+}
+
 void ProbeCapabilitiesDx9(ApiCapabilities* out) {
     if (!out) return;
     *out = ApiCapabilities{};
@@ -145,19 +283,7 @@ void ProbeCapabilitiesDx9(ApiCapabilities* out) {
     }
 
     D3DADAPTER_IDENTIFIER9 ident{};
-    if (SUCCEEDED(d3d->GetAdapterIdentifier(D3DADAPTER_DEFAULT, 0, &ident))) {
-        out->gpuName = ident.Description[0] ? ident.Description : "Unknown Direct3D 9 GPU";
-        out->vendorId = ident.VendorId;
-        out->deviceId = ident.DeviceId;
-        char dv[192];
-        std::snprintf(dv, sizeof(dv), "%s | %u.%u.%u.%u",
-                      ident.Driver[0] ? ident.Driver : "unknown",
-                      (unsigned)HIWORD(ident.DriverVersion.HighPart),
-                      (unsigned)LOWORD(ident.DriverVersion.HighPart),
-                      (unsigned)HIWORD(ident.DriverVersion.LowPart),
-                      (unsigned)LOWORD(ident.DriverVersion.LowPart));
-        out->driverVersion = dv;
-    }
+    bool hasIdent = SUCCEEDED(d3d->GetAdapterIdentifier(D3DADAPTER_DEFAULT, 0, &ident));
 
     D3DDISPLAYMODE dm{};
     if (FAILED(d3d->GetAdapterDisplayMode(D3DADAPTER_DEFAULT, &dm))) {
@@ -187,95 +313,7 @@ void ProbeCapabilitiesDx9(ApiCapabilities* out) {
         return;
     }
 
-    UINT texMemBytes = dev->GetAvailableTextureMem();
-    out->vramMB = (unsigned long long)(texMemBytes / (1024ULL * 1024ULL));
-
-    int vsMaj = D3DSHADER_VERSION_MAJOR(caps.VertexShaderVersion);
-    int vsMin = D3DSHADER_VERSION_MINOR(caps.VertexShaderVersion);
-    int psMaj = D3DSHADER_VERSION_MAJOR(caps.PixelShaderVersion);
-    int psMin = D3DSHADER_VERSION_MINOR(caps.PixelShaderVersion);
-    char det[128];
-    std::snprintf(det, sizeof(det), "Direct3D 9 (SM %d.%d / %d.%d, TexMem ~%llu MB)",
-                  vsMaj, vsMin, psMaj, psMin, out->vramMB);
-    out->apiDetail = det;
-
-    struct Dx9ProbeEntry { DiagFamily fam; const char* name; D3DFORMAT df; };
-    const Dx9ProbeEntry kEntries[5] = {
-        { DIAG_BC1, "BC1 (DXT1)", D3DFMT_DXT1 },
-        { DIAG_BC2, "BC2 (DXT3)", D3DFMT_DXT3 },
-        { DIAG_BC3, "BC3 (DXT5)", D3DFMT_DXT5 },
-        { DIAG_BC4, "BC4 (ATI1)", D3DFMT_ATI1 },
-        { DIAG_BC5, "BC5 (ATI2)", D3DFMT_ATI2 },
-    };
-
-    std::string rep;
-    char hdrBuf[640];
-    std::snprintf(hdrBuf, sizeof(hdrBuf),
-        "=== %s Hardware Capability Dump ===\r\n"
-        "API        : %s\r\n"
-        "Adapter    : %s\r\n"
-        "Driver Ver : %s\r\n"
-        "Vendor/Dev : 0x%04X / 0x%04X\r\n"
-        "ShaderCaps : VS %d.%d (0x%08X) / PS %d.%d (0x%08X)\r\n"
-        "TexMem     : ~%llu MB\r\n",
-        VariantAppTitle(),
-        det,
-        out->gpuName.c_str(),
-        out->driverVersion.empty() ? "Unknown" : out->driverVersion.c_str(),
-        out->vendorId, out->deviceId,
-        vsMaj, vsMin, (unsigned)caps.VertexShaderVersion,
-        psMaj, psMin, (unsigned)caps.PixelShaderVersion,
-        out->vramMB);
-    rep += hdrBuf;
-
-    auto rtOk = [&](D3DFORMAT rtf) -> bool {
-        return SUCCEEDED(d3d->CheckDeviceFormat(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, dm.Format,
-                                                D3DUSAGE_RENDERTARGET, D3DRTYPE_SURFACE, rtf));
-    };
-    char rtBuf[256];
-    std::snprintf(rtBuf, sizeof(rtBuf),
-        "RT Support : A32B32G32R32F=%s | A16B16G16R16F=%s | A8R8G8B8=%s\r\n\r\n"
-        "Format       | Mask      | Flags (CheckDeviceFormat)\r\n"
-        "-------------+-----------+--------------------------\r\n",
-        rtOk(D3DFMT_A32B32G32R32F) ? "YES" : "NO",
-        rtOk(D3DFMT_A16B16G16R16F) ? "YES" : "NO",
-        rtOk(D3DFMT_A8R8G8B8) ? "YES" : "NO");
-    rep += rtBuf;
-
-    for (const auto& e : kEntries) {
-        unsigned int mask = ProbeDx9BcMask(d3d, dm.Format, e.df);
-        out->fmtSupported[e.fam] = ((mask & 0x01u) != 0);
-        out->fmtMask[e.fam] = mask;
-        char lbl[32];
-        std::snprintf(lbl, sizeof(lbl), "DX9:0x%02X", mask);
-        out->fmtCapsLabel[e.fam] = lbl;
-
-        char lineBuf[256];
-        std::snprintf(lineBuf, sizeof(lineBuf),
-            "%-12s | %-9s | TEX2D=%d VOLTEX=%d SRGBREAD=%d\r\n",
-            e.name, lbl,
-            (mask & 0x01u) ? 1 : 0,
-            (mask & 0x02u) ? 1 : 0,
-            (mask & 0x04u) ? 1 : 0);
-        rep += lineBuf;
-    }
-
-    out->fmtSupported[DIAG_BC6H] = false;
-    out->fmtSupported[DIAG_BC7] = false;
-    out->fmtApiInapplicable[DIAG_BC6H] = true;
-    out->fmtApiInapplicable[DIAG_BC7] = true;
-    out->fmtMask[DIAG_BC6H] = 0;
-    out->fmtMask[DIAG_BC7] = 0;
-    out->fmtCapsLabel[DIAG_BC6H] = "N/A (DX9)";
-    out->fmtCapsLabel[DIAG_BC7] = "N/A (DX9)";
-    rep += "BC6H (HDR)   | N/A (DX9) | Not exposed in Direct3D 9\r\n";
-    rep += "BC7 (BPTC)   | N/A (DX9) | Not exposed in Direct3D 9\r\n";
-    rep += "\r\nLegend: 0x01=TEX2D (D3DRTYPE_TEXTURE), 0x02=VOLTEX (D3DRTYPE_VOLUMETEXTURE), 0x04=SRGBREAD (D3DUSAGE_QUERY_SRGBREAD)\r\n";
-    Dx9DxvkProbe dxvkProbe{};
-    ProbeDx9DxvkCapabilities(d3d, dm.Format, &dxvkProbe);
-    rep += FormatDx9DxvkCapsSection(dxvkProbe);
-    out->capsClipboardReport = rep;
-    out->available = true;
+    BuildDx9CapsReport(d3d, dev, dm, hasIdent ? &ident : nullptr, out);
 
     dev->Release();
     DestroyWindow(dummy);
@@ -775,6 +813,8 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
     };
 
     auto failExit = [&](const char* reason, const std::string& adpName) -> int {
+        WriteDx9TextFile(VariantCapsFilename(API_DX9),
+            std::string("Direct3D 9 unavailable (") + (reason ? reason : "unknown") + ")\r\n");
         emitHeader(adpName);
         AppendDx9DeviceUnavailableRows(opt, recordRow);
         emitLine(FormatEngageResultComment("dx9", CollectDxvkEngageInfo(API_DX9)));
@@ -810,7 +850,8 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
 
     std::string adapterName = "Unknown D3D9 Adapter";
     D3DADAPTER_IDENTIFIER9 ident{};
-    if (SUCCEEDED(d3d->GetAdapterIdentifier(D3DADAPTER_DEFAULT, 0, &ident)) && ident.Description[0]) {
+    bool hasIdent = SUCCEEDED(d3d->GetAdapterIdentifier(D3DADAPTER_DEFAULT, 0, &ident));
+    if (hasIdent && ident.Description[0]) {
         adapterName = ident.Description;
     }
 
@@ -827,6 +868,8 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
     }
 
     emitHeader(adapterName);
+    WriteDx9TextFile(VariantCapsFilename(API_DX9),
+        BuildDx9CapsReport(d3d, dev, dm, hasIdent ? &ident : nullptr, nullptr));
 
     Dx9VerifyPipe pipe;
     if (opt.sim.empty()) {
@@ -1027,6 +1070,11 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
             IDirect3DTexture9* tex = nullptr;
             if (FAILED(dev->CreateTexture((UINT)vc.w, (UINT)vc.h, (UINT)vc.mips, 0,
                                           d3dFmt, D3DPOOL_MANAGED, &tex, nullptr))) {
+                if (TryClassifyDx9Non4pxBcSkip(vc.w, vc.h, row)) {
+                    row.ms = (int)(Dx9NowMs() - t0);
+                    recordRow(row, false);
+                    continue;
+                }
                 row.reason = "create_tex2d_failed";
                 row.max_delta = 1.0f;
                 row.ms = (int)(Dx9NowMs() - t0);

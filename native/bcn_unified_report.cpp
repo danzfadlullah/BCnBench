@@ -74,6 +74,43 @@ static std::string ExtractKeyVal(const std::string& line, const char* keyEq) {
     return line.substr(vs, ve - vs);
 }
 
+static std::string ExtractAdapterVal(const std::string& line) {
+    size_t pos = line.find("adapter=");
+    if (pos == std::string::npos) return "";
+    size_t vs = pos + 8;
+    if (vs >= line.size()) return "";
+
+    if (line[vs] == '"') {
+        size_t endQ = line.find('"', vs + 1);
+        if (endQ != std::string::npos) {
+            return TrimAscii(line.substr(vs + 1, endQ - (vs + 1)));
+        }
+        vs++;
+    }
+
+    size_t i = vs;
+    while (i < line.size()) {
+        if (line[i] == ' ' || line[i] == '\t') {
+            size_t j = i;
+            while (j < line.size() && (line[j] == ' ' || line[j] == '\t')) j++;
+            if (j < line.size()) {
+                size_t k = j;
+                bool validStart = (std::isalpha((unsigned char)line[k]) || line[k] == '_');
+                if (validStart) {
+                    while (k < line.size() && (std::isalnum((unsigned char)line[k]) || line[k] == '_')) {
+                        k++;
+                    }
+                    if (k > j && k < line.size() && line[k] == '=') {
+                        break;
+                    }
+                }
+            }
+        }
+        i++;
+    }
+    return TrimAscii(line.substr(vs, i - vs));
+}
+
 // =========================================================================
 // DXVK Engage-Log Parser
 // =========================================================================
@@ -89,14 +126,27 @@ DxvkEngageInfo ParseDxvkEngageLogText(const std::string& logText, bool logWasFou
         std::string low = ToLowerAscii(trim);
 
         // Example: "info:  DXVK: v2.4.1" or "DXVK: v2.5.1-12-g..."
+        // Only accept strict "DXVK: v<digit>" so lines like "dxvk: Using ..." do not shadow version.
         if (info.dxvkVersion == "unknown") {
-            size_t p = low.find("dxvk:");
-            if (p != std::string::npos) {
-                std::string rest = TrimAscii(trim.substr(p + 5));
-                if (!rest.empty()) {
-                    size_t sp = rest.find_first_of(" \t");
-                    info.dxvkVersion = SanitizeAsciiToken(sp == std::string::npos ? rest : rest.substr(0, sp));
+            size_t searchFrom = 0;
+            while (searchFrom < trim.size()) {
+                size_t p = trim.find("DXVK:", searchFrom);
+                if (p == std::string::npos) break;
+                size_t after = p + 5;
+                while (after < trim.size() && (trim[after] == ' ' || trim[after] == '\t')) {
+                    after++;
                 }
+                if (after + 1 < trim.size() &&
+                    (trim[after] == 'v' || trim[after] == 'V') &&
+                    std::isdigit((unsigned char)trim[after + 1])) {
+                    size_t endTok = trim.find_first_of(" \t\r\n", after);
+                    std::string tok = (endTok == std::string::npos)
+                        ? trim.substr(after)
+                        : trim.substr(after, endTok - after);
+                    info.dxvkVersion = SanitizeAsciiToken(tok);
+                    break;
+                }
+                searchFrom = p + 5;
             }
         }
 
@@ -134,9 +184,9 @@ DxvkEngageInfo ParseDxvkEngageLogText(const std::string& logText, bool logWasFou
             }
         }
 
-        // Example: "info:  Adapter: NVIDIA GeForce RTX 4090" or "Device Name: ..."
+        // Example: "info:  Found device: DXVM(Mali-G615 MC2) 0.5.10" or "Adapter: ..." or "Device Name: ..."
         if (info.deviceName == "unknown") {
-            const char* markers[] = { "adapter:", "device name:", "found device:" };
+            const char* markers[] = { "found device:", "adapter:", "device name:" };
             for (const char* m : markers) {
                 size_t mp = low.find(m);
                 if (mp != std::string::npos) {
@@ -165,6 +215,39 @@ DxvkEngageInfo ParseDxvkEngageLogFile(const char* path) {
     DxvkEngageInfo info = ParseDxvkEngageLogText(oss.str(), true);
     info.logPath = path;
     return info;
+}
+
+void MergeDxvkEngageInfo(DxvkEngageInfo& dst, const DxvkEngageInfo& src) {
+    if (!src.logFound) return;
+    if (!dst.logFound) {
+        dst = src;
+        return;
+    }
+    dst.foundConfigEnv = dst.foundConfigEnv || src.foundConfigEnv;
+    if (dst.dxvkVersion == "unknown" && src.dxvkVersion != "unknown") {
+        dst.dxvkVersion = src.dxvkVersion;
+    }
+    if (dst.deviceName == "unknown" && src.deviceName != "unknown") {
+        dst.deviceName = src.deviceName;
+    }
+    if (dst.gplStatus == "unknown" && src.gplStatus != "unknown") {
+        dst.gplStatus = src.gplStatus;
+    }
+    if (dst.descriptorBufferStatus == "unknown" && src.descriptorBufferStatus != "unknown") {
+        dst.descriptorBufferStatus = src.descriptorBufferStatus;
+    }
+}
+
+DxvkEngageInfo CollectDxvkEngageInfoFromPaths(const std::vector<std::string>& candidatePaths) {
+    DxvkEngageInfo merged{};
+    for (const auto& p : candidatePaths) {
+        if (p.empty()) continue;
+        DxvkEngageInfo cur = ParseDxvkEngageLogFile(p.c_str());
+        if (cur.logFound) {
+            MergeDxvkEngageInfo(merged, cur);
+        }
+    }
+    return merged;
 }
 
 std::string FormatEngageResultComment(const char* apiTag, const DxvkEngageInfo& info) {
@@ -227,7 +310,7 @@ ParsedApiResult ParseApiResultText(const std::string& apiTag,
 
         if (firstNonEmpty) {
             firstNonEmpty = false;
-            std::string ad = ExtractKeyVal(trim, "adapter=");
+            std::string ad = ExtractAdapterVal(trim);
             if (!ad.empty()) res.adapterName = ad;
         }
 
@@ -530,6 +613,17 @@ void AppendDx11DeviceUnavailableRows(const Options& opt, const SimPhaseRecordFn&
     emitSkip(5, "sim_d11_phase5_blend_depth_msaa", "BLEND_DEPTH_MSAA", "DualSrc_PCF_Resolve4x", 64, 64, "dxvk", false, "");
     emitSkip(6, "sim_d11_phase6_dynmap_copy", "DYNMAP_SUBRES", "MapDiscardNoOverwrite_Copy", 64, 64, "dxvk", true, "");
     emitSkip(7, "sim_d11_phase7_pipeline_burst", "D3D11_PIPE_BURST", "ColdWarmStatePermutations", 64, 64, "dxvk", false, "");
+}
+
+bool TryClassifyDx9Non4pxBcSkip(int w, int h, ResultRow& row) {
+    if (w > 0 && h > 0 && (w % 4) == 0 && (h % 4) == 0) {
+        return false;
+    }
+    row.skipped = true;
+    row.reason = "dx9_non_4px_bcn_unsupported";
+    row.note = "upstream_dxvk_d3d9_requires_mult4";
+    row.max_delta = 0.0f;
+    return true;
 }
 
 } // namespace bcn

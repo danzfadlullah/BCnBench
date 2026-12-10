@@ -5,6 +5,7 @@
 #include <windows.h>
 #include <d3d11.h>
 
+#include "bcn_bench_verify.hpp"
 #include "bcn_diag.hpp"
 #include "bcn_options.hpp"
 #include "bcn_result.hpp"
@@ -45,6 +46,8 @@ struct Dx11DxvkProbe {
 
 void ProbeDx11DxvkCapabilities(ID3D11Device* dev, Dx11DxvkProbe* out);
 std::string FormatDx11DxvkCapsSection(const Dx11DxvkProbe& p);
+void ProbeDx11CapabilitiesFromDevice(ID3D11Device* dev, const char* appTitle, ApiCapabilities* out);
+std::string FormatDx11CapsReportFromDevice(ID3D11Device* dev, const char* appTitle);
 
 // Executes D11-0..D11-7 DXVK simulation phases, streaming each ResultRow
 // immediately via recordRow (which flushes incrementally to disk).

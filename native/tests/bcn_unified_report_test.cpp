@@ -182,6 +182,96 @@ int main() {
         assert(cnt == 3);
     }
 
+    // 8. Bug 1 regression: multi-word adapter names are preserved intact in RESULT -> Unified Report
+    {
+        const std::string multiWordDx12 =
+            "BCn Bench x64 1.0.0 api=dx12 arch=x64 adapter=DXVM(Mali-G615 MC2) 0.5.10 mode=full rt=auto heavy=1\r\n"
+            "SUMMARY pass=20 fail=0 skipped=4 limited=0 uploads=10 exit=0\r\n";
+        bcn::ParsedApiResult r12 = bcn::ParseApiResultText("DX12", multiWordDx12, true, true, 0);
+        assert(r12.adapterName == "DXVM(Mali-G615 MC2) 0.5.10");
+
+        const std::string multiWordNv =
+            "BCn Bench x64 1.0.0 api=dx11 arch=x64 adapter=NVIDIA GeForce RTX 4090 mode=quick rt=auto\r\n"
+            "SUMMARY pass=4 fail=0 skipped=0 limited=0 uploads=4 exit=0\r\n";
+        bcn::ParsedApiResult r11 = bcn::ParseApiResultText("DX11", multiWordNv, true, true, 0);
+        assert(r11.adapterName == "NVIDIA GeForce RTX 4090");
+
+        const std::string quotedAdapter =
+            "BCn Bench x64 1.0.0 api=dx9 arch=x64 adapter=\"AMD Radeon RX 7900 XTX\" mode=full rt=auto\r\n"
+            "SUMMARY pass=10 fail=0 skipped=0 limited=0 uploads=10 exit=0\r\n";
+        bcn::ParsedApiResult r9 = bcn::ParseApiResultText("DX9", quotedAdapter, true, true, 0);
+        assert(r9.adapterName == "AMD Radeon RX 7900 XTX");
+
+        std::string unified = bcn::FormatUnifiedSuiteReport({ r9, r11, r12 }, "x64", true);
+        assert(IsPure7BitAscii(unified));
+        assert(unified.find("Adapter   : DXVM(Mali-G615 MC2) 0.5.10\r\n") != std::string::npos);
+        assert(unified.find("Adapter   : NVIDIA GeForce RTX 4090\r\n") != std::string::npos);
+        assert(unified.find("Adapter   : AMD Radeon RX 7900 XTX\r\n") != std::string::npos);
+    }
+
+    // 9. Bug 2 regression: strict "DXVK: v<digit>" match ignores "dxvk: Using ..." and prioritizes dxgi.log
+    {
+        const std::string noisyLog =
+            "info:  dxvk: Using DXVK_CONFIG environment variable\n"
+            "info:  DXVK: Using built-in defaults\n"
+            "info:  DXVK: v2.4.1-32-gdeadbeef\n"
+            "info:  Found device: DXVM(Mali-G615 MC2) 0.5.10\n";
+        bcn::DxvkEngageInfo info = bcn::ParseDxvkEngageLogText(noisyLog, true);
+        assert(info.logFound);
+        assert(info.dxvkVersion == "v2.4.1-32-gdeadbeef");
+        assert(info.deviceName == "DXVM(Mali-G615_MC2)_0.5.10");
+
+        const char* dxgiPath = "/tmp/bcn_test_dxgi.log";
+        const char* d3d11Path = "/tmp/bcn_test_d3d11.log";
+        {
+            std::ofstream f1(dxgiPath, std::ios::binary);
+            f1 << "info:  DXVK: v2.5.1\ninfo:  Found device: DXVM(Mali-G615 MC2) 0.5.10\n";
+            std::ofstream f2(d3d11Path, std::ios::binary);
+            f2 << "info:  DXVK: Using DXVK_CONFIG\n"
+               << "info:  Effective configuration:\n"
+               << "info:  Graphics pipeline libraries not supported\n"
+               << "info:  VK_EXT_descriptor_buffer: 0\n";
+        }
+        // Prioritize dxgi.log before d3d11.log and verify merged fields
+        bcn::DxvkEngageInfo merged = bcn::CollectDxvkEngageInfoFromPaths({ dxgiPath, d3d11Path });
+        assert(merged.logFound);
+        assert(merged.dxvkVersion == "v2.5.1");
+        assert(merged.deviceName == "DXVM(Mali-G615_MC2)_0.5.10");
+        assert(merged.gplStatus == "not_supported");
+        assert(merged.descriptorBufferStatus == "0");
+        assert(merged.foundConfigEnv);
+        std::remove(dxgiPath);
+        std::remove(d3d11Path);
+    }
+
+    // 10. Bug 3 regression: DX9 non-4px-aligned BCn CreateTexture rejection is informational skip, never FAIL
+    {
+        const int oddDims[5][2] = { {1, 1}, {2, 2}, {7, 3}, {15, 17}, {130, 66} };
+        for (const auto& d : oddDims) {
+            bcn::ResultRow r{};
+            r.case_name = "BC1_odd";
+            r.fmt = "BC1_UNORM";
+            r.vke = "BC1_RGBA_UNORM_BLOCK";
+            r.w = d[0];
+            r.h = d[1];
+            r.mode = "shader";
+            bool classified = bcn::TryClassifyDx9Non4pxBcSkip(d[0], d[1], r);
+            assert(classified);
+            assert(r.skipped);
+            assert(!r.known_limitation);
+            assert(r.reason == "dx9_non_4px_bcn_unsupported");
+            std::string formatted = bcn::FormatResult(r);
+            assert(IsPure7BitAscii(formatted));
+            assert(formatted.find("skipped=1 reason=dx9_non_4px_bcn_unsupported") != std::string::npos);
+            assert(formatted.find("ok=0") == std::string::npos);
+        }
+
+        // Multiple-of-4 failure must NOT be classified as non-4px skip
+        bcn::ResultRow aligned{};
+        assert(!bcn::TryClassifyDx9Non4pxBcSkip(256, 256, aligned));
+        assert(!aligned.skipped);
+    }
+
     std::printf("PASS: bcn_unified_report_test\n");
     return 0;
 }
