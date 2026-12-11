@@ -114,7 +114,7 @@ jobs:
       - name: Compile Linux x64 binary
         run: |
           mkdir -p release/linux
-          g++ -O2 -std=c++17 native/linux/BCnBenchLinux.cpp native/bcn_i18n.cpp -o release/linux/BCnBench_linux_x64 \
+          g++ -O2 -std=c++17 -pthread native/linux/BCnBenchLinux.cpp native/bcn_i18n.cpp native/bcn_gl.cpp native/bcn_vk.cpp native/bcn_result.cpp native/bcn_unified_report.cpp native/bcn_zip_bundle.cpp native/bcn_verify.cpp native/bcn_bc6h.cpp native/bcn_dx12_sim.cpp -o release/linux/BCnBench_linux_x64 \
             -lX11 -lGL -ldl -lpthread
           file release/linux/BCnBench_linux_x64
 

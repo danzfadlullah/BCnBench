@@ -732,10 +732,25 @@ struct GlContextScope {
             auto fnCreate = (PFN_eglCreateContext)dlsym(hEgl, "eglCreateContext");
             auto fnMake = (PFN_eglMakeCurrent)dlsym(hEgl, "eglMakeCurrent");
 
-            if (fnGetDpy && fnInit && fnBind && fnChoose && fnCreate && fnMake) {
-                eglDpy = fnGetDpy((void*)0 /*EGL_DEFAULT_DISPLAY*/);
+            if (fnInit && fnBind && fnChoose && fnCreate && fnMake) {
                 int maj = 0, min = 0;
-                if (eglDpy && fnInit(eglDpy, &maj, &min)) {
+                // Prefer the Mesa surfaceless platform (true headless, works
+                // without X11 or /dev/dri); fall back to the default display.
+                typedef void* (*PFN_eglGetProcAddress)(const char*);
+                typedef void* (*PFN_eglGetPlatformDisplayEXT)(unsigned int, void*, const int*);
+                auto fnGetProc = (PFN_eglGetProcAddress)dlsym(hEgl, "eglGetProcAddress");
+                void* platDpy = nullptr;
+                if (fnGetProc) {
+                    auto fnPlat = (PFN_eglGetPlatformDisplayEXT)fnGetProc("eglGetPlatformDisplayEXT");
+                    if (fnPlat) platDpy = fnPlat(0x31DD /*EGL_PLATFORM_SURFACELESS_MESA*/, nullptr, nullptr);
+                }
+                eglDpy = platDpy;
+                bool initOk = eglDpy && fnInit(eglDpy, &maj, &min);
+                if (!initOk && fnGetDpy) {
+                    eglDpy = fnGetDpy((void*)0 /*EGL_DEFAULT_DISPLAY*/);
+                    initOk = eglDpy && fnInit(eglDpy, &maj, &min);
+                }
+                if (initOk) {
                     fnBind(0x30A2 /*EGL_OPENGL_API*/);
                     int cfgAttribs[] = {
                         0x3024 /*EGL_RED_SIZE*/, 8,
@@ -1221,6 +1236,43 @@ static void RunGlPanProbeCases(const GlDispatch& d,
 }
 
 // ============================================================================
+static unsigned GlCaseChannels(Fmt fmt) {
+    switch (fmt) {
+        case FMT_BC4U:
+        case FMT_BC4S:
+            return ChannelsR();
+        case FMT_BC5U:
+        case FMT_BC5S:
+            return ChannelsRG();
+        case FMT_BC2:
+        case FMT_BC3:
+        case FMT_BC7:
+            return ChannelsRGBA();
+        default:
+            return ChannelsRGB();
+    }
+}
+
+static void GlComputeRawRange(const float* rgba, int w, int h, unsigned channels,
+                              float* mn, float* mx) {
+    float lo = 0.0f, hi = 0.0f;
+    bool first = true;
+    for (int i = 0; i < w * h; i++) {
+        for (int c = 0; c < 4; c++) {
+            if (!(channels & (1u << c))) continue;
+            float v = rgba[(size_t)i * 4 + c];
+            if (!std::isfinite(v)) continue;
+            if (first) { lo = hi = v; first = false; }
+            else {
+                if (v < lo) lo = v;
+                if (v > hi) hi = v;
+            }
+        }
+    }
+    if (mn) *mn = lo;
+    if (mx) *mx = hi;
+}
+
 // RunVerificationGl Main Entry Point
 // ============================================================================
 int RunVerificationGl(const Options& opt, const char* out_path,
@@ -1383,15 +1435,21 @@ int RunVerificationGl(const Options& opt, const char* out_path,
         d.glBindFramebuffer(GL_FRAMEBUFFER, fbo);
         d.glGenTextures(1, &fboTex);
         d.glBindTexture(GL_TEXTURE_2D, fboTex);
-        d.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 256, 256, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        d.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 2048, 2048, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
         d.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, fboTex, 0);
 
         if (d.glGenRenderbuffers) {
             d.glGenRenderbuffers(1, &rbo);
             d.glBindRenderbuffer(GL_RENDERBUFFER, rbo);
-            d.glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, 256, 256);
+            d.glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, 2048, 2048);
             d.glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, rbo);
         }
+    }
+    bool fboOk = false;
+    if (fbo && d.glCheckFramebufferStatus) {
+        GLenum fst = d.glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        fboOk = (fst == GL_FRAMEBUFFER_COMPLETE);
+        if (!fboOk) std::fprintf(stderr, "[GL] FBO incomplete: 0x%X\n", (unsigned)fst);
     }
 
     // Simple verify display quad shader
@@ -1415,6 +1473,9 @@ int RunVerificationGl(const Options& opt, const char* out_path,
     )";
     std::string quadErr;
     GLuint verifyProg = CreateGlProgram(d, vQuadVS, vQuadFS, nullptr, nullptr, nullptr, &quadErr);
+    if (!verifyProg) {
+        std::fprintf(stderr, "[GL] verify shader failed: %s\n", quadErr.c_str());
+    }
 
     float quadVerts[] = {
         -1.0f, -1.0f, 0.0f, 0.0f,
@@ -1516,6 +1577,14 @@ int RunVerificationGl(const Options& opt, const char* out_path,
                 continue;
             }
 
+            if (!verifyProg || !fboOk) {
+                r.skipped = true;
+                r.reason = !verifyProg ? "verify_shader_compile_failed" : "fbo_incomplete";
+                if (!verifyProg && !quadErr.empty()) r.note = quadErr.substr(0, 120);
+                recordRow(r, false);
+                continue;
+            }
+
             // Create texture and upload test pattern
             GLuint tex = 0;
             d.glGenTextures(1, &tex);
@@ -1524,30 +1593,14 @@ int RunVerificationGl(const Options& opt, const char* out_path,
             d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 
             std::vector<uint8_t> encoded;
-            std::vector<float> refRgba((size_t)vc.w * vc.h * 4, 0.0f);
             if (vc.fmt == FMT_BC4S) {
                 std::vector<int8_t> ch = MakeTestImageSNORM(vc.w, vc.h);
                 encoded = EncodeBC4SignedImage(ch, vc.w, vc.h, 1);
-                for (size_t i = 0; i < ch.size(); i++) {
-                    float val = (float)ch[i] / 127.0f;
-                    if (val < -1.0f) val = -1.0f;
-                    refRgba[i * 4 + 0] = val;
-                    refRgba[i * 4 + 3] = 1.0f;
-                }
             } else if (vc.fmt == FMT_BC5S) {
                 std::vector<int8_t> chR = MakeTestImageSNORM(vc.w, vc.h);
                 std::vector<int8_t> chG = MakeTestImageSNORM(vc.w, vc.h);
                 for (size_t i = 0; i < chG.size(); i++) chG[i] = (int8_t)(-chG[i]);
                 encoded = EncodeBC5SignedImage(chR, chG, vc.w, vc.h);
-                for (size_t i = 0; i < chR.size(); i++) {
-                    float rVal = (float)chR[i] / 127.0f;
-                    float gVal = (float)chG[i] / 127.0f;
-                    if (rVal < -1.0f) rVal = -1.0f;
-                    if (gVal < -1.0f) gVal = -1.0f;
-                    refRgba[i * 4 + 0] = rVal;
-                    refRgba[i * 4 + 1] = gVal;
-                    refRgba[i * 4 + 3] = 1.0f;
-                }
             } else {
                 std::vector<uint8_t> rawRgba = MakeTestImageRGBA(vc.w, vc.h);
                 TexMode tmode = (vc.fmt == FMT_BC1) ? MODE_BC1 :
@@ -1557,7 +1610,6 @@ int RunVerificationGl(const Options& opt, const char* out_path,
                                 (vc.fmt == FMT_BC5U) ? MODE_BC5 :
                                 (vc.fmt == FMT_BC7) ? MODE_BC7 : MODE_BC1;
                 encoded = EncodeImageBCn(tmode, rawRgba, vc.w, vc.h);
-                for (size_t i = 0; i < rawRgba.size(); i++) refRgba[i] = (float)rawRgba[i] / 255.0f;
             }
 
             totalUploads++;
@@ -1573,6 +1625,7 @@ int RunVerificationGl(const Options& opt, const char* out_path,
             }
 
             // Render to FBO
+            if (fbo) d.glBindFramebuffer(GL_FRAMEBUFFER, fbo);
             d.glViewport(0, 0, vc.w, vc.h);
             d.glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
             d.glClear(GL_COLOR_BUFFER_BIT);
@@ -1592,12 +1645,58 @@ int RunVerificationGl(const Options& opt, const char* out_path,
             d.glReadPixels(0, 0, vc.w, vc.h, GL_RGBA, GL_FLOAT, readback.data());
 
             // Compute delta
+            // Reference = software decode of the exact blocks uploaded
+            // (mirrors the DX verification paths): compression loss is
+            // excluded and channels are masked per format, so formats
+            // without an alpha channel do not fail on alpha gradients.
+            bcn::RefImage ref;
+            int pitch = ((vc.w + 3) / 4) * bcn::FmtBlockBytes(vc.fmt);
+            if (!bcn::DecodeReference(vc.fmt, encoded.data(), encoded.size(), vc.w, vc.h, pitch, &ref)) {
+                r.skipped = true;
+                r.reason = "ref_decode_failed";
+                d.glDeleteTextures(1, &tex);
+                recordRow(r, false);
+                continue;
+            }
+            if (vc.srgb) bcn::LinearizeSrgb(&ref);
+            unsigned chans = GlCaseChannels(vc.fmt);
+            float rmn = 0.0f, rmx = 0.0f;
+            GlComputeRawRange(readback.data(), vc.w, vc.h, chans, &rmn, &rmx);
+            bcn::SnormMode snMode = bcn::SNORM_NONE;
+            if ((vc.fmt == FMT_BC4S || vc.fmt == FMT_BC5S) &&
+                rmn >= -1e-4f && rmx <= 1.0f + 1e-4f)
+                snMode = bcn::SNORM_REMAP_2U_MINUS_1;
+            bcn::Delta gd = bcn::ComputeDelta(readback.data(), vc.w, vc.h, vc.w * 4, ref, chans, snMode);
             float maxDelta = 0.0f;
-            for (size_t i = 0; i < readback.size(); i++) {
-                float diff = std::fabs(readback[i] - refRgba[i]);
-                if (diff > maxDelta) maxDelta = diff;
+            for (int c = 0; c < 4; c++)
+                if ((chans & (1u << c)) && gd.max_v[c] > maxDelta) maxDelta = gd.max_v[c];
+            if (std::getenv("BCNBENCH_GL_DEBUG")) {
+                const float* rb0 = readback.data();
+                std::fprintf(stderr,
+                    "[GLDBG] %s rb0=%.3f,%.3f,%.3f,%.3f ref0=%.3f,%.3f,%.3f,%.3f maxDelta=%.4f rmn=%.3f rmx=%.3f\n",
+                    vc.name, rb0[0], rb0[1], rb0[2], rb0[3],
+                    ref.rgba[0], ref.rgba[1], ref.rgba[2], ref.rgba[3], maxDelta, rmn, rmx);
+                float best = -1.0f;
+                int bx = -1, by = -1, bc = -1;
+                float bgv = 0.0f, brv = 0.0f;
+                for (int y = 0; y < vc.h; y++) {
+                    for (int x = 0; x < vc.w; x++) {
+                        for (int c = 0; c < 4; c++) {
+                            if (!(chans & (1u << c))) continue;
+                            float gv = readback[((size_t)y * vc.w + x) * 4 + c];
+                            if (snMode == bcn::SNORM_REMAP_2U_MINUS_1 && c < 3) gv = 2.0f * gv - 1.0f;
+                            float rv = ref.rgba[((size_t)y * vc.w + x) * 4 + c];
+                            float dd = std::fabs(gv - rv);
+                            if (dd > best) { best = dd; bx = x; by = y; bc = c; bgv = gv; brv = rv; }
+                        }
+                    }
+                }
+                std::fprintf(stderr, "[GLDBG] %s argmax=(%d,%d,c%d) gpu=%.3f ref=%.3f snMode=%d\n",
+                             vc.name, bx, by, bc, bgv, brv, (int)snMode);
             }
             r.max_delta = maxDelta;
+            r.raw_min = rmn;
+            r.raw_max = rmx;
             r.ms = (int)std::round(GlNowMs() - t0);
 
             if (r.max_delta > r.limit && opt.dump_png) {

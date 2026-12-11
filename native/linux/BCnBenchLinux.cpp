@@ -8,6 +8,12 @@
 #include <GL/glx.h>
 #include <dlfcn.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <time.h>
+
+#include <atomic>
+#include <thread>
 
 #include <algorithm>
 #include <chrono>
@@ -24,6 +30,13 @@
 #include "../bcn_png.hpp"
 #include "../bcn_scene.hpp"
 #include "../bcn_i18n.hpp"
+#include "../bcn_bench_verify.hpp"
+#include "../bcn_dx12_sim.hpp"
+#include "../bcn_gl.hpp"
+#include "../bcn_result.hpp"
+#include "../bcn_unified_report.hpp"
+#include "../bcn_vk.hpp"
+#include "../bcn_zip_bundle.hpp"
 
 #ifndef GL_COMPRESSED_RGBA_S3TC_DXT1_EXT
 #define GL_COMPRESSED_RGBA_S3TC_DXT1_EXT 0x83F1
@@ -436,6 +449,22 @@ struct LinuxAppState {
     UiRect btnMode[5]{};
     UiRect btnRerun{};
     UiRect btnSave{};
+
+    // Overview / Vulkan panels + async verification (milestone 2b)
+    int linuxView = 0; // 0=Overview, 1=OpenGL, 2=Vulkan
+    bcn::ApiCapabilities capsVk{};
+    bcn::ApiCapabilities capsGl{};
+    UiRect btnView[3]{};
+    UiRect btnVerifyGl{};
+    UiRect btnVerifyVk{};
+    UiRect btnOverviewCopy{};
+    bool verifyRunning = false;
+    std::atomic<bool> verifyDoneFlag{false};
+    std::thread verifyThread;
+    bcn::GraphicsApi verifyApi = bcn::API_GL;
+    bcn::VerifySummary verifySummary{};
+    int verifyExitCode = 0;
+    std::string verifyStatus = "Ready";
 };
 
 static LinuxAppState gApp;
@@ -907,6 +936,350 @@ static void SaveReport() {
     }
 }
 
+static void DrawLauncherUI();
+
+static std::string LinuxBcBadgesLine(const bcn::ApiCapabilities& c) {
+    const char* labels[7] = { "BC1", "BC2", "BC3", "BC4", "BC5", "BC6H", "BC7" };
+    std::string s;
+    for (int i = 0; i < bcn::DIAG_COUNT; i++) {
+        if (i) s += "  ";
+        s += labels[i];
+        s += c.fmtSupported[i] ? " OK" : " --";
+    }
+    return s;
+}
+
+static std::vector<std::string> BuildLinuxVkInfoLines(const bcn::ApiCapabilities& c) {
+    std::vector<std::string> lines;
+    if (!c.probed) { lines.push_back("Probing..."); return lines; }
+    if (!c.available) { lines.push_back(c.unavailableReason); return lines; }
+    char ids[64];
+    std::snprintf(ids, sizeof(ids), "0x%04X:0x%04X", c.vendorId, c.deviceId);
+    lines.push_back(c.gpuName);
+    lines.push_back("Vulkan: " + c.vkApiVersion);
+    lines.push_back("Driver: " + c.vkDriverName + " " + (c.vkDriverInfo.empty() ? c.driverVersion : c.vkDriverInfo));
+    lines.push_back(std::string("Device: ") + ids);
+    if (c.vramMB) {
+        char vb[64];
+        std::snprintf(vb, sizeof(vb), "VRAM: %llu MB", c.vramMB);
+        lines.push_back(vb);
+    }
+    auto yn = [&](const char* n, bool b) { lines.push_back(std::string(n) + ": " + (b ? "YES" : "NO")); };
+    yn("CustomBorder", c.vkCustomBorderColor);
+    yn("MirrorClamp", c.vkSamplerMirrorClamp);
+    yn("DrawParams", c.vkDrawParams);
+    yn("GeomShader", c.vkGeomShader);
+    yn("TessShader", c.vkTessShader);
+    yn("Anisotropy", c.vkSamplerAniso);
+    yn("PipelineStats", c.vkPipelineStats);
+    yn("TexCompBC", c.vkTexCompBC);
+    lines.push_back(LinuxBcBadgesLine(c));
+    return lines;
+}
+
+static std::vector<std::string> BuildLinuxGlInfoLines(const bcn::ApiCapabilities& c) {
+    std::vector<std::string> lines;
+    if (!c.probed) { lines.push_back("Not probed yet"); return lines; }
+    if (!c.available) { lines.push_back(c.unavailableReason); return lines; }
+    char aniso[64];
+    std::snprintf(aniso, sizeof(aniso), "%.1f", (double)c.glMaxAniso);
+    lines.push_back(c.glRenderer);
+    lines.push_back("Vendor: " + c.glVendor);
+    lines.push_back("OpenGL: " + c.glVersion);
+    lines.push_back("GLSL: " + c.glSlVersion);
+    lines.push_back(std::string("MaxAniso: ") + aniso);
+    auto yn = [&](const char* n, bool b) { lines.push_back(std::string(n) + ": " + (b ? "YES" : "NO")); };
+    yn("S3TC", c.glS3tc);
+    yn("RGTC", c.glRgtc);
+    yn("BPTC", c.glBptc);
+    yn("BaseVertex", c.glBaseVertex);
+    yn("BaseInstance", c.glBaseInstance);
+    yn("Tessellation", c.glTessShader);
+    yn("GeometryShader", c.glGeomShader);
+    yn("PrimitiveRestart", c.glPrimRestart);
+    lines.push_back(LinuxBcBadgesLine(c));
+    return lines;
+}
+
+static void EnsureLinuxProbed(bcn::GraphicsApi api) {
+    if (api == bcn::API_VK) {
+        if (!gApp.capsVk.probed) bcn::ProbeCapabilitiesVk(&gApp.capsVk);
+    } else if (api == bcn::API_GL) {
+        if (!gApp.capsGl.probed) {
+            bcn::ProbeCapabilitiesGl(&gApp.capsGl);
+            if (gApp.dpy && gApp.glCtx) glXMakeCurrent(gApp.dpy, gApp.glWin, gApp.glCtx);
+        }
+    }
+}
+
+static void DrawLinuxInfoCard(int x, int y, int w, int h, const std::string& title,
+                              const std::vector<std::string>& lines) {
+    DrawBox(x, y, w, h, 0x0D1119, 0x222938);
+    DrawLabel(x + 16, y + 24, title, 0xF1F5F9);
+    int ly = y + 52;
+    for (const auto& ln : lines) {
+        DrawLabel(x + 16, ly, ln, 0xCBD5E1);
+        ly += 18;
+    }
+}
+
+static void DrawLinuxOverviewCards(int tblX, int tblY, int tblW, int cw, int ch) {
+    (void)cw;
+    int cardW = (tblW - 16) / 2;
+    int cardH = std::max(180, ch - tblY - 76);
+    DrawLinuxInfoCard(tblX, tblY, cardW, cardH, bcn::Tr(bcn::STR_OVERVIEW_VK_CARD),
+                      BuildLinuxVkInfoLines(gApp.capsVk));
+    DrawLinuxInfoCard(tblX + cardW + 16, tblY, cardW, cardH, bcn::Tr(bcn::STR_OVERVIEW_GL_CARD),
+                      BuildLinuxGlInfoLines(gApp.capsGl));
+    gApp.btnOverviewCopy = { tblX, ch - 64, 230, 28 };
+    DrawButton(gApp.btnOverviewCopy, bcn::Tr(bcn::STR_OVERVIEW_COPY_INFO), 0);
+}
+
+static void DrawLinuxVkPanel(int tblX, int tblY, int tblW, int cw, int ch) {
+    (void)cw;
+    DrawLabel(tblX, tblY + 14, bcn::Tr(bcn::STR_TAB_VK), 0xF1F5F9);
+    gApp.btnVerifyVk = { tblX, tblY + 24, 190, 28 };
+    DrawButton(gApp.btnVerifyVk, gApp.verifyRunning ? "Running..." : "Run Verification", 0);
+    int boxY = tblY + 64;
+    int boxH = std::max(140, ch - boxY - 92);
+    DrawBox(tblX, boxY, tblW, boxH, 0x0D1119, 0x222938);
+    auto lines = BuildLinuxVkInfoLines(gApp.capsVk);
+    int ly = boxY + 28;
+    for (const auto& ln : lines) {
+        DrawLabel(tblX + 16, ly, ln, 0xCBD5E1);
+        ly += 18;
+    }
+    DrawLabel(tblX, boxY + boxH + 24, "3D Benchmark: Vulkan scene arrives in a later milestone.", 0x94A3B8);
+    DrawLabel(tblX, boxY + boxH + 44, gApp.verifyStatus.substr(0, 110), 0x38BDF8);
+}
+
+static void CopyLinuxOverviewToFile() {
+    EnsureLinuxProbed(bcn::API_VK);
+    EnsureLinuxProbed(bcn::API_GL);
+    std::string text = "Vulkan Info\n";
+    for (const auto& l : BuildLinuxVkInfoLines(gApp.capsVk)) text += l + "\n";
+    text += "\nOpenGL Info\n";
+    for (const auto& l : BuildLinuxGlInfoLines(gApp.capsGl)) text += l + "\n";
+    FILE* f = std::fopen("BCnBench_Overview_Info.txt", "wb");
+    bool ok = false;
+    if (f) {
+        ok = std::fwrite(text.data(), 1, text.size(), f) == text.size();
+        std::fclose(f);
+    }
+    gApp.statusMsg = ok ? "Overview info written to BCnBench_Overview_Info.txt" : "Overview info write failed";
+}
+
+static void StartLinuxVerify(bcn::GraphicsApi api) {
+    if (gApp.verifyRunning) return;
+    EnsureLinuxProbed(api);
+    bcn::Options opt;
+    opt.verify = true;
+    opt.full = true;
+    opt.api = api;
+    opt.dump_png = gApp.dumpPng;
+    opt.dump_png_explicit = gApp.dumpPng ? 1 : 0;
+    gApp.verifyRunning = true;
+    gApp.verifyApi = api;
+    gApp.verifyDoneFlag.store(false);
+    gApp.verifyStatus = "Running verification...";
+    gApp.statusMsg = gApp.verifyStatus;
+    const char* outPath = bcn::VariantResultFilename(api);
+    bcn::ApiCapabilities* capsPtr = (api == bcn::API_GL) ? &gApp.capsGl : &gApp.capsVk;
+    gApp.verifyThread = std::thread([api, opt, outPath, capsPtr]() mutable {
+        bcn::VerifyProgressTracker tracker;
+        bcn::VerifySummary summary{};
+        int ec = 0;
+        if (api == bcn::API_GL)
+            ec = bcn::RunVerificationGl(opt, outPath, &summary, &tracker, capsPtr);
+        else
+            ec = bcn::RunVerificationVk(opt, outPath, &summary, &tracker, capsPtr);
+        gApp.verifySummary = summary;
+        gApp.verifyExitCode = ec;
+        gApp.verifyDoneFlag.store(true);
+    });
+    DrawLauncherUI();
+}
+
+static int EmitLinuxDxUnavailable(const bcn::Options& opt, bcn::GraphicsApi api,
+                                  bcn::VerifySummary* summaryOut) {
+    const char* outPath = bcn::VariantResultFilename(api);
+    {
+        FILE* cf = std::fopen(bcn::VariantCapsFilename(api), "wb");
+        if (cf) {
+            std::string msg = std::string(bcn::ApiDisplayName(api)) +
+                " unavailable (Linux native build: Direct3D backends are Windows-only)\r\n";
+            std::fwrite(msg.data(), 1, msg.size(), cf);
+            std::fclose(cf);
+        }
+    }
+    bcn::IncrementalResultWriter writer;
+    writer.Open(outPath);
+    int passCount = 0, failCount = 0, skippedCount = 0, requiredSkippedCount = 0;
+    int infoSkippedCount = 0, notRunCount = 0, limitedCount = 0;
+    auto emit = [&](const std::string& s) {
+        writer.WriteLine(s);
+        std::fprintf(stdout, "%s\n", s.c_str());
+    };
+    std::string tagLower = bcn::ApiTag(api);
+    for (auto& chrc : tagLower) chrc = (char)std::tolower((unsigned char)chrc);
+    char hdr[512];
+    std::snprintf(hdr, sizeof(hdr),
+        "%s 1.0.0 api=%s arch=%s adapter=Unknown %s Adapter mode=%s rt=%s%s%s%s%s%s",
+        bcn::VariantAppTitle(), tagLower.c_str(), bcn::VariantArchTag(), bcn::ApiDisplayName(api),
+        opt.quick ? "quick" : "full", bcn::RtPrefName(opt.rt_pref),
+        opt.legacy ? " legacy=1" : "",
+        opt.force_bc ? " force_bc=1" : "",
+        opt.dump_png ? " dump_png=1" : "",
+        opt.heavy ? " heavy=1" : "",
+        opt.sim.empty() ? "" : (std::string(" sim=") + opt.sim).c_str());
+    emit(hdr);
+    auto recordRow = [&](const bcn::ResultRow& r, bool requiredIfSkipped) {
+        emit(bcn::FormatResult(r));
+        if (r.not_run) { notRunCount++; return; }
+        if (r.skipped) {
+            skippedCount++;
+            if (requiredIfSkipped) requiredSkippedCount++;
+            else infoSkippedCount++;
+        } else {
+            if (r.max_delta <= r.limit && r.reason.empty()) passCount++;
+            else failCount++;
+        }
+        if (r.known_limitation || r.forced) limitedCount++;
+    };
+    if (api == bcn::API_DX9) {
+        bcn::AppendDx9DeviceUnavailableRows(opt, recordRow);
+    } else if (api == bcn::API_DX11) {
+        bcn::AppendDx11DeviceUnavailableRows(opt, recordRow);
+    } else {
+        bcn::Dx12ProbeReport probe{};
+        bcn::AppendDeviceUnavailableSimRows(opt, probe, recordRow);
+    }
+    emit(bcn::FormatEngageResultComment(tagLower.c_str(), bcn::DxvkEngageInfo{}));
+    emit("# error=device_unavailable");
+    int effReqSkip = std::max(1, requiredSkippedCount);
+    emit(bcn::FormatSummary(passCount, failCount, skippedCount, limitedCount, 0, effReqSkip));
+    writer.Close();
+    int ec = bcn::ExitCode(failCount, effReqSkip);
+    if (summaryOut) {
+        *summaryOut = bcn::VerifySummary{
+            passCount, failCount, skippedCount, effReqSkip,
+            limitedCount, 0, ec, {}, notRunCount, infoSkippedCount
+        };
+    }
+    return ec;
+}
+
+static int RunLinuxHeadlessApi(const bcn::Options& opt) {
+    bcn::VerifySummary summary{};
+    const char* outPath = bcn::VariantResultFilename(opt.api);
+    bcn::VerifyProgressTracker tracker;
+    int estTotal = 0;
+    int estFmt[bcn::DIAG_COUNT]{};
+    bcn::EstimateVerificationTotals(opt, opt.api, &estTotal, estFmt);
+    tracker.BeginApiStep((int)opt.api, bcn::ApiTag(opt.api), estTotal, estFmt, 1, 1);
+    int ec = 2;
+    if (opt.api == bcn::API_GL) {
+        ec = bcn::RunVerificationGl(opt, outPath, &summary, &tracker, nullptr);
+    } else if (opt.api == bcn::API_VK) {
+        ec = bcn::RunVerificationVk(opt, outPath, &summary, &tracker, nullptr);
+    } else {
+        ec = EmitLinuxDxUnavailable(opt, opt.api, &summary);
+    }
+    tracker.Finish();
+    std::printf("%s verification: %d PASS | %d FAIL | %d SKIP -> %s (exit=%d)\n",
+                bcn::ApiDisplayName(opt.api), summary.pass, summary.fail, summary.skipped, outPath, ec);
+    return ec;
+}
+
+static int RunLinuxAllApis(const bcn::Options& opt, const char* argv0) {
+    const bcn::GraphicsApi apis[2] = { bcn::API_GL, bcn::API_VK };
+    const char* tags[2] = { "GL", "VK" };
+    const char* archTag = bcn::VariantArchTag();
+    const char* reportName = bcn::UnifiedReportFilename(archTag);
+    std::vector<bcn::ParsedApiResult> entries;
+    std::vector<bcn::ZipBundleEntry> collected;
+    int totalFail = 0;
+    bool anyDied = false;
+    for (int i = 0; i < 2; i++) {
+        bcn::GraphicsApi api = apis[i];
+        const char* outFile = bcn::VariantResultFilename(api);
+        const char* capsFile = bcn::VariantCapsFilename(api);
+        std::remove(outFile);
+        std::remove(capsFile);
+        std::vector<std::string> argStrs;
+        argStrs.reserve(10);
+        argStrs.push_back(argv0 ? argv0 : "BCnBench_linux_x64");
+        argStrs.push_back("--verify");
+        argStrs.push_back(std::string("--api=") + tags[i]);
+        if (opt.quick) argStrs.push_back("--quick");
+        if (opt.heavy) argStrs.push_back("--heavy");
+        if (opt.dx12_heavy) argStrs.push_back("--dx12-heavy");
+        if (opt.force_bc) argStrs.push_back("--force-bc");
+        argStrs.push_back(opt.dump_png ? "--dump-png" : "--no-dump-png");
+        if (!opt.sim.empty()) argStrs.push_back("--sim=" + opt.sim);
+        if (!opt.formats.empty()) argStrs.push_back("--formats=" + opt.formats);
+        std::vector<char*> argvv;
+        argvv.reserve(argStrs.size() + 1);
+        for (auto& a : argStrs) argvv.push_back(a.data());
+        argvv.push_back(nullptr);
+        pid_t pid = fork();
+        if (pid == 0) {
+            execvp(argvv[0], argvv.data());
+            _exit(2);
+        }
+        bool spawnedOk = pid > 0;
+        int childExit = 2;
+        bool died = false;
+        if (spawnedOk) {
+            int status = 0;
+            if (waitpid(pid, &status, 0) == pid && WIFEXITED(status))
+                childExit = WEXITSTATUS(status);
+            else
+                died = true;
+        }
+        bcn::ParsedApiResult pr = bcn::LoadAndParseApiResultFile(
+            tags[i], outFile, spawnedOk && !died, childExit);
+        if (died) pr.processDied = true;
+        entries.push_back(pr);
+        if (died) anyDied = true;
+        totalFail += pr.fail;
+        bcn::ZipBundleEntry ze;
+        if (bcn::ReadFileToZipEntry(outFile, bcn::MakeApiResultArchivePath(outFile), &ze))
+            collected.push_back(std::move(ze));
+        if (bcn::ReadFileToZipEntry(capsFile, bcn::MakeApiCapsArchivePath(capsFile), &ze))
+            collected.push_back(std::move(ze));
+    }
+    bcn::WriteUnifiedSuiteReportFile(reportName, entries, archTag, opt.heavy || opt.dx12_heavy);
+    {
+        std::vector<std::string> archPaths;
+        archPaths.push_back(reportName);
+        for (auto& e : collected) archPaths.push_back(e.archivePath);
+        std::vector<uint8_t> reportBytes;
+        if (bcn::ReadBinaryFile(reportName, &reportBytes)) {
+            std::string body(reportBytes.begin(), reportBytes.end());
+            std::string updated = bcn::AppendBundleManifestSection(body, archPaths);
+            FILE* f = std::fopen(reportName, "wb");
+            if (f) {
+                std::fwrite(updated.data(), 1, updated.size(), f);
+                std::fclose(f);
+            }
+        }
+        bcn::ZipBundleEntry rze;
+        if (bcn::ReadFileToZipEntry(reportName, reportName, &rze))
+            collected.push_back(std::move(rze));
+    }
+    bool zipOk = bcn::WriteZipArchiveAtomic(bcn::UnifiedBundleFilename(archTag), collected);
+    int totalPass = 0, totalSkip = 0;
+    for (auto& e : entries) {
+        totalPass += e.pass;
+        totalSkip += e.skipped;
+    }
+    std::printf("Linux suite: %d PASS | %d FAIL | %d SKIP -> %s (%s)\n",
+                totalPass, totalFail, totalSkip, reportName,
+                zipOk ? bcn::UnifiedBundleFilename(archTag) : "zip unavailable");
+    return (anyDied || totalFail > 0) ? 1 : 0;
+}
+
 static void DrawLauncherUI() {
     int cw = std::max(720, gApp.winW);
     int ch = std::max(540, gApp.winH);
@@ -928,45 +1301,55 @@ static void DrawLauncherUI() {
         DrawButton(gApp.btnLang[i], langCodes[i], (int)lang == i ? 2 : 0);
     }
 
-    DrawLabel(20, 76, "Detected GPU", 0x94A3B8);
-    DrawLabel(20, 96,  "Vendor  : " + gApp.gpuVendor.substr(0, 28), 0xE2E8F0);
-    DrawLabel(20, 114, "Device  : " + gApp.gpuRenderer.substr(0, 28), 0xE2E8F0);
-    DrawLabel(20, 132, "OpenGL  : " + gApp.glVersion.substr(0, 28), 0xCBD5E1);
+    // Panel switcher (Overview / OpenGL / Vulkan)
+    {
+        const char* viewLabels[3] = { "Overview", "OpenGL", "Vulkan" };
+        int vw = (kSidebarW - 40 - 16) / 3;
+        for (int i = 0; i < 3; i++) {
+            gApp.btnView[i] = { 20 + i * (vw + 8), 62, vw, 26 };
+            DrawButton(gApp.btnView[i], viewLabels[i], gApp.linuxView == i ? 2 : 0);
+        }
+    }
+
+    DrawLabel(20, 104, "Detected GPU", 0x94A3B8);
+    DrawLabel(20, 124,  "Vendor  : " + gApp.gpuVendor.substr(0, 28), 0xE2E8F0);
+    DrawLabel(20, 142, "Device  : " + gApp.gpuRenderer.substr(0, 28), 0xE2E8F0);
+    DrawLabel(20, 160, "OpenGL  : " + gApp.glVersion.substr(0, 28), 0xCBD5E1);
 
     // Scene Selector
-    DrawLabel(20, 164, "Scene", 0x94A3B8);
+    DrawLabel(20, 192, "Scene", 0x94A3B8);
     int halfW = (kSidebarW - 40 - 8) / 2;
-    gApp.btnScene[0] = { 20, 174, halfW, 26 };
-    gApp.btnScene[1] = { 20 + halfW + 8, 174, halfW, 26 };
+    gApp.btnScene[0] = { 20, 202, halfW, 26 };
+    gApp.btnScene[1] = { 20 + halfW + 8, 202, halfW, 26 };
     DrawButton(gApp.btnScene[0], "Cube", gApp.selectedScene == bcn::SCENE_CUBE ? 2 : 0);
     DrawButton(gApp.btnScene[1], "Temple", gApp.selectedScene == bcn::SCENE_COURTYARD ? 2 : 0);
 
     // Resolution Selector
-    DrawLabel(20, 218, "Resolution", 0x94A3B8);
+    DrawLabel(20, 246, "Resolution", 0x94A3B8);
     const char* resLabels[3] = { "256", "512", "1024" };
     int btnW = (kSidebarW - 40 - 12) / 3;
     for (int i = 0; i < 3; i++) {
-        gApp.btnRes[i] = { 20 + i * (btnW + 6), 228, btnW, 26 };
+        gApp.btnRes[i] = { 20 + i * (btnW + 6), 256, btnW, 26 };
         DrawButton(gApp.btnRes[i], resLabels[i], gApp.selectedResIdx == i ? 2 : 0);
     }
 
     // Present Interval Selector
-    DrawLabel(20, 272, "Present Interval", 0x94A3B8);
-    gApp.btnVsync[0] = { 20, 282, halfW, 26 };
-    gApp.btnVsync[1] = { 20 + halfW + 8, 282, halfW, 26 };
+    DrawLabel(20, 300, "Present Interval", 0x94A3B8);
+    gApp.btnVsync[0] = { 20, 310, halfW, 26 };
+    gApp.btnVsync[1] = { 20 + halfW + 8, 310, halfW, 26 };
     DrawButton(gApp.btnVsync[0], "0: Imm", gApp.presentInterval == 0 ? 2 : 0);
     DrawButton(gApp.btnVsync[1], "1: VSync", gApp.presentInterval == 1 ? 2 : 0);
 
     // Advanced Options Toggle
-    gApp.btnToggleAdv = { 20, 320, kSidebarW - 40, 26 };
+    gApp.btnToggleAdv = { 20, 348, kSidebarW - 40, 26 };
     DrawButton(gApp.btnToggleAdv, gApp.showAdvanced ? "- Advanced Options" : "+ Advanced Options", 0);
 
     if (gApp.showAdvanced) {
-        gApp.btnDumpPng = { 20, 352, kSidebarW - 40, 24 };
+        gApp.btnDumpPng = { 20, 380, kSidebarW - 40, 24 };
         DrawButton(gApp.btnDumpPng, gApp.dumpPng ? "[x] Dump PNG @10s" : "[ ] Dump PNG @10s", gApp.dumpPng ? 2 : 0);
     }
 
-    int yRun = gApp.showAdvanced ? 386 : 356;
+    int yRun = gApp.showAdvanced ? 420 : 390;
     gApp.btnLaunchRun  = { 20, yRun, kSidebarW - 40, 36 };
     gApp.btnLaunchSave = { 20, yRun + 42, kSidebarW - 40, 30 };
     DrawButton(gApp.btnLaunchRun,  "Run 3D Benchmark", 1);
@@ -982,10 +1365,25 @@ static void DrawLauncherUI() {
     int tblY = 24;
     int tblW = std::max(380, cw - tblX - 24);
 
+    if (gApp.linuxView == 0) {
+        DrawLinuxOverviewCards(tblX, tblY, tblW, cw, ch);
+        DrawLabel(tblX, ch - 18, gApp.statusMsg.substr(0, 96), 0xCBD5E1);
+        XFlush(gApp.dpy);
+        return;
+    }
+    if (gApp.linuxView == 2) {
+        DrawLinuxVkPanel(tblX, tblY, tblW, cw, ch);
+        DrawLabel(tblX, ch - 18, gApp.statusMsg.substr(0, 96), 0xCBD5E1);
+        XFlush(gApp.dpy);
+        return;
+    }
+
     DrawLabel(tblX, tblY + 14, "OpenGL BC1-BC7 Compression Diagnostic", 0xF1F5F9);
 
     gApp.btnToggleTech = { tblX + tblW - 160, tblY, 160, 24 };
     DrawButton(gApp.btnToggleTech, gApp.showTechDetails ? "- Technical Grid" : "+ Technical Details", 0);
+    gApp.btnVerifyGl = { tblX + tblW - 340, tblY, 170, 24 };
+    DrawButton(gApp.btnVerifyGl, gApp.verifyRunning ? "Running..." : "Run Verification", 0);
 
     struct FmtRow {
         const char* fmt;
@@ -1423,6 +1821,12 @@ int main(int argc, char** argv) {
         std::cerr << kLinuxAppTitle << ": " << cliOpt.error << "\n";
         return 2;
     }
+    if (cliOpt.api_all) {
+        return RunLinuxAllApis(cliOpt, argv[0]);
+    }
+    if (cliOpt.verify) {
+        return RunLinuxHeadlessApi(cliOpt);
+    }
 
     gApp.selectedScene = cliOpt.scene;
     gApp.presentInterval = cliOpt.present_interval;
@@ -1497,6 +1901,10 @@ int main(int argc, char** argv) {
     gApp.fmtSupported[bcn::MODE_BC5] = gApp.supRgtc;
     gApp.fmtSupported[bcn::MODE_BC7] = gApp.supBptc;
 
+    bcn::ProbeCapabilitiesVk(&gApp.capsVk);
+    bcn::ProbeCapabilitiesGl(&gApp.capsGl);
+    if (gApp.glCtx) glXMakeCurrent(gApp.dpy, gApp.glWin, gApp.glCtx);
+
     LoadGlExtensions();
 
     gApp.gc = XCreateGC(gApp.dpy, gApp.mainWin, 0, nullptr);
@@ -1508,6 +1916,23 @@ int main(int argc, char** argv) {
 
     while (running) {
         if (gApp.viewState == STATE_LAUNCHER) {
+            if (gApp.verifyRunning && gApp.verifyDoneFlag.load()) {
+                if (gApp.verifyThread.joinable()) gApp.verifyThread.join();
+                gApp.verifyRunning = false;
+                char vbuf[256];
+                std::snprintf(vbuf, sizeof(vbuf), "Verification (%s): %d PASS | %d FAIL | %d SKIP",
+                              bcn::ApiDisplayName(gApp.verifyApi), gApp.verifySummary.pass,
+                              gApp.verifySummary.fail, gApp.verifySummary.skipped);
+                gApp.verifyStatus = vbuf;
+                gApp.statusMsg = vbuf;
+                DrawLauncherUI();
+            }
+            if (gApp.verifyRunning && XPending(gApp.dpy) == 0) {
+                struct timespec ts{0, 50 * 1000 * 1000};
+                nanosleep(&ts, nullptr);
+                lastTime = NowMs();
+                continue;
+            }
             XEvent ev{};
             XNextEvent(gApp.dpy, &ev);
             if (ev.type == ClientMessage && (Atom)ev.xclient.data.l[0] == gApp.wmDelete) {
@@ -1532,7 +1957,13 @@ int main(int argc, char** argv) {
                         break;
                     }
                 }
-                if (gApp.btnToggleTech.contains(mx, my)) {
+                for (int i = 0; i < 3; i++) {
+                    if (gApp.btnView[i].contains(mx, my)) { gApp.linuxView = i; DrawLauncherUI(); break; }
+                }
+                if (gApp.linuxView == 0 && gApp.btnOverviewCopy.contains(mx, my)) { CopyLinuxOverviewToFile(); DrawLauncherUI(); }
+                else if (gApp.linuxView == 1 && gApp.btnVerifyGl.contains(mx, my)) { StartLinuxVerify(bcn::API_GL); }
+                else if (gApp.linuxView == 2 && gApp.btnVerifyVk.contains(mx, my)) { StartLinuxVerify(bcn::API_VK); }
+                else if (gApp.btnToggleTech.contains(mx, my)) {
                     gApp.showTechDetails = !gApp.showTechDetails;
                     DrawLauncherUI();
                 } else if (gApp.btnToggleAdv.contains(mx, my)) {
