@@ -159,6 +159,9 @@ namespace bcn {
 #ifndef GL_PACK_ALIGNMENT
 #define GL_PACK_ALIGNMENT                      0x0D05
 #endif
+#ifndef GL_RGBA16F
+#define GL_RGBA16F                             0x881A
+#endif
 #define GL_COMPRESSED_RGBA_BPTC_UNORM          0x8E8C
 #define GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM    0x8E8D
 #define GL_COMPRESSED_RGB_BPTC_SIGNED_FLOAT    0x8E8E
@@ -1011,6 +1014,75 @@ void ProbeCapabilitiesGl(ApiCapabilities* out) {
     out->glIsSurfaceless = ctx.isEgl;
 #endif
 
+    // Signed RGTC self-test: Mesa llvmpipe/Zink clamp signed samples to
+    // [0,1] instead of returning signed-normalized values. Sample a
+    // -127 texel into a float FBO; correct drivers return ~-1.0.
+    out->glSnormOk = true;
+    if (out->glRgtc && d.glGenFramebuffers && d.glGenTextures && d.glCompressedTexImage2D &&
+        d.glReadPixels && d.glGetUniformLocation) {
+        GLuint sTex = 0, sFbo = 0, sCol = 0;
+        d.glGenTextures(1, &sTex);
+        d.glBindTexture(GL_TEXTURE_2D, sTex);
+        d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        const uint8_t blk[16] = { 0x81, 0x81, 0,0,0,0,0,0,0,0,0,0,0,0,0,0 };
+        d.glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_SIGNED_RED_RGTC1, 4, 4, 0, 16, blk);
+        if (d.glGetError() == 0) {
+            static const char* sVs = "#version 120\nattribute vec2 aPos;\nattribute vec2 aUv;\nvarying vec2 vUv;\nvoid main(){ vUv=aUv; gl_Position=vec4(aPos,0.0,1.0); }\n";
+            static const char* sFs = "#version 120\nuniform sampler2D uTex;\nvarying vec2 vUv;\nvoid main(){ gl_FragColor = texture2D(uTex, vUv); }\n";
+            std::string sErr;
+            GLuint sProg = CreateGlProgram(d, sVs, sFs, nullptr, nullptr, nullptr, &sErr);
+            d.glGenTextures(1, &sCol);
+            d.glBindTexture(GL_TEXTURE_2D, sCol);
+            d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            d.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, 4, 4, 0, GL_RGBA, GL_FLOAT, nullptr);
+            d.glGenFramebuffers(1, &sFbo);
+            d.glBindFramebuffer(GL_FRAMEBUFFER, sFbo);
+            d.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, sCol, 0);
+            if (sProg && d.glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
+                static const float quad[24] = {
+                    -1,-1, 0,0,  1,-1, 1,0,  1,1, 1,1,
+                    -1,-1, 0,0,  1,1, 1,1,  -1,1, 0,1,
+                };
+                GLuint vbo = 0;
+                d.glGenBuffers(1, &vbo);
+                d.glBindBuffer(GL_ARRAY_BUFFER, vbo);
+                d.glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad, GL_STATIC_DRAW);
+                d.glEnableVertexAttribArray(0);
+                d.glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void*)0);
+                d.glEnableVertexAttribArray(1);
+                d.glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void*)(2 * sizeof(float)));
+                d.glViewport(0, 0, 4, 4);
+                d.glUseProgram(sProg);
+                GLint loc = d.glGetUniformLocation(sProg, "uTex");
+                if (loc >= 0 && d.glUniform1i) d.glUniform1i(loc, 0);
+                d.glActiveTexture(GL_TEXTURE0);
+                d.glBindTexture(GL_TEXTURE_2D, sTex);
+                d.glDrawArrays(GL_TRIANGLES, 0, 6);
+                if (d.glFinish) d.glFinish();
+                if (d.glPixelStorei) d.glPixelStorei(GL_PACK_ALIGNMENT, 1);
+                float px[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                d.glReadPixels(0, 0, 1, 1, GL_RGBA, GL_FLOAT, px);
+                out->glSnormOk = px[0] < -0.5f;
+                if (d.glDisableVertexAttribArray) {
+                    d.glDisableVertexAttribArray(0);
+                    d.glDisableVertexAttribArray(1);
+                }
+                if (d.glDeleteBuffers) d.glDeleteBuffers(1, &vbo);
+                d.glUseProgram(0);
+            }
+            if (sProg) d.glDeleteProgram(sProg);
+            d.glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            d.glDeleteFramebuffers(1, &sFbo);
+            d.glDeleteTextures(1, &sCol);
+        }
+        d.glDeleteTextures(1, &sTex);
+        d.glBindTexture(GL_TEXTURE_2D, 0);
+    }
+
     out->available = true;
 
     // Build human-readable clipboard caps report
@@ -1462,7 +1534,8 @@ int RunVerificationGl(const Options& opt, const char* out_path,
         d.glBindFramebuffer(GL_FRAMEBUFFER, fbo);
         d.glGenTextures(1, &fboTex);
         d.glBindTexture(GL_TEXTURE_2D, fboTex);
-        d.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 2048, 2048, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        // Half-float target: RGBA8 would clamp signed (SNORM) samples to [0,1].
+        d.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, 2048, 2048, 0, GL_RGBA, GL_FLOAT, nullptr);
         d.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, fboTex, 0);
 
         if (d.glGenRenderbuffers) {
@@ -1600,6 +1673,12 @@ int RunVerificationGl(const Options& opt, const char* out_path,
             if (!supported) {
                 r.skipped = true;
                 r.reason = "format_unsupported_by_driver";
+                recordRow(r, false);
+                continue;
+            }
+            if ((vc.fmt == FMT_BC4S || vc.fmt == FMT_BC5S) && !probe.glSnormOk) {
+                r.skipped = true;
+                r.reason = "snorm_rgtc_clamped_by_driver";
                 recordRow(r, false);
                 continue;
             }

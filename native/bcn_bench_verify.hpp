@@ -210,6 +210,7 @@ struct ApiCapabilities {
     bool glTessShader = false;
     bool glGeomShader = false;
     bool glPrimRestart = false;
+    bool glSnormOk = true; // false when signed RGTC sampling clamps negatives (Mesa llvmpipe/Zink)
     bool glIsSurfaceless = false;
 };
 

@@ -2567,19 +2567,22 @@ static void RunVkPanProbeCases(VkVerifyRuntime& rt, const ApiCapabilities& caps,
         rt.vk.ldr.vkCmdBindDescriptorSets(rt.vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, dpLayout, 0, 1, &dpDs0, 0, nullptr);
         rt.vk.ldr.vkCmdDrawIndexed(rt.vk.cmd, 6, 1, 0, 0, 0);
 
-        // Draw 1: Q1 (TR) via firstIndex=6 + vertexOffset=12 (quad 3)
-        rt.vk.ldr.vkCmdDrawIndexed(rt.vk.cmd, 6, 1, 6, 12, 0);
+        // Draw 1: Q1 (TR) via firstIndex=6 + vertexOffset=8 (quad 3 verts 12-15)
+        rt.vk.ldr.vkCmdDrawIndexed(rt.vk.cmd, 6, 1, 6, 8, 0);
 
-        // Draw 2: Q2 (BL) via firstInstance=2
+        // Draw 2: Q2 (BL) via firstIndex=24 (quad 4 verts 16-19) + firstInstance=2.
+        // The quad-4 positions are BL; its color comes from instance 2 (Q2)
+        // because dpDs1 selects the instance color in the vertex shader.
         rt.vk.ldr.vkCmdBindDescriptorSets(rt.vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, dpLayout, 0, 1, &dpDs1, 0, nullptr);
-        rt.vk.ldr.vkCmdDrawIndexed(rt.vk.cmd, 6, 1, 12, 16, 2);
+        rt.vk.ldr.vkCmdDrawIndexed(rt.vk.cmd, 6, 1, 24, 0, 2);
 
         // Draw 3: Q3 (BR) via negative/offset base vertex
         rt.vk.ldr.vkCmdBindDescriptorSets(rt.vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, dpLayout, 0, 1, &dpDs0, 0, nullptr);
         if (caps.vkDrawParams) {
-            rt.vk.ldr.vkCmdDrawIndexed(rt.vk.cmd, 6, 1, 18, -4, 0);
+            // Negative vertexOffset: quad-4 indices (16-19) shifted by -12 -> quad 1 (Q3, BR)
+            rt.vk.ldr.vkCmdDrawIndexed(rt.vk.cmd, 6, 1, 24, -12, 0);
         } else {
-            rt.vk.ldr.vkCmdDrawIndexed(rt.vk.cmd, 6, 1, 6, 4, 0);
+            rt.vk.ldr.vkCmdDrawIndexed(rt.vk.cmd, 6, 1, 6, 0, 0);
         }
         rt.vk.ldr.vkCmdEndRenderPass(rt.vk.cmd);
 
@@ -2906,7 +2909,7 @@ static void RunVkPanProbeCases(VkVerifyRuntime& rt, const ApiCapabilities& caps,
         sciCustom.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
         sciCustom.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
         VkSamplerCustomBorderColorCreateInfoEXT cbcInfo{};
-        cbcInfo.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT; // note: custom border create info
+        cbcInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT;
         cbcInfo.format = VK_FORMAT_R8G8B8A8_UNORM;
         for (int c = 0; c < 4; c++) cbcInfo.customBorderColor.float32[c] = panprobe::kBorderCustom[c];
         if (caps.vkCustomBorderColor) {
