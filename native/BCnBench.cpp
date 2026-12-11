@@ -1106,6 +1106,7 @@ struct AppState {
 
     bcn::GraphicsApi activeApi = bcn::API_DX11;
     bool viewOverview = true;
+    bool viewSummary = false; // Run All Summary panel (shown automatically when a suite finishes)
     bool suiteFollowApi = false; // follow the running API panel during a Run All started from Overview
     bool glProbePending = false;
     std::atomic<bool> glProbeAbandoned{false};
@@ -1503,12 +1504,22 @@ static void StartGlProbeAsync() {
 
 static void SwitchToOverview() {
     gApp.viewOverview = true;
+    gApp.viewSummary = false;
     EnsureApiProbed(bcn::API_VK);
     StartGlProbeAsync();
     SetApiCardsVisible(false);
     if (gApp.chkDx12Heavy) ShowWindow(gApp.chkDx12Heavy, SW_HIDE);
     if (gApp.btnOverviewCopy) ShowWindow(gApp.btnOverviewCopy, SW_SHOW);
     gApp.statusText = bcn::Tr(bcn::STR_OVERVIEW_STATUS_READY);
+    if (gApp.hwnd) InvalidateRect(gApp.hwnd, nullptr, FALSE);
+}
+
+static void SwitchToSummary() {
+    gApp.viewSummary = true;
+    gApp.viewOverview = false;
+    SetApiCardsVisible(false);
+    if (gApp.chkDx12Heavy) ShowWindow(gApp.chkDx12Heavy, SW_HIDE);
+    if (gApp.btnOverviewCopy) ShowWindow(gApp.btnOverviewCopy, SW_HIDE);
     if (gApp.hwnd) InvalidateRect(gApp.hwnd, nullptr, FALSE);
 }
 
@@ -1562,6 +1573,7 @@ static void CopyOverviewInfoToClipboard() {
 static void SwitchSelectedApi(bcn::GraphicsApi nextApi) {
     gApp.activeApi = nextApi;
     gApp.viewOverview = false;
+    gApp.viewSummary = false;
     SetApiCardsVisible(true);
     if (gApp.btnOverviewCopy) ShowWindow(gApp.btnOverviewCopy, SW_HIDE);
     EnsureApiProbed(nextApi);
@@ -2421,6 +2433,58 @@ static void DrawSolidBorderRect(HDC hdc, int x, int y, int w, int h, COLORREF fi
     DeleteObject(pen);
 }
 
+static void DrawSummaryCards(HDC hdc, int cw, int ch, bcn::UiLanguage lang, bool rtl) {
+    int yCards = kTopBarH + 12;
+    int cardPad = 18;
+    int cardW = cw - 2 * cardPad;
+    int cardH = ch - yCards - 38;
+    UINT txtAlign = (rtl ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT);
+
+    DrawSolidBorderRect(hdc, cardPad, yCards, cardW, cardH, RGB(255, 255, 255), RGB(203, 213, 225));
+    SelectObject(hdc, gApp.titleFont);
+    SetTextColor(hdc, RGB(15, 23, 42));
+    RECT titleR{ cardPad + 16, yCards + 12, cardPad + cardW - 16, yCards + 38 };
+    DrawTextW(hdc, bcn::TrW(bcn::STR_RUNALL_SUMMARY_TITLE, lang).c_str(), -1, &titleR, txtAlign | DT_SINGLELINE);
+
+    SelectObject(hdc, gApp.uiFont);
+    int totalPass = 0, totalFail = 0, totalSkip = 0;
+    int rowY = yCards + 54;
+    for (int i = 0; i < (int)bcn::API_COUNT; i++) {
+        bcn::GraphicsApi api = (bcn::GraphicsApi)i;
+        const bcn::VerifySummary& ssum = gApp.lastVerify[i];
+        bool has = gApp.hasVerifySummary[i];
+        if (has) {
+            totalPass += ssum.pass;
+            totalFail += ssum.fail;
+            totalSkip += ssum.skipped;
+        }
+        char line[256];
+        if (has) {
+            std::snprintf(line, sizeof(line), "%s: PASS %d | FAIL %d | SKIP %d",
+                          bcn::ApiDisplayName(api), ssum.pass, ssum.fail, ssum.skipped);
+            if (ssum.limited > 0) {
+                std::snprintf(line + std::strlen(line), sizeof(line) - std::strlen(line), " | LIMITED %d", ssum.limited);
+            }
+            if (ssum.exit_code != 0) {
+                std::snprintf(line + std::strlen(line), sizeof(line) - std::strlen(line), " (exit=%d)", ssum.exit_code);
+            }
+        } else {
+            std::snprintf(line, sizeof(line), "%s: -", bcn::ApiDisplayName(api));
+        }
+        SetTextColor(hdc, (has && ssum.fail > 0) ? RGB(185, 28, 28) : RGB(15, 23, 42));
+        RECT rowR{ cardPad + 16, rowY, cardPad + cardW - 16, rowY + 26 };
+        DrawTextW(hdc, bcn::Utf8ToWide(line).c_str(), -1, &rowR, txtAlign | DT_SINGLELINE);
+        rowY += 34;
+    }
+
+    char tot[256];
+    std::snprintf(tot, sizeof(tot), "TOTAL: PASS %d | FAIL %d | SKIP %d", totalPass, totalFail, totalSkip);
+    SelectObject(hdc, gApp.uiBoldFont);
+    SetTextColor(hdc, totalFail > 0 ? RGB(185, 28, 28) : RGB(15, 23, 42));
+    RECT totR{ cardPad + 16, rowY + 8, cardPad + cardW - 16, rowY + 34 };
+    DrawTextW(hdc, bcn::Utf8ToWide(tot).c_str(), -1, &totR, txtAlign | DT_SINGLELINE);
+}
+
 static void DrawOverviewCards(HDC hdc, int cw, int ch, bcn::UiLanguage lang, bool rtl) {
     int yCards = kTopBarH + 12;
     int cardPad = 18;
@@ -2562,12 +2626,17 @@ static void PaintSceneOffscreen(HDC hdc, int cw, int ch) {
     int tabGap = 6;
     int activeTabIdx = gApp.viewOverview ? 0 : (1 + (int)gApp.activeApi);
     int actX = 0;
-    if (!rtl) {
+    int actW = tabW;
+    if (gApp.viewSummary) {
+        actW = 200;
+        actX = !rtl ? (18 + tabW * 6 + tabGap * 5 + 14)
+                    : (cw - 18 - tabW * 6 - tabGap * 5 - 14 - 200);
+    } else if (!rtl) {
         actX = 18 + activeTabIdx * (tabW + tabGap);
     } else {
         actX = cw - 18 - (activeTabIdx + 1) * tabW - activeTabIdx * tabGap;
     }
-    RECT actR{ actX, kTopBarH - 3, actX + tabW, kTopBarH };
+    RECT actR{ actX, kTopBarH - 3, actX + actW, kTopBarH };
     HBRUSH actBr = CreateSolidBrush(RGB(2, 132, 199));
     FillRect(hdc, &actR, actBr);
     DeleteObject(actBr);
@@ -2596,7 +2665,9 @@ static void PaintSceneOffscreen(HDC hdc, int cw, int ch) {
 
     UINT txtAlign = (rtl ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT) | DT_SINGLELINE;
 
-    if (gApp.viewOverview) {
+    if (gApp.viewSummary) {
+        DrawSummaryCards(hdc, cw, ch, lang, rtl);
+    } else if (gApp.viewOverview) {
         DrawOverviewCards(hdc, cw, ch, lang, rtl);
     } else {
     // ==========================================
@@ -3607,6 +3678,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
                                     : bcn::UnifiedReportFilename(bcn::VariantArchTag()),
                     res->exitCode);
                 gApp.statusText = sbuf;
+                SwitchToSummary();
                 delete res;
             }
             SyncLauncherButtons();
