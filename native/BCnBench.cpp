@@ -1106,6 +1106,7 @@ struct AppState {
 
     bcn::GraphicsApi activeApi = bcn::API_DX11;
     bool viewOverview = true;
+    bool suiteFollowApi = false; // follow the running API panel during a Run All started from Overview
     bool glProbePending = false;
     std::atomic<bool> glProbeAbandoned{false};
     bcn::ApiCapabilities caps[bcn::API_COUNT]{};
@@ -2174,6 +2175,11 @@ static void RunAllSuiteFromLauncher() {
     bcn::EstimateVerificationTotals(opt, bcn::API_DX9, &estTotal, estFmt);
     gVerifyProgress.Start(0, "DX9", estTotal, estFmt, 0, true, 1, 3);
 
+    // Overview has no progress view: move to the first API's panel (and
+    // follow the suite panel to panel) so the running case stays visible.
+    gApp.suiteFollowApi = gApp.viewOverview;
+    if (gApp.viewOverview) SwitchSelectedApi(bcn::API_DX9);
+
     gApp.verifyRunning = true;
     gApp.verifyIsSuite = true;
     gApp.verifyAnimTick = 0;
@@ -2187,6 +2193,7 @@ static void RunAllSuiteFromLauncher() {
         gVerifyProgress.Finish();
         gApp.verifyRunning = false;
         gApp.verifyIsSuite = false;
+        gApp.suiteFollowApi = false;
         SyncLauncherButtons();
         gApp.statusText = "Failed to start Run All worker thread.";
         InvalidateRect(gApp.hwnd, nullptr, FALSE);
@@ -3524,7 +3531,13 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (wp == ID_TIMER_VERIFY_ANIM && gApp.verifyRunning) {
                 gApp.verifyAnimTick++;
-                gApp.statusText = BuildLiveVerifyStatusText(gVerifyProgress.Snapshot());
+                bcn::VerifyProgressSnapshot snap = gVerifyProgress.Snapshot();
+                if (gApp.suiteFollowApi && snap.is_suite && snap.state == bcn::VERIFY_RUNNING &&
+                    snap.api >= 0 && snap.api < (int)bcn::API_COUNT &&
+                    (bcn::GraphicsApi)snap.api != gApp.activeApi) {
+                    SwitchSelectedApi((bcn::GraphicsApi)snap.api);
+                }
+                gApp.statusText = BuildLiveVerifyStatusText(snap);
                 InvalidateRect(hWnd, nullptr, FALSE);
             }
             return 0;
@@ -3576,6 +3589,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             gApp.verifyRunning = false;
             gApp.verifyIsSuite = false;
+            gApp.suiteFollowApi = false;
             if (res) {
                 int totalPass = 0, totalFail = 0, totalSkip = 0;
                 for (int i = 0; i < (int)bcn::API_COUNT; i++) {
