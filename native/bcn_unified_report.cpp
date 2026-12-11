@@ -272,6 +272,8 @@ static std::string MapLayerName(const std::string& apiTag) {
     if (low == "dx9") return "DXVK-DX9";
     if (low == "dx11") return "DXVK-DX11";
     if (low == "dx12") return "VKD3D-DX12";
+    if (low == "gl") return "Native-GL";
+    if (low == "vk") return "Native-VK";
     return apiTag;
 }
 
@@ -368,7 +370,9 @@ ParsedApiResult ParseApiResultText(const std::string& apiTag,
             }
             if (cname.rfind("sim_d9_panprobe_", 0) == 0 ||
                 cname.rfind("sim_d11_panprobe_", 0) == 0 ||
-                cname.rfind("sim_phase10_panprobe_", 0) == 0) {
+                cname.rfind("sim_phase10_panprobe_", 0) == 0 ||
+                cname.rfind("sim_gl_panprobe_", 0) == 0 ||
+                cname.rfind("sim_vk_panprobe_", 0) == 0) {
                 std::string st = (nr == "1") ? "NR" : ((sk == "1") ? "SKIP" : ((ok == "1") ? "PASS" : "FAIL"));
                 size_t pp = cname.find("panprobe_");
                 std::string shortName = (pp != std::string::npos) ? cname.substr(pp + 9) : cname;
@@ -673,6 +677,76 @@ void AppendDx11DeviceUnavailableRows(const Options& opt, const SimPhaseRecordFn&
         emitPp("sim_d11_panprobe_large_draw", "PP_LARGE_DRAW", "Index32_MultiDraw");
         emitPp("sim_d11_panprobe_tess_perf", "PP_TESS_PERF", "QuadFracEven_LowHigh");
         emitPp("sim_d11_panprobe_bc_perf", "PP_BC_PERF", "MipChain_ColdWarmBC");
+    }
+}
+
+void AppendGlDeviceUnavailableRows(const Options& opt, const SimPhaseRecordFn& recordRow) {
+    if (opt.sim.empty() || SimPhaseEnabled(opt, 0)) {
+        ResultRow r{};
+        r.case_name = "sim_gl_phase0_caps";
+        r.fmt = "GL_CAPS";
+        r.vke = "GL_CONTEXT_PROFILE";
+        r.w = 1; r.h = 1; r.mips = 1; r.layers = 1;
+        r.mode = "probe";
+        r.skipped = true;
+        r.reason = "device_unavailable";
+        r.note = "gl_device_unavailable";
+        recordRow(r, true);
+    }
+    if (IsPanProbePhaseEnabled(opt, API_GL)) {
+        auto emitPp = [&](const char* cname, const char* fmt, const char* vke) {
+            ResultRow r{};
+            r.case_name = cname;
+            r.fmt = fmt;
+            r.vke = vke;
+            r.w = 64; r.h = 64; r.mips = 1; r.layers = 1;
+            r.mode = "opengl";
+            r.skipped = true;
+            r.reason = "device_unavailable";
+            recordRow(r, false);
+        };
+        emitPp("sim_gl_panprobe_draw_params", "PP_DRAW_PARAMS", "BaseVertex_BaseInstance");
+        emitPp("sim_gl_panprobe_strip_restart", "PP_STRIP_RESTART", "GL_PRIMITIVE_RESTART_16_32");
+        emitPp("sim_gl_panprobe_border_color", "PP_BORDER_COLOR", "GL_CLAMP_TO_BORDER_RGBA");
+        emitPp("sim_gl_panprobe_gs_layers_queries", "PP_GS_LAYERS_QUERY", "LayeredFBO_PrimGenQuery");
+        emitPp("sim_gl_panprobe_large_draw", "PP_LARGE_DRAW", "Index32_MultiDraw");
+        emitPp("sim_gl_panprobe_tess_perf", "PP_TESS_PERF", "QuadFracEven_LowHigh");
+        emitPp("sim_gl_panprobe_bc_perf", "PP_BC_PERF", "MipChain_ColdWarmBC");
+    }
+}
+
+void AppendVkDeviceUnavailableRows(const Options& opt, const SimPhaseRecordFn& recordRow) {
+    if (opt.sim.empty() || SimPhaseEnabled(opt, 0)) {
+        ResultRow r{};
+        r.case_name = "sim_vk_phase0_caps";
+        r.fmt = "VK_CAPS";
+        r.vke = "VkPhysicalDeviceFeatures";
+        r.w = 1; r.h = 1; r.mips = 1; r.layers = 1;
+        r.mode = "probe";
+        r.skipped = true;
+        r.reason = "device_unavailable";
+        r.note = "vk_device_unavailable";
+        recordRow(r, true);
+    }
+    if (IsPanProbePhaseEnabled(opt, API_VK)) {
+        auto emitPp = [&](const char* cname, const char* fmt, const char* vke) {
+            ResultRow r{};
+            r.case_name = cname;
+            r.fmt = fmt;
+            r.vke = vke;
+            r.w = 64; r.h = 64; r.mips = 1; r.layers = 1;
+            r.mode = "vulkan";
+            r.skipped = true;
+            r.reason = "device_unavailable";
+            recordRow(r, false);
+        };
+        emitPp("sim_vk_panprobe_draw_params", "PP_DRAW_PARAMS", "VertexOffset_FirstInstance");
+        emitPp("sim_vk_panprobe_strip_restart", "PP_STRIP_RESTART", "PrimitiveRestart_16_32");
+        emitPp("sim_vk_panprobe_border_color", "PP_BORDER_COLOR", "VK_EXT_custom_border_color");
+        emitPp("sim_vk_panprobe_gs_layers_queries", "PP_GS_LAYERS_QUERY", "LayerView_PipelineStats");
+        emitPp("sim_vk_panprobe_large_draw", "PP_LARGE_DRAW", "Index32_MultiDraw");
+        emitPp("sim_vk_panprobe_tess_perf", "PP_TESS_PERF", "QuadFracEven_LowHigh");
+        emitPp("sim_vk_panprobe_bc_perf", "PP_BC_PERF", "MipChain_ColdWarmBC");
     }
 }
 

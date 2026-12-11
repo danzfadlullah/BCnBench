@@ -88,6 +88,34 @@ int main() {
         char arg1[] = "--api=vulkan";
         char* argv[] = { arg0, arg1 };
         bcn::Options o = bcn::ParseOptions(2, argv);
+        assert(o.error == nullptr && o.api == bcn::API_VK && !o.verify);
+    }
+    {
+        char arg0[] = "BCnBench";
+        char arg1[] = "--api=vk";
+        char* argv[] = { arg0, arg1 };
+        bcn::Options o = bcn::ParseOptions(2, argv);
+        assert(o.error == nullptr && o.api == bcn::API_VK && !o.verify);
+    }
+    {
+        char arg0[] = "BCnBench";
+        char arg1[] = "--api=opengl";
+        char* argv[] = { arg0, arg1 };
+        bcn::Options o = bcn::ParseOptions(2, argv);
+        assert(o.error == nullptr && o.api == bcn::API_GL && !o.verify);
+    }
+    {
+        char arg0[] = "BCnBench";
+        char arg1[] = "--api=gl";
+        char* argv[] = { arg0, arg1 };
+        bcn::Options o = bcn::ParseOptions(2, argv);
+        assert(o.error == nullptr && o.api == bcn::API_GL && !o.verify);
+    }
+    {
+        char arg0[] = "BCnBench";
+        char arg1[] = "--api=invalid";
+        char* argv[] = { arg0, arg1 };
+        bcn::Options o = bcn::ParseOptions(2, argv);
         assert(o.error != nullptr);
     }
     {

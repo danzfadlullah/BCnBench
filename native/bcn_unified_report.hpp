@@ -103,6 +103,9 @@ bool WriteUnifiedSuiteReportFile(const char* path,
                                  bool heavyMode);
 
 inline const char* UnifiedReportFilename(const char* archTag) {
+    if (archTag && std::strcmp(archTag, "linux_x64") == 0) {
+        return "BCnBench_Suite_Linux_x64_Report.txt";
+    }
     if (archTag && archTag[0] == 'x' && archTag[1] == '3' && archTag[2] == '2') {
         return "BCnBench_Suite_x32_Report.txt";
     }
@@ -110,12 +113,14 @@ inline const char* UnifiedReportFilename(const char* archTag) {
 }
 
 // =========================================================================
-// Pure Host-Testable Device-Unavailable Schema Emitters for DX9 & DX11
+// Pure Host-Testable Device-Unavailable Schema Emitters (DX9, DX11, GL, VK)
 // =========================================================================
 using SimPhaseRecordFn = std::function<void(const ResultRow& row, bool requiredIfSkipped)>;
 
 void AppendDx9DeviceUnavailableRows(const Options& opt, const SimPhaseRecordFn& recordRow);
 void AppendDx11DeviceUnavailableRows(const Options& opt, const SimPhaseRecordFn& recordRow);
+void AppendGlDeviceUnavailableRows(const Options& opt, const SimPhaseRecordFn& recordRow);
+void AppendVkDeviceUnavailableRows(const Options& opt, const SimPhaseRecordFn& recordRow);
 bool TryClassifyDx9Non4pxBcSkip(int w, int h, ResultRow& row);
 
 } // namespace bcn

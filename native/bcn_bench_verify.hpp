@@ -34,6 +34,8 @@ inline const char* VariantResultFilename(GraphicsApi api = API_DX11) {
     switch (api) {
         case API_DX9:  return "BCnBench_DX9_x64_RESULT.txt";
         case API_DX12: return "BCnBench_DX12_x64_RESULT.txt";
+        case API_GL:   return "BCnBench_GL_x64_RESULT.txt";
+        case API_VK:   return "BCnBench_VK_x64_RESULT.txt";
         case API_DX11:
         default:       return "BCnBench_DX11_x64_RESULT.txt";
     }
@@ -41,6 +43,8 @@ inline const char* VariantResultFilename(GraphicsApi api = API_DX11) {
     switch (api) {
         case API_DX9:  return "BCnBench_DX9_x32_RESULT.txt";
         case API_DX12: return "BCnBench_DX12_x32_RESULT.txt";
+        case API_GL:   return "BCnBench_GL_x32_RESULT.txt";
+        case API_VK:   return "BCnBench_VK_x32_RESULT.txt";
         case API_DX11:
         default:       return "BCnBench_DX11_x32_RESULT.txt";
     }
@@ -52,6 +56,8 @@ inline const char* VariantReportFilename(GraphicsApi api = API_DX11) {
     switch (api) {
         case API_DX9:  return "BCnBench_DX9_x64_Report.txt";
         case API_DX12: return "BCnBench_DX12_x64_Report.txt";
+        case API_GL:   return "BCnBench_GL_x64_Report.txt";
+        case API_VK:   return "BCnBench_VK_x64_Report.txt";
         case API_DX11:
         default:       return "BCnBench_DX11_x64_Report.txt";
     }
@@ -59,6 +65,8 @@ inline const char* VariantReportFilename(GraphicsApi api = API_DX11) {
     switch (api) {
         case API_DX9:  return "BCnBench_DX9_x32_Report.txt";
         case API_DX12: return "BCnBench_DX12_x32_Report.txt";
+        case API_GL:   return "BCnBench_GL_x32_Report.txt";
+        case API_VK:   return "BCnBench_VK_x32_Report.txt";
         case API_DX11:
         default:       return "BCnBench_DX11_x32_Report.txt";
     }
@@ -70,6 +78,8 @@ inline const char* VariantCapsFilename(GraphicsApi api = API_DX11) {
     switch (api) {
         case API_DX9:  return "BCnBench_DX9_x64_Caps.txt";
         case API_DX12: return "BCnBench_DX12_x64_Caps.txt";
+        case API_GL:   return "BCnBench_GL_x64_Caps.txt";
+        case API_VK:   return "BCnBench_VK_x64_Caps.txt";
         case API_DX11:
         default:       return "BCnBench_DX11_x64_Caps.txt";
     }
@@ -77,6 +87,8 @@ inline const char* VariantCapsFilename(GraphicsApi api = API_DX11) {
     switch (api) {
         case API_DX9:  return "BCnBench_DX9_x32_Caps.txt";
         case API_DX12: return "BCnBench_DX12_x32_Caps.txt";
+        case API_GL:   return "BCnBench_GL_x32_Caps.txt";
+        case API_VK:   return "BCnBench_VK_x32_Caps.txt";
         case API_DX11:
         default:       return "BCnBench_DX11_x32_Caps.txt";
     }
@@ -88,6 +100,8 @@ inline const char* VariantWindowTitle(GraphicsApi api = API_DX11) {
     switch (api) {
         case API_DX9:  return "BCn Bench x64 - Direct3D 9";
         case API_DX12: return "BCn Bench x64 - Direct3D 12";
+        case API_GL:   return "BCn Bench x64 - OpenGL";
+        case API_VK:   return "BCn Bench x64 - Vulkan";
         case API_DX11:
         default:       return "BCn Bench x64 - Direct3D 11";
     }
@@ -95,6 +109,8 @@ inline const char* VariantWindowTitle(GraphicsApi api = API_DX11) {
     switch (api) {
         case API_DX9:  return "BCn Bench x32 - Direct3D 9";
         case API_DX12: return "BCn Bench x32 - Direct3D 12";
+        case API_GL:   return "BCn Bench x32 - OpenGL";
+        case API_VK:   return "BCn Bench x32 - Vulkan";
         case API_DX11:
         default:       return "BCn Bench x32 - Direct3D 11";
     }
@@ -166,6 +182,35 @@ struct ApiCapabilities {
     unsigned int fmtMask[DIAG_COUNT]{};
     std::string fmtCapsLabel[DIAG_COUNT];
     std::string capsClipboardReport;
+
+    // Vulkan Overview metadata (populated by ProbeCapabilitiesVk)
+    std::string vkApiVersion;
+    std::string vkDriverName;
+    std::string vkDriverInfo;
+    bool vkTexCompBC = false;
+    bool vkCustomBorderColor = false;
+    bool vkSamplerMirrorClamp = false;
+    bool vkDrawParams = false;
+    bool vkGeomShader = false;
+    bool vkTessShader = false;
+    bool vkSamplerAniso = false;
+    bool vkPipelineStats = false;
+
+    // OpenGL Overview metadata (populated by ProbeCapabilitiesGl)
+    std::string glVendor;
+    std::string glRenderer;
+    std::string glVersion;
+    std::string glSlVersion;
+    float glMaxAniso = 1.0f;
+    bool glS3tc = false;
+    bool glRgtc = false;
+    bool glBptc = false;
+    bool glBaseVertex = false;
+    bool glBaseInstance = false;
+    bool glTessShader = false;
+    bool glGeomShader = false;
+    bool glPrimRestart = false;
+    bool glIsSurfaceless = false;
 };
 
 struct FormatDiagStats {
@@ -335,7 +380,7 @@ inline void EstimateVerificationTotals(const Options& opt, GraphicsApi api,
             if (perFmt && df >= 0 && df < DIAG_COUNT) perFmt[df]++;
         }
         if (!opt.quick) {
-            if (api == API_DX11 || api == API_DX12) {
+            if (api == API_DX11 || api == API_DX12 || api == API_GL || api == API_VK) {
                 if (FormatEnabled(opt, "BC1_RGB")) {
                     total++;
                     if (perFmt) perFmt[DIAG_BC1]++;
@@ -369,9 +414,10 @@ inline void EstimateVerificationTotals(const Options& opt, GraphicsApi api,
             }
             if (FormatEnabled(opt, "capability")) total++;
         }
-        // Account for DXVK / VKD3D workload simulation rows (incl. PanProbe phase)
+        // Account for DXVK / VKD3D / Native GL / Native VK workload & PanProbe rows
         if (api == API_DX9) total += opt.quick ? 1 : 17;
         else if (api == API_DX12) total += opt.quick ? 2 : 25;
+        else if (api == API_GL || api == API_VK) total += opt.quick ? 1 : 8;
         else total += opt.quick ? 1 : 22;
     } else {
         auto isOnlyPanProbeToken = [&]() -> bool {
@@ -384,6 +430,8 @@ inline void EstimateVerificationTotals(const Options& opt, GraphicsApi api,
         };
         if (isOnlyPanProbeToken()) {
             total = (api == API_DX9) ? 5 : 7;
+        } else if (api == API_GL || api == API_VK) {
+            total = 8;
         } else {
             total = (api == API_DX12) ? 25 : ((api == API_DX11) ? 22 : 17);
         }
@@ -403,5 +451,15 @@ int RunVerificationDx9(const Options& opt, const char* out_path,
 int RunVerificationDx12(const Options& opt, const char* out_path,
                         VerifySummary* summary_out = nullptr,
                         VerifyProgressTracker* progress = nullptr);
+
+int RunVerificationGl(const Options& opt, const char* out_path,
+                      VerifySummary* summary_out = nullptr,
+                      VerifyProgressTracker* progress = nullptr,
+                      const ApiCapabilities* cachedCaps = nullptr);
+
+int RunVerificationVk(const Options& opt, const char* out_path,
+                      VerifySummary* summary_out = nullptr,
+                      VerifyProgressTracker* progress = nullptr,
+                      const ApiCapabilities* cachedCaps = nullptr);
 
 } // namespace bcn

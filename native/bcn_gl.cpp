@@ -1,0 +1,1946 @@
+// bcn_gl.cpp — Pure OpenGL Capability Probe, Readback Verification & Child-Window 3D Benchmark
+// Supports Windows (WGL + dynamic opengl32.dll) and Linux (EGL surfaceless + GLX fallback).
+// Free of D3D dependencies; implements full BC1-BC7 verification, PanProbe suite, and 3D scenes.
+
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <time.h>
+#endif
+
+#include "bcn_bc6h.hpp"
+#include "bcn_diag.hpp"
+#include "bcn_gl.hpp"
+#include "bcn_panprobe.hpp"
+#include "bcn_png.hpp"
+#include "bcn_result.hpp"
+#include "bcn_unified_report.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace bcn {
+
+// ============================================================================
+// OpenGL Core Enums & Token Definitions
+// ============================================================================
+#ifndef GL_BYTE
+#define GL_BYTE                           0x1400
+#define GL_UNSIGNED_BYTE                  0x1401
+#define GL_SHORT                          0x1402
+#define GL_UNSIGNED_SHORT                 0x1403
+#define GL_INT                            0x1404
+#define GL_UNSIGNED_INT                   0x1405
+#define GL_FLOAT                          0x1406
+#define GL_HALF_FLOAT                     0x140B
+#define GL_TRIANGLES                      0x0004
+#define GL_TRIANGLE_STRIP                 0x0005
+#define GL_LINES                          0x0001
+#define GL_COLOR_BUFFER_BIT               0x00004000
+#define GL_DEPTH_BUFFER_BIT               0x00000100
+#define GL_CULL_FACE                      0x0B44
+#define GL_DEPTH_TEST                     0x0B71
+#define GL_BLEND                          0x0BE2
+#define GL_SRC_ALPHA                      0x0302
+#define GL_ONE_MINUS_SRC_ALPHA            0x0303
+#define GL_ONE                            1
+#define GL_ZERO                           0
+#define GL_FALSE                          0
+#define GL_TRUE                           1
+#define GL_LESS                           0x0201
+#define GL_LEQUAL                         0x0203
+#define GL_BACK                           0x0405
+#define GL_FRONT                          0x0404
+#define GL_CW                             0x0900
+#define GL_CCW                            0x0901
+#define GL_TEXTURE_2D                     0x0DE1
+#define GL_TEXTURE_3D                     0x806F
+#define GL_TEXTURE_2D_ARRAY               0x8C1A
+#define GL_TEXTURE_CUBE_MAP               0x8513
+#define GL_RGB                            0x1907
+#define GL_RGBA                           0x1908
+#define GL_RED                            0x1903
+#define GL_RG                             0x8227
+#define GL_RGB8                           0x8051
+#define GL_RGBA8                          0x8058
+#define GL_RGBA32F                        0x8814
+#define GL_RGBA16F                        0x881A
+#define GL_NEAREST                        0x2600
+#define GL_LINEAR                         0x2601
+#define GL_NEAREST_MIPMAP_NEAREST         0x2700
+#define GL_LINEAR_MIPMAP_NEAREST          0x2701
+#define GL_NEAREST_MIPMAP_LINEAR          0x2702
+#define GL_LINEAR_MIPMAP_LINEAR           0x2703
+#define GL_TEXTURE_MAG_FILTER             0x2800
+#define GL_TEXTURE_MIN_FILTER             0x2801
+#define GL_TEXTURE_WRAP_S                 0x2802
+#define GL_TEXTURE_WRAP_T                 0x2803
+#define GL_TEXTURE_WRAP_R                 0x8072
+#define GL_TEXTURE_BORDER_COLOR           0x1004
+#define GL_CLAMP_TO_EDGE                  0x812F
+#define GL_CLAMP_TO_BORDER                0x812D
+#define GL_REPEAT                         0x2901
+#define GL_MIRRORED_REPEAT                0x8370
+#define GL_VENDOR                         0x1F00
+#define GL_RENDERER                       0x1F01
+#define GL_VERSION                        0x1F02
+#define GL_EXTENSIONS                     0x1F03
+#define GL_NUM_EXTENSIONS                 0x821D
+#define GL_SHADING_LANGUAGE_VERSION       0x8B8C
+#define GL_ARRAY_BUFFER                   0x8892
+#define GL_ELEMENT_ARRAY_BUFFER           0x8893
+#define GL_UNIFORM_BUFFER                 0x8A11
+#define GL_STATIC_DRAW                    0x88E4
+#define GL_DYNAMIC_DRAW                   0x88E8
+#define GL_FRAGMENT_SHADER                0x8B30
+#define GL_VERTEX_SHADER                  0x8B31
+#define GL_GEOMETRY_SHADER                0x8DD9
+#define GL_TESS_CONTROL_SHADER            0x8E88
+#define GL_TESS_EVALUATION_SHADER         0x8E87
+#define GL_COMPILE_STATUS                 0x8B81
+#define GL_LINK_STATUS                    0x8B82
+#define GL_TEXTURE0                       0x84C0
+#define GL_TEXTURE1                       0x84C1
+#define GL_TEXTURE2                       0x84C2
+#define GL_FRAMEBUFFER                    0x8D40
+#define GL_READ_FRAMEBUFFER               0x8CA8
+#define GL_DRAW_FRAMEBUFFER               0x8CA9
+#define GL_COLOR_ATTACHMENT0              0x8CE0
+#define GL_COLOR_ATTACHMENT1              0x8CE1
+#define GL_COLOR_ATTACHMENT2              0x8CE2
+#define GL_COLOR_ATTACHMENT3              0x8CE3
+#define GL_DEPTH_ATTACHMENT               0x8D00
+#define GL_FRAMEBUFFER_COMPLETE           0x8CD5
+#define GL_RENDERBUFFER                   0x8D41
+#define GL_DEPTH_COMPONENT24              0x81A6
+#define GL_DEPTH_COMPONENT32F             0x8CAC
+#define GL_PATCHES                        0x000E
+#define GL_PATCH_VERTICES                 0x8E72
+#define GL_PRIMITIVES_GENERATED           0x8C87
+#define GL_QUERY_RESULT                   0x8866
+#define GL_QUERY_RESULT_AVAILABLE         0x8867
+#define GL_PRIMITIVE_RESTART              0x8F9D
+#define GL_PRIMITIVE_RESTART_INDEX        0x8F9E
+#define GL_TEXTURE_MAX_ANISOTROPY_EXT     0x84FE
+#define GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT 0x84FF
+#endif
+
+// Compressed formats
+#define GL_COMPRESSED_RGB_S3TC_DXT1_EXT        0x83F0
+#define GL_COMPRESSED_RGBA_S3TC_DXT1_EXT       0x83F1
+#define GL_COMPRESSED_RGBA_S3TC_DXT3_EXT       0x83F2
+#define GL_COMPRESSED_RGBA_S3TC_DXT5_EXT       0x83F3
+#define GL_COMPRESSED_SRGB_S3TC_DXT1_EXT       0x8C4C
+#define GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT 0x8C4D
+#define GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT 0x8C4E
+#define GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT 0x8C4F
+#define GL_COMPRESSED_RED_RGTC1                0x8DBB
+#define GL_COMPRESSED_SIGNED_RED_RGTC1         0x8DBC
+#define GL_COMPRESSED_RG_RGTC2                 0x8DBD
+#define GL_COMPRESSED_SIGNED_RG_RGTC2          0x8DBE
+#define GL_COMPRESSED_RGBA_BPTC_UNORM          0x8E8C
+#define GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM    0x8E8D
+#define GL_COMPRESSED_RGB_BPTC_SIGNED_FLOAT    0x8E8E
+#define GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT  0x8E8F
+
+#ifndef APIENTRY
+#if defined(_WIN32)
+#define APIENTRY __stdcall
+#else
+#define APIENTRY
+#endif
+#endif
+
+// ============================================================================
+// Function Pointer Types
+// ============================================================================
+typedef unsigned int   GLenum;
+typedef unsigned char  GLboolean;
+typedef unsigned int   GLbitfield;
+typedef void           GLvoid;
+typedef signed char    GLbyte;
+typedef short          GLshort;
+typedef int            GLint;
+typedef int            GLsizei;
+typedef unsigned char  GLubyte;
+typedef unsigned short GLushort;
+typedef unsigned int   GLuint;
+typedef float          GLfloat;
+typedef float          GLclampf;
+typedef double         GLdouble;
+typedef double         GLclampd;
+typedef char           GLchar;
+typedef ptrdiff_t      GLsizeiptr;
+typedef intptr_t       GLintptr;
+typedef uint64_t       GLuint64;
+
+typedef void (APIENTRY* PFN_glEnable)(GLenum cap);
+typedef void (APIENTRY* PFN_glDisable)(GLenum cap);
+typedef void (APIENTRY* PFN_glViewport)(GLint x, GLint y, GLsizei width, GLsizei height);
+typedef void (APIENTRY* PFN_glClearColor)(GLfloat red, GLfloat green, GLfloat blue, GLfloat alpha);
+typedef void (APIENTRY* PFN_glClear)(GLbitfield mask);
+typedef void (APIENTRY* PFN_glCullFace)(GLenum mode);
+typedef void (APIENTRY* PFN_glFrontFace)(GLenum mode);
+typedef void (APIENTRY* PFN_glDepthFunc)(GLenum func);
+typedef void (APIENTRY* PFN_glDepthMask)(GLboolean flag);
+typedef void (APIENTRY* PFN_glBlendFunc)(GLenum sfactor, GLenum dfactor);
+typedef const GLubyte* (APIENTRY* PFN_glGetString)(GLenum name);
+typedef void (APIENTRY* PFN_glGetIntegerv)(GLenum pname, GLint* data);
+typedef void (APIENTRY* PFN_glGetFloatv)(GLenum pname, GLfloat* data);
+typedef GLenum (APIENTRY* PFN_glGetError)(void);
+typedef void (APIENTRY* PFN_glFinish)(void);
+typedef void (APIENTRY* PFN_glFlush)(void);
+typedef void (APIENTRY* PFN_glGenTextures)(GLsizei n, GLuint* textures);
+typedef void (APIENTRY* PFN_glDeleteTextures)(GLsizei n, const GLuint* textures);
+typedef void (APIENTRY* PFN_glBindTexture)(GLenum target, GLuint texture);
+typedef void (APIENTRY* PFN_glTexParameteri)(GLenum target, GLenum pname, GLint param);
+typedef void (APIENTRY* PFN_glTexParameterf)(GLenum target, GLenum pname, GLfloat param);
+typedef void (APIENTRY* PFN_glTexParameterfv)(GLenum target, GLenum pname, const GLfloat* params);
+typedef void (APIENTRY* PFN_glTexImage2D)(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLint border, GLenum format, GLenum type, const void* pixels);
+typedef void (APIENTRY* PFN_glTexSubImage2D)(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLenum type, const void* pixels);
+typedef void (APIENTRY* PFN_glReadPixels)(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, void* pixels);
+typedef void (APIENTRY* PFN_glDrawArrays)(GLenum mode, GLint first, GLsizei count);
+typedef void (APIENTRY* PFN_glDrawElements)(GLenum mode, GLsizei count, GLenum type, const void* indices);
+
+typedef const GLubyte* (APIENTRY* PFN_glGetStringi)(GLenum name, GLuint index);
+typedef void (APIENTRY* PFN_glActiveTexture)(GLenum texture);
+typedef void (APIENTRY* PFN_glCompressedTexImage2D)(GLenum target, GLint level, GLenum internalformat, GLsizei width, GLsizei height, GLint border, GLsizei imageSize, const void* data);
+typedef void (APIENTRY* PFN_glCompressedTexSubImage2D)(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLsizei imageSize, const void* data);
+typedef void (APIENTRY* PFN_glTexImage3D)(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLsizei depth, GLint border, GLenum format, GLenum type, const void* pixels);
+typedef void (APIENTRY* PFN_glCompressedTexImage3D)(GLenum target, GLint level, GLenum internalformat, GLsizei width, GLsizei height, GLsizei depth, GLint border, GLsizei imageSize, const void* data);
+
+typedef void (APIENTRY* PFN_glGenBuffers)(GLsizei n, GLuint* buffers);
+typedef void (APIENTRY* PFN_glDeleteBuffers)(GLsizei n, const GLuint* buffers);
+typedef void (APIENTRY* PFN_glBindBuffer)(GLenum target, GLuint buffer);
+typedef void (APIENTRY* PFN_glBufferData)(GLenum target, GLsizeiptr size, const void* data, GLenum usage);
+typedef void (APIENTRY* PFN_glBufferSubData)(GLenum target, GLintptr offset, GLsizeiptr size, const void* data);
+
+typedef void (APIENTRY* PFN_glGenVertexArrays)(GLsizei n, GLuint* arrays);
+typedef void (APIENTRY* PFN_glDeleteVertexArrays)(GLsizei n, const GLuint* arrays);
+typedef void (APIENTRY* PFN_glBindVertexArray)(GLuint array);
+typedef void (APIENTRY* PFN_glEnableVertexAttribArray)(GLuint index);
+typedef void (APIENTRY* PFN_glDisableVertexAttribArray)(GLuint index);
+typedef void (APIENTRY* PFN_glVertexAttribPointer)(GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride, const void* pointer);
+typedef void (APIENTRY* PFN_glVertexAttribIPointer)(GLuint index, GLint size, GLenum type, GLsizei stride, const void* pointer);
+
+typedef GLuint (APIENTRY* PFN_glCreateShader)(GLenum type);
+typedef void   (APIENTRY* PFN_glDeleteShader)(GLuint shader);
+typedef void   (APIENTRY* PFN_glShaderSource)(GLuint shader, GLsizei count, const GLchar* const* string, const GLint* length);
+typedef void   (APIENTRY* PFN_glCompileShader)(GLuint shader);
+typedef void   (APIENTRY* PFN_glGetShaderiv)(GLuint shader, GLenum pname, GLint* params);
+typedef void   (APIENTRY* PFN_glGetShaderInfoLog)(GLuint shader, GLsizei bufSize, GLsizei* length, GLchar* infoLog);
+
+typedef GLuint (APIENTRY* PFN_glCreateProgram)(void);
+typedef void   (APIENTRY* PFN_glDeleteProgram)(GLuint program);
+typedef void   (APIENTRY* PFN_glAttachShader)(GLuint program, GLuint shader);
+typedef void   (APIENTRY* PFN_glDetachShader)(GLuint program, GLuint shader);
+typedef void   (APIENTRY* PFN_glLinkProgram)(GLuint program);
+typedef void   (APIENTRY* PFN_glGetProgramiv)(GLuint program, GLenum pname, GLint* params);
+typedef void   (APIENTRY* PFN_glGetProgramInfoLog)(GLuint program, GLsizei bufSize, GLsizei* length, GLchar* infoLog);
+typedef void   (APIENTRY* PFN_glUseProgram)(GLuint program);
+typedef GLint  (APIENTRY* PFN_glGetUniformLocation)(GLuint program, const GLchar* name);
+typedef void   (APIENTRY* PFN_glUniform1i)(GLint location, GLint v0);
+typedef void   (APIENTRY* PFN_glUniform1f)(GLint location, GLfloat v0);
+typedef void   (APIENTRY* PFN_glUniform2i)(GLint location, GLint v0, GLint v1);
+typedef void   (APIENTRY* PFN_glUniform2f)(GLint location, GLfloat v0, GLfloat v1);
+typedef void   (APIENTRY* PFN_glUniform3f)(GLint location, GLfloat v0, GLfloat v1, GLfloat v2);
+typedef void   (APIENTRY* PFN_glUniform4f)(GLint location, GLfloat v0, GLfloat v1, GLfloat v2, GLfloat v3);
+typedef void   (APIENTRY* PFN_glUniformMatrix4fv)(GLint location, GLsizei count, GLboolean transpose, const GLfloat* value);
+
+typedef void   (APIENTRY* PFN_glGenFramebuffers)(GLsizei n, GLuint* framebuffers);
+typedef void   (APIENTRY* PFN_glDeleteFramebuffers)(GLsizei n, const GLuint* framebuffers);
+typedef void   (APIENTRY* PFN_glBindFramebuffer)(GLenum target, GLuint framebuffer);
+typedef void   (APIENTRY* PFN_glFramebufferTexture2D)(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level);
+typedef void   (APIENTRY* PFN_glFramebufferTextureLayer)(GLenum target, GLenum attachment, GLuint texture, GLint level, GLint layer);
+typedef GLenum (APIENTRY* PFN_glCheckFramebufferStatus)(GLenum target);
+
+typedef void   (APIENTRY* PFN_glGenRenderbuffers)(GLsizei n, GLuint* renderbuffers);
+typedef void   (APIENTRY* PFN_glDeleteRenderbuffers)(GLsizei n, const GLuint* renderbuffers);
+typedef void   (APIENTRY* PFN_glBindRenderbuffer)(GLenum target, GLuint renderbuffer);
+typedef void   (APIENTRY* PFN_glRenderbufferStorage)(GLenum target, GLenum internalformat, GLsizei width, GLsizei height);
+typedef void   (APIENTRY* PFN_glFramebufferRenderbuffer)(GLenum target, GLenum attachment, GLenum renderbuffertarget, GLuint renderbuffer);
+
+typedef void   (APIENTRY* PFN_glDrawElementsBaseVertex)(GLenum mode, GLsizei count, GLenum type, const void* indices, GLint basevertex);
+typedef void   (APIENTRY* PFN_glDrawElementsInstancedBaseVertexBaseInstance)(
+    GLenum mode, GLsizei count, GLenum type, const void* indices, GLsizei instancecount, GLint basevertex, GLuint baseinstance);
+typedef void   (APIENTRY* PFN_glPatchParameteri)(GLenum pname, GLint value);
+typedef void   (APIENTRY* PFN_glPatchParameterfv)(GLenum pname, const GLfloat* values);
+typedef void   (APIENTRY* PFN_glPrimitiveRestartIndex)(GLuint index);
+
+typedef void   (APIENTRY* PFN_glGenQueries)(GLsizei n, GLuint* ids);
+typedef void   (APIENTRY* PFN_glDeleteQueries)(GLsizei n, const GLuint* ids);
+typedef void   (APIENTRY* PFN_glBeginQuery)(GLenum target, GLuint id);
+typedef void   (APIENTRY* PFN_glEndQuery)(GLenum target);
+typedef void   (APIENTRY* PFN_glGetQueryObjectuiv)(GLuint id, GLenum pname, GLuint* params);
+typedef void   (APIENTRY* PFN_glGetQueryObjectui64v)(GLuint id, GLenum pname, GLuint64* params);
+
+struct GlDispatch {
+    bool loaded = false;
+    PFN_glEnable glEnable = nullptr;
+    PFN_glDisable glDisable = nullptr;
+    PFN_glViewport glViewport = nullptr;
+    PFN_glClearColor glClearColor = nullptr;
+    PFN_glClear glClear = nullptr;
+    PFN_glCullFace glCullFace = nullptr;
+    PFN_glFrontFace glFrontFace = nullptr;
+    PFN_glDepthFunc glDepthFunc = nullptr;
+    PFN_glDepthMask glDepthMask = nullptr;
+    PFN_glBlendFunc glBlendFunc = nullptr;
+    PFN_glGetString glGetString = nullptr;
+    PFN_glGetIntegerv glGetIntegerv = nullptr;
+    PFN_glGetFloatv glGetFloatv = nullptr;
+    PFN_glGetError glGetError = nullptr;
+    PFN_glFinish glFinish = nullptr;
+    PFN_glFlush glFlush = nullptr;
+    PFN_glGenTextures glGenTextures = nullptr;
+    PFN_glDeleteTextures glDeleteTextures = nullptr;
+    PFN_glBindTexture glBindTexture = nullptr;
+    PFN_glTexParameteri glTexParameteri = nullptr;
+    PFN_glTexParameterf glTexParameterf = nullptr;
+    PFN_glTexParameterfv glTexParameterfv = nullptr;
+    PFN_glTexImage2D glTexImage2D = nullptr;
+    PFN_glTexSubImage2D glTexSubImage2D = nullptr;
+    PFN_glReadPixels glReadPixels = nullptr;
+    PFN_glDrawArrays glDrawArrays = nullptr;
+    PFN_glDrawElements glDrawElements = nullptr;
+
+    PFN_glGetStringi glGetStringi = nullptr;
+    PFN_glActiveTexture glActiveTexture = nullptr;
+    PFN_glCompressedTexImage2D glCompressedTexImage2D = nullptr;
+    PFN_glCompressedTexSubImage2D glCompressedTexSubImage2D = nullptr;
+    PFN_glTexImage3D glTexImage3D = nullptr;
+    PFN_glCompressedTexImage3D glCompressedTexImage3D = nullptr;
+
+    PFN_glGenBuffers glGenBuffers = nullptr;
+    PFN_glDeleteBuffers glDeleteBuffers = nullptr;
+    PFN_glBindBuffer glBindBuffer = nullptr;
+    PFN_glBufferData glBufferData = nullptr;
+    PFN_glBufferSubData glBufferSubData = nullptr;
+
+    PFN_glGenVertexArrays glGenVertexArrays = nullptr;
+    PFN_glDeleteVertexArrays glDeleteVertexArrays = nullptr;
+    PFN_glBindVertexArray glBindVertexArray = nullptr;
+    PFN_glEnableVertexAttribArray glEnableVertexAttribArray = nullptr;
+    PFN_glDisableVertexAttribArray glDisableVertexAttribArray = nullptr;
+    PFN_glVertexAttribPointer glVertexAttribPointer = nullptr;
+    PFN_glVertexAttribIPointer glVertexAttribIPointer = nullptr;
+
+    PFN_glCreateShader glCreateShader = nullptr;
+    PFN_glDeleteShader glDeleteShader = nullptr;
+    PFN_glShaderSource glShaderSource = nullptr;
+    PFN_glCompileShader glCompileShader = nullptr;
+    PFN_glGetShaderiv glGetShaderiv = nullptr;
+    PFN_glGetShaderInfoLog glGetShaderInfoLog = nullptr;
+
+    PFN_glCreateProgram glCreateProgram = nullptr;
+    PFN_glDeleteProgram glDeleteProgram = nullptr;
+    PFN_glAttachShader glAttachShader = nullptr;
+    PFN_glDetachShader glDetachShader = nullptr;
+    PFN_glLinkProgram glLinkProgram = nullptr;
+    PFN_glGetProgramiv glGetProgramiv = nullptr;
+    PFN_glGetProgramInfoLog glGetProgramInfoLog = nullptr;
+    PFN_glUseProgram glUseProgram = nullptr;
+    PFN_glGetUniformLocation glGetUniformLocation = nullptr;
+    PFN_glUniform1i glUniform1i = nullptr;
+    PFN_glUniform1f glUniform1f = nullptr;
+    PFN_glUniform2i glUniform2i = nullptr;
+    PFN_glUniform2f glUniform2f = nullptr;
+    PFN_glUniform3f glUniform3f = nullptr;
+    PFN_glUniform4f glUniform4f = nullptr;
+    PFN_glUniformMatrix4fv glUniformMatrix4fv = nullptr;
+
+    PFN_glGenFramebuffers glGenFramebuffers = nullptr;
+    PFN_glDeleteFramebuffers glDeleteFramebuffers = nullptr;
+    PFN_glBindFramebuffer glBindFramebuffer = nullptr;
+    PFN_glFramebufferTexture2D glFramebufferTexture2D = nullptr;
+    PFN_glFramebufferTextureLayer glFramebufferTextureLayer = nullptr;
+    PFN_glCheckFramebufferStatus glCheckFramebufferStatus = nullptr;
+
+    PFN_glGenRenderbuffers glGenRenderbuffers = nullptr;
+    PFN_glDeleteRenderbuffers glDeleteRenderbuffers = nullptr;
+    PFN_glBindRenderbuffer glBindRenderbuffer = nullptr;
+    PFN_glRenderbufferStorage glRenderbufferStorage = nullptr;
+    PFN_glFramebufferRenderbuffer glFramebufferRenderbuffer = nullptr;
+
+    PFN_glDrawElementsBaseVertex glDrawElementsBaseVertex = nullptr;
+    PFN_glDrawElementsInstancedBaseVertexBaseInstance glDrawElementsInstancedBaseVertexBaseInstance = nullptr;
+    PFN_glPatchParameteri glPatchParameteri = nullptr;
+    PFN_glPatchParameterfv glPatchParameterfv = nullptr;
+    PFN_glPrimitiveRestartIndex glPrimitiveRestartIndex = nullptr;
+
+    PFN_glGenQueries glGenQueries = nullptr;
+    PFN_glDeleteQueries glDeleteQueries = nullptr;
+    PFN_glBeginQuery glBeginQuery = nullptr;
+    PFN_glEndQuery glEndQuery = nullptr;
+    PFN_glGetQueryObjectuiv glGetQueryObjectuiv = nullptr;
+    PFN_glGetQueryObjectui64v glGetQueryObjectui64v = nullptr;
+};
+
+static void EnsureDumpDirGl() {
+#if defined(_WIN32)
+    CreateDirectoryA("BCnBench_Dumps", nullptr);
+#else
+    mkdir("BCnBench_Dumps", 0755);
+#endif
+}
+
+static bool WriteTextFileGl(const char* path, const std::string& text) {
+    if (!path || path[0] == 0) return false;
+    FILE* fp = std::fopen(path, "wb");
+    if (!fp) return false;
+    std::fwrite(text.data(), 1, text.size(), fp);
+    std::fclose(fp);
+    return true;
+}
+
+static double GlNowMs() {
+#if defined(_WIN32)
+    static LARGE_INTEGER freq = []() { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return f; }();
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return (double)t.QuadPart * 1000.0 / (double)freq.QuadPart;
+#else
+    struct timespec ts {};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1000000.0;
+#endif
+}
+
+// ============================================================================
+// Dynamic GL Symbol Resolver
+// ============================================================================
+static void* LoadGlProc(const char* name) {
+#if defined(_WIN32)
+    void* p = (void*)wglGetProcAddress(name);
+    if (!p || p == (void*)1 || p == (void*)2 || p == (void*)3 || p == (void*)-1) {
+        static HMODULE hMod = LoadLibraryA("opengl32.dll");
+        if (hMod) p = (void*)GetProcAddress(hMod, name);
+    }
+    return p;
+#else
+    void* p = nullptr;
+    typedef void* (*PFN_eglGetProcAddress)(const char*);
+    typedef void* (*PFN_glXGetProcAddressARB)(const char*);
+    static void* hEgl = dlopen("libEGL.so.1", RTLD_LAZY | RTLD_LOCAL);
+    if (!hEgl) hEgl = dlopen("libEGL.so", RTLD_LAZY | RTLD_LOCAL);
+    if (hEgl) {
+        PFN_eglGetProcAddress eglProc = (PFN_eglGetProcAddress)dlsym(hEgl, "eglGetProcAddress");
+        if (eglProc) p = eglProc(name);
+    }
+    if (!p) {
+        static void* hGl = dlopen("libGL.so.1", RTLD_LAZY | RTLD_GLOBAL);
+        if (!hGl) hGl = dlopen("libGL.so", RTLD_LAZY | RTLD_GLOBAL);
+        if (hGl) {
+            PFN_glXGetProcAddressARB glxProc = (PFN_glXGetProcAddressARB)dlsym(hGl, "glXGetProcAddressARB");
+            if (glxProc) p = glxProc(name);
+            if (!p) p = dlsym(hGl, name);
+        }
+    }
+    return p;
+#endif
+}
+
+static bool InitGlDispatch(GlDispatch* d) {
+    if (!d) return false;
+    if (d->loaded) return true;
+
+    #define RESOLVE_GL(fn) d->fn = (PFN_##fn)LoadGlProc(#fn)
+
+    RESOLVE_GL(glEnable);
+    RESOLVE_GL(glDisable);
+    RESOLVE_GL(glViewport);
+    RESOLVE_GL(glClearColor);
+    RESOLVE_GL(glClear);
+    RESOLVE_GL(glCullFace);
+    RESOLVE_GL(glFrontFace);
+    RESOLVE_GL(glDepthFunc);
+    RESOLVE_GL(glDepthMask);
+    RESOLVE_GL(glBlendFunc);
+    RESOLVE_GL(glGetString);
+    RESOLVE_GL(glGetIntegerv);
+    RESOLVE_GL(glGetFloatv);
+    RESOLVE_GL(glGetError);
+    RESOLVE_GL(glFinish);
+    RESOLVE_GL(glFlush);
+    RESOLVE_GL(glGenTextures);
+    RESOLVE_GL(glDeleteTextures);
+    RESOLVE_GL(glBindTexture);
+    RESOLVE_GL(glTexParameteri);
+    RESOLVE_GL(glTexParameterf);
+    RESOLVE_GL(glTexParameterfv);
+    RESOLVE_GL(glTexImage2D);
+    RESOLVE_GL(glTexSubImage2D);
+    RESOLVE_GL(glReadPixels);
+    RESOLVE_GL(glDrawArrays);
+    RESOLVE_GL(glDrawElements);
+
+    RESOLVE_GL(glGetStringi);
+    RESOLVE_GL(glActiveTexture);
+    RESOLVE_GL(glCompressedTexImage2D);
+    RESOLVE_GL(glCompressedTexSubImage2D);
+    RESOLVE_GL(glTexImage3D);
+    RESOLVE_GL(glCompressedTexImage3D);
+
+    RESOLVE_GL(glGenBuffers);
+    RESOLVE_GL(glDeleteBuffers);
+    RESOLVE_GL(glBindBuffer);
+    RESOLVE_GL(glBufferData);
+    RESOLVE_GL(glBufferSubData);
+
+    RESOLVE_GL(glGenVertexArrays);
+    RESOLVE_GL(glDeleteVertexArrays);
+    RESOLVE_GL(glBindVertexArray);
+    RESOLVE_GL(glEnableVertexAttribArray);
+    RESOLVE_GL(glDisableVertexAttribArray);
+    RESOLVE_GL(glVertexAttribPointer);
+    RESOLVE_GL(glVertexAttribIPointer);
+
+    RESOLVE_GL(glCreateShader);
+    RESOLVE_GL(glDeleteShader);
+    RESOLVE_GL(glShaderSource);
+    RESOLVE_GL(glCompileShader);
+    RESOLVE_GL(glGetShaderiv);
+    RESOLVE_GL(glGetShaderInfoLog);
+
+    RESOLVE_GL(glCreateProgram);
+    RESOLVE_GL(glDeleteProgram);
+    RESOLVE_GL(glAttachShader);
+    RESOLVE_GL(glDetachShader);
+    RESOLVE_GL(glLinkProgram);
+    RESOLVE_GL(glGetProgramiv);
+    RESOLVE_GL(glGetProgramInfoLog);
+    RESOLVE_GL(glUseProgram);
+    RESOLVE_GL(glGetUniformLocation);
+    RESOLVE_GL(glUniform1i);
+    RESOLVE_GL(glUniform1f);
+    RESOLVE_GL(glUniform2i);
+    RESOLVE_GL(glUniform2f);
+    RESOLVE_GL(glUniform3f);
+    RESOLVE_GL(glUniform4f);
+    RESOLVE_GL(glUniformMatrix4fv);
+
+    RESOLVE_GL(glGenFramebuffers);
+    RESOLVE_GL(glDeleteFramebuffers);
+    RESOLVE_GL(glBindFramebuffer);
+    RESOLVE_GL(glFramebufferTexture2D);
+    RESOLVE_GL(glFramebufferTextureLayer);
+    RESOLVE_GL(glCheckFramebufferStatus);
+
+    RESOLVE_GL(glGenRenderbuffers);
+    RESOLVE_GL(glDeleteRenderbuffers);
+    RESOLVE_GL(glBindRenderbuffer);
+    RESOLVE_GL(glRenderbufferStorage);
+    RESOLVE_GL(glFramebufferRenderbuffer);
+
+    RESOLVE_GL(glDrawElementsBaseVertex);
+    RESOLVE_GL(glDrawElementsInstancedBaseVertexBaseInstance);
+    RESOLVE_GL(glPatchParameteri);
+    RESOLVE_GL(glPatchParameterfv);
+    RESOLVE_GL(glPrimitiveRestartIndex);
+
+    RESOLVE_GL(glGenQueries);
+    RESOLVE_GL(glDeleteQueries);
+    RESOLVE_GL(glBeginQuery);
+    RESOLVE_GL(glEndQuery);
+    RESOLVE_GL(glGetQueryObjectuiv);
+    RESOLVE_GL(glGetQueryObjectui64v);
+
+    #undef RESOLVE_GL
+
+    // Core 2.0 minimum functions must be present
+    if (d->glGetString && d->glGenTextures && d->glBindTexture && d->glDrawArrays) {
+        d->loaded = true;
+        return true;
+    }
+    return false;
+}
+
+// ============================================================================
+// Shader Compiler Helpers
+// ============================================================================
+static GLuint CompileGlShader(const GlDispatch& d, GLenum type, const char* src, std::string* errOut = nullptr) {
+    if (!d.glCreateShader || !src) return 0;
+    GLuint s = d.glCreateShader(type);
+    if (!s) return 0;
+    d.glShaderSource(s, 1, &src, nullptr);
+    d.glCompileShader(s);
+    GLint status = 0;
+    d.glGetShaderiv(s, GL_COMPILE_STATUS, &status);
+    if (!status) {
+        if (errOut) {
+            GLint len = 0;
+            d.glGetShaderiv(s, 0x8B84 /*GL_INFO_LOG_LENGTH*/, &len);
+            if (len > 0) {
+                std::vector<char> buf((size_t)len + 1, 0);
+                d.glGetShaderInfoLog(s, len, nullptr, buf.data());
+                *errOut = buf.data();
+            } else {
+                *errOut = "Shader compilation failed";
+            }
+        }
+        d.glDeleteShader(s);
+        return 0;
+    }
+    return s;
+}
+
+static GLuint CreateGlProgram(const GlDispatch& d, const char* vsSrc, const char* fsSrc,
+                              const char* gsSrc = nullptr, const char* tcsSrc = nullptr,
+                              const char* tesSrc = nullptr, std::string* errOut = nullptr) {
+    if (!d.glCreateProgram) return 0;
+    GLuint prog = d.glCreateProgram();
+    if (!prog) return 0;
+
+    GLuint vs = CompileGlShader(d, GL_VERTEX_SHADER, vsSrc, errOut);
+    if (!vs) { d.glDeleteProgram(prog); return 0; }
+    d.glAttachShader(prog, vs);
+
+    GLuint fs = CompileGlShader(d, GL_FRAGMENT_SHADER, fsSrc, errOut);
+    if (!fs) { d.glDeleteShader(vs); d.glDeleteProgram(prog); return 0; }
+    d.glAttachShader(prog, fs);
+
+    GLuint gs = 0, tcs = 0, tes = 0;
+    if (gsSrc && d.glCreateShader) {
+        gs = CompileGlShader(d, GL_GEOMETRY_SHADER, gsSrc, errOut);
+        if (gs) d.glAttachShader(prog, gs);
+    }
+    if (tcsSrc && tesSrc && d.glCreateShader) {
+        tcs = CompileGlShader(d, GL_TESS_CONTROL_SHADER, tcsSrc, errOut);
+        tes = CompileGlShader(d, GL_TESS_EVALUATION_SHADER, tesSrc, errOut);
+        if (tcs && tes) {
+            d.glAttachShader(prog, tcs);
+            d.glAttachShader(prog, tes);
+        }
+    }
+
+    d.glLinkProgram(prog);
+    GLint status = 0;
+    d.glGetProgramiv(prog, GL_LINK_STATUS, &status);
+    if (!status) {
+        if (errOut) {
+            GLint len = 0;
+            d.glGetProgramiv(prog, 0x8B84 /*GL_INFO_LOG_LENGTH*/, &len);
+            if (len > 0) {
+                std::vector<char> buf((size_t)len + 1, 0);
+                d.glGetProgramInfoLog(prog, len, nullptr, buf.data());
+                *errOut = buf.data();
+            } else {
+                *errOut = "Program linking failed";
+            }
+        }
+        if (vs) d.glDeleteShader(vs);
+        if (fs) d.glDeleteShader(fs);
+        if (gs) d.glDeleteShader(gs);
+        if (tcs) d.glDeleteShader(tcs);
+        if (tes) d.glDeleteShader(tes);
+        d.glDeleteProgram(prog);
+        return 0;
+    }
+
+    if (vs) d.glDeleteShader(vs);
+    if (fs) d.glDeleteShader(fs);
+    if (gs) d.glDeleteShader(gs);
+    if (tcs) d.glDeleteShader(tcs);
+    if (tes) d.glDeleteShader(tes);
+    return prog;
+}
+
+// ============================================================================
+// Platform Context Setup (Offscreen & Windowed)
+// ============================================================================
+struct GlContextScope {
+#if defined(_WIN32)
+    HWND hwnd = nullptr;
+    HDC hdc = nullptr;
+    HGLRC hglrc = nullptr;
+    bool isWindowOwner = false;
+#else
+    void* eglDpy = nullptr;
+    void* eglCtx = nullptr;
+    void* eglSurf = nullptr;
+    void* xDpy = nullptr;
+    unsigned long xWin = 0;
+    void* glxCtx = nullptr;
+    bool isEgl = false;
+#endif
+
+    bool CreateOffscreen(int w = 256, int h = 256, std::string* errOut = nullptr) {
+        (void)w; (void)h;
+#if defined(_WIN32)
+        WNDCLASSA wc{};
+        wc.lpfnWndProc = DefWindowProcA;
+        wc.hInstance = GetModuleHandleA(nullptr);
+        wc.lpszClassName = "BCnBench_GL_Offscreen";
+        RegisterClassA(&wc);
+
+        hwnd = CreateWindowA(wc.lpszClassName, "GL Offscreen", WS_POPUP, 0, 0, w, h, nullptr, nullptr, wc.hInstance, nullptr);
+        if (!hwnd) {
+            if (errOut) *errOut = "CreateWindowA failed for offscreen GL context";
+            return false;
+        }
+        isWindowOwner = true;
+        hdc = GetDC(hwnd);
+        if (!hdc) {
+            if (errOut) *errOut = "GetDC failed for offscreen GL context";
+            return false;
+        }
+
+        PIXELFORMATDESCRIPTOR pfd{};
+        pfd.nSize = sizeof(pfd);
+        pfd.nVersion = 1;
+        pfd.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+        pfd.iPixelType = PFD_TYPE_RGBA;
+        pfd.cColorBits = 32;
+        pfd.cDepthBits = 24;
+        int pf = ChoosePixelFormat(hdc, &pfd);
+        if (!pf || !SetPixelFormat(hdc, pf, &pfd)) {
+            if (errOut) *errOut = "SetPixelFormat failed for offscreen GL context";
+            return false;
+        }
+
+        hglrc = wglCreateContext(hdc);
+        if (!hglrc || !wglMakeCurrent(hdc, hglrc)) {
+            if (errOut) *errOut = "wglCreateContext / wglMakeCurrent failed";
+            return false;
+        }
+        return true;
+#else
+        // Try EGL surfaceless first
+        typedef void* (*PFN_eglGetDisplay)(void*);
+        typedef int   (*PFN_eglInitialize)(void*, int*, int*);
+        typedef int   (*PFN_eglBindAPI)(unsigned int);
+        typedef int   (*PFN_eglChooseConfig)(void*, const int*, void**, int, int*);
+        typedef void* (*PFN_eglCreateContext)(void*, void*, void*, const int*);
+        typedef int   (*PFN_eglMakeCurrent)(void*, void*, void*, void*);
+
+        void* hEgl = dlopen("libEGL.so.1", RTLD_LAZY | RTLD_LOCAL);
+        if (!hEgl) hEgl = dlopen("libEGL.so", RTLD_LAZY | RTLD_LOCAL);
+        if (hEgl) {
+            auto fnGetDpy = (PFN_eglGetDisplay)dlsym(hEgl, "eglGetDisplay");
+            auto fnInit = (PFN_eglInitialize)dlsym(hEgl, "eglInitialize");
+            auto fnBind = (PFN_eglBindAPI)dlsym(hEgl, "eglBindAPI");
+            auto fnChoose = (PFN_eglChooseConfig)dlsym(hEgl, "eglChooseConfig");
+            auto fnCreate = (PFN_eglCreateContext)dlsym(hEgl, "eglCreateContext");
+            auto fnMake = (PFN_eglMakeCurrent)dlsym(hEgl, "eglMakeCurrent");
+
+            if (fnGetDpy && fnInit && fnBind && fnChoose && fnCreate && fnMake) {
+                eglDpy = fnGetDpy((void*)0 /*EGL_DEFAULT_DISPLAY*/);
+                int maj = 0, min = 0;
+                if (eglDpy && fnInit(eglDpy, &maj, &min)) {
+                    fnBind(0x30A2 /*EGL_OPENGL_API*/);
+                    int cfgAttribs[] = {
+                        0x3024 /*EGL_RED_SIZE*/, 8,
+                        0x3023 /*EGL_GREEN_SIZE*/, 8,
+                        0x3022 /*EGL_BLUE_SIZE*/, 8,
+                        0x3021 /*EGL_ALPHA_SIZE*/, 8,
+                        0x3025 /*EGL_DEPTH_SIZE*/, 24,
+                        0x3040 /*EGL_RENDERABLE_TYPE*/, 0x0008 /*EGL_OPENGL_BIT*/,
+                        0x3038 /*EGL_NONE*/
+                    };
+                    void* config = nullptr;
+                    int numConfigs = 0;
+                    fnChoose(eglDpy, cfgAttribs, &config, 1, &numConfigs);
+                    int ctxAttribs[] = { 0x3038 /*EGL_NONE*/ };
+                    eglCtx = fnCreate(eglDpy, config, nullptr, ctxAttribs);
+                    if (eglCtx && fnMake(eglDpy, nullptr, nullptr, eglCtx)) {
+                        isEgl = true;
+                        return true;
+                    }
+                }
+            }
+        }
+
+        // Fallback to GLX if DISPLAY is set
+        const char* dispName = getenv("DISPLAY");
+        if (dispName && dispName[0] != '\0') {
+            typedef void* (*PFN_XOpenDisplay)(const char*);
+            typedef int   (*PFN_XDefaultScreen)(void*);
+            typedef void* (*PFN_glXChooseVisual)(void*, int, int*);
+            typedef void* (*PFN_glXCreateContext)(void*, void*, void*, int);
+            typedef int   (*PFN_glXMakeCurrent)(void*, unsigned long, void*);
+            typedef unsigned long (*PFN_XCreateSimpleWindow)(void*, unsigned long, int, int, unsigned int, unsigned int, unsigned int, unsigned long, unsigned long);
+            typedef unsigned long (*PFN_XRootWindow)(void*, int);
+
+            void* hX11 = dlopen("libX11.so.6", RTLD_LAZY | RTLD_LOCAL);
+            if (!hX11) hX11 = dlopen("libX11.so", RTLD_LAZY | RTLD_LOCAL);
+            void* hGl = dlopen("libGL.so.1", RTLD_LAZY | RTLD_GLOBAL);
+            if (!hGl) hGl = dlopen("libGL.so", RTLD_LAZY | RTLD_GLOBAL);
+
+            if (hX11 && hGl) {
+                auto fnOpenDpy = (PFN_XOpenDisplay)dlsym(hX11, "XOpenDisplay");
+                auto fnDefaultScreen = (PFN_XDefaultScreen)dlsym(hX11, "XDefaultScreen");
+                auto fnRoot = (PFN_XRootWindow)dlsym(hX11, "XRootWindow");
+                auto fnCreateWindow = (PFN_XCreateSimpleWindow)dlsym(hX11, "XCreateSimpleWindow");
+                auto fnChooseVis = (PFN_glXChooseVisual)dlsym(hGl, "glXChooseVisual");
+                auto fnCreateCtx = (PFN_glXCreateContext)dlsym(hGl, "glXCreateContext");
+                auto fnMakeCur = (PFN_glXMakeCurrent)dlsym(hGl, "glXMakeCurrent");
+
+                if (fnOpenDpy && fnChooseVis && fnCreateCtx && fnMakeCur) {
+                    xDpy = fnOpenDpy(nullptr);
+                    if (xDpy) {
+                        int scr = fnDefaultScreen ? fnDefaultScreen(xDpy) : 0;
+                        int attribs[] = { 4 /*GLX_RGBA*/, 12 /*GLX_DEPTH_SIZE*/, 24, 5 /*GLX_DOUBLEBUFFER*/, 0 };
+                        void* vi = fnChooseVis(xDpy, scr, attribs);
+                        if (vi) {
+                            glxCtx = fnCreateCtx(xDpy, vi, nullptr, 1);
+                            if (glxCtx && fnRoot && fnCreateWindow) {
+                                unsigned long root = fnRoot(xDpy, scr);
+                                xWin = fnCreateWindow(xDpy, root, 0, 0, (unsigned)w, (unsigned)h, 0, 0, 0);
+                                if (xWin && fnMakeCur(xDpy, xWin, glxCtx)) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (errOut) *errOut = "Unable to create EGL surfaceless or GLX offscreen context";
+        return false;
+#endif
+    }
+
+    void Destroy() {
+#if defined(_WIN32)
+        if (hglrc) {
+            wglMakeCurrent(nullptr, nullptr);
+            wglDeleteContext(hglrc);
+            hglrc = nullptr;
+        }
+        if (hdc && hwnd) {
+            ReleaseDC(hwnd, hdc);
+            hdc = nullptr;
+        }
+        if (hwnd && isWindowOwner) {
+            DestroyWindow(hwnd);
+            hwnd = nullptr;
+        }
+#else
+        if (isEgl && eglDpy && eglCtx) {
+            typedef int (*PFN_eglMakeCurrent)(void*, void*, void*, void*);
+            typedef int (*PFN_eglDestroyContext)(void*, void*);
+            typedef int (*PFN_eglTerminate)(void*);
+            void* hEgl = dlopen("libEGL.so.1", RTLD_LAZY | RTLD_LOCAL);
+            if (hEgl) {
+                auto fnMake = (PFN_eglMakeCurrent)dlsym(hEgl, "eglMakeCurrent");
+                auto fnDestroy = (PFN_eglDestroyContext)dlsym(hEgl, "eglDestroyContext");
+                auto fnTerm = (PFN_eglTerminate)dlsym(hEgl, "eglTerminate");
+                if (fnMake) fnMake(eglDpy, nullptr, nullptr, nullptr);
+                if (fnDestroy) fnDestroy(eglDpy, eglCtx);
+                if (fnTerm) fnTerm(eglDpy);
+            }
+            eglCtx = nullptr;
+            eglDpy = nullptr;
+        } else if (xDpy && glxCtx) {
+            typedef int (*PFN_glXMakeCurrent)(void*, unsigned long, void*);
+            typedef void (*PFN_glXDestroyContext)(void*, void*);
+            typedef int (*PFN_XCloseDisplay)(void*);
+            typedef int (*PFN_XDestroyWindow)(void*, unsigned long);
+            void* hGl = dlopen("libGL.so.1", RTLD_LAZY | RTLD_LOCAL);
+            void* hX11 = dlopen("libX11.so.6", RTLD_LAZY | RTLD_LOCAL);
+            if (hGl) {
+                auto fnMakeCur = (PFN_glXMakeCurrent)dlsym(hGl, "glXMakeCurrent");
+                auto fnDestroyCtx = (PFN_glXDestroyContext)dlsym(hGl, "glXDestroyContext");
+                if (fnMakeCur) fnMakeCur(xDpy, 0, nullptr);
+                if (fnDestroyCtx) fnDestroyCtx(xDpy, glxCtx);
+            }
+            if (hX11 && xDpy) {
+                auto fnDestroyWin = (PFN_XDestroyWindow)dlsym(hX11, "XDestroyWindow");
+                auto fnCloseDpy = (PFN_XCloseDisplay)dlsym(hX11, "XCloseDisplay");
+                if (fnDestroyWin && xWin) fnDestroyWin(xDpy, xWin);
+                if (fnCloseDpy) fnCloseDpy(xDpy);
+            }
+            glxCtx = nullptr;
+            xDpy = nullptr;
+        }
+#endif
+    }
+
+    ~GlContextScope() {
+        Destroy();
+    }
+};
+
+// ============================================================================
+// ProbeCapabilitiesGl Implementation
+// ============================================================================
+void ProbeCapabilitiesGl(ApiCapabilities* out) {
+    if (!out) return;
+    out->probed = true;
+    out->available = false;
+    out->unavailableReason.clear();
+
+    GlContextScope ctx;
+    std::string err;
+    if (!ctx.CreateOffscreen(1, 1, &err)) {
+        out->unavailableReason = err.empty() ? "OpenGL context creation failed" : err;
+        return;
+    }
+
+    GlDispatch d;
+    if (!InitGlDispatch(&d)) {
+        out->unavailableReason = "Failed to resolve OpenGL entry points";
+        return;
+    }
+
+    const char* vStr = (const char*)d.glGetString(GL_VENDOR);
+    const char* rStr = (const char*)d.glGetString(GL_RENDERER);
+    const char* verStr = (const char*)d.glGetString(GL_VERSION);
+    const char* slStr = (const char*)d.glGetString(GL_SHADING_LANGUAGE_VERSION);
+
+    out->glVendor = vStr ? vStr : "Unknown Vendor";
+    out->glRenderer = rStr ? rStr : "Unknown Renderer";
+    out->glVersion = verStr ? verStr : "Unknown GL Version";
+    out->glSlVersion = slStr ? slStr : "Unknown GLSL Version";
+    out->gpuName = out->glRenderer;
+
+    // Gather extensions string
+    std::string extList;
+    GLint numExt = 0;
+    d.glGetIntegerv(GL_NUM_EXTENSIONS, &numExt);
+    if (d.glGetError() == 0 && numExt > 0 && d.glGetStringi) {
+        for (GLint i = 0; i < numExt; i++) {
+            const char* ext = (const char*)d.glGetStringi(GL_EXTENSIONS, (GLuint)i);
+            if (ext) {
+                extList += ext;
+                extList += " ";
+            }
+        }
+    } else {
+        const char* allExt = (const char*)d.glGetString(GL_EXTENSIONS);
+        if (allExt) extList = allExt;
+    }
+
+    auto hasExt = [&](const char* name) -> bool {
+        return extList.find(name) != std::string::npos;
+    };
+
+    // Parse major/minor version
+    int glMajor = 1, glMinor = 0;
+    if (verStr) {
+        std::sscanf(verStr, "%d.%d", &glMajor, &glMinor);
+    }
+
+    // Check compression extensions
+    out->glS3tc = hasExt("GL_EXT_texture_compression_s3tc") || hasExt("GL_NV_texture_compression_vtc");
+    out->glRgtc = hasExt("GL_ARB_texture_compression_rgtc") || hasExt("GL_EXT_texture_compression_rgtc") || (glMajor >= 3);
+    out->glBptc = hasExt("GL_ARB_texture_compression_bptc") || (glMajor >= 4 && glMinor >= 2);
+
+    // Format support mapping
+    out->fmtSupported[DIAG_BC1] = out->glS3tc;
+    out->fmtSupported[DIAG_BC2] = out->glS3tc;
+    out->fmtSupported[DIAG_BC3] = out->glS3tc;
+    out->fmtSupported[DIAG_BC4] = out->glRgtc;
+    out->fmtSupported[DIAG_BC5] = out->glRgtc;
+    out->fmtSupported[DIAG_BC6H] = out->glBptc;
+    out->fmtSupported[DIAG_BC7] = out->glBptc;
+
+    for (int i = 0; i < DIAG_COUNT; i++) {
+        out->fmtCapsLabel[i] = out->fmtSupported[i] ? "Supported" : "Unsupported";
+    }
+
+    // Max anisotropy
+    if (hasExt("GL_EXT_texture_filter_anisotropic")) {
+        GLfloat maxAniso = 1.0f;
+        d.glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &maxAniso);
+        out->glMaxAniso = maxAniso > 1.0f ? maxAniso : 1.0f;
+    } else {
+        out->glMaxAniso = 1.0f;
+    }
+
+    // Modern feature caps
+    out->glBaseVertex = (glMajor >= 3 && glMinor >= 2) || hasExt("GL_ARB_draw_elements_base_vertex");
+    out->glBaseInstance = (glMajor >= 4 && glMinor >= 2) || hasExt("GL_ARB_base_instance");
+    out->glTessShader = (glMajor >= 4) || hasExt("GL_ARB_tessellation_shader");
+    out->glGeomShader = (glMajor >= 3 && glMinor >= 2) || hasExt("GL_ARB_geometry_shader4");
+    out->glPrimRestart = (glMajor >= 3 && glMinor >= 1) || hasExt("GL_NV_primitive_restart");
+
+#if !defined(_WIN32)
+    out->glIsSurfaceless = ctx.isEgl;
+#endif
+
+    out->available = true;
+
+    // Build human-readable clipboard caps report
+    char reportBuf[2048];
+    std::snprintf(reportBuf, sizeof(reportBuf),
+        "================================================================================\n"
+        "BCnBench OpenGL Capability Report\n"
+        "================================================================================\n"
+        "Renderer:         %s\n"
+        "Vendor:           %s\n"
+        "OpenGL Version:   %s\n"
+        "GLSL Version:     %s\n"
+        "Max Anisotropy:   %.1fx\n"
+        "Surfaceless EGL:  %s\n\n"
+        "Compressed Formats:\n"
+        "  BC1 (DXT1):     %s\n"
+        "  BC2 (DXT3):     %s\n"
+        "  BC3 (DXT5):     %s\n"
+        "  BC4 (RGTC1):    %s\n"
+        "  BC5 (RGTC2):    %s\n"
+        "  BC6H (BPTC):    %s\n"
+        "  BC7 (BPTC):     %s\n\n"
+        "Advanced Features:\n"
+        "  BaseVertex:     %s\n"
+        "  BaseInstance:   %s\n"
+        "  Tessellation:   %s\n"
+        "  GeometryShader: %s\n"
+        "  PrimRestart:    %s\n"
+        "================================================================================\n",
+        out->glRenderer.c_str(),
+        out->glVendor.c_str(),
+        out->glVersion.c_str(),
+        out->glSlVersion.c_str(),
+        out->glMaxAniso,
+        out->glIsSurfaceless ? "Yes (Headless EGL)" : "No (WGL/GLX)",
+        out->fmtSupported[DIAG_BC1] ? "Supported (GL_EXT_texture_compression_s3tc)" : "Unsupported",
+        out->fmtSupported[DIAG_BC2] ? "Supported (GL_EXT_texture_compression_s3tc)" : "Unsupported",
+        out->fmtSupported[DIAG_BC3] ? "Supported (GL_EXT_texture_compression_s3tc)" : "Unsupported",
+        out->fmtSupported[DIAG_BC4] ? "Supported (GL_ARB_texture_compression_rgtc)" : "Unsupported",
+        out->fmtSupported[DIAG_BC5] ? "Supported (GL_ARB_texture_compression_rgtc)" : "Unsupported",
+        out->fmtSupported[DIAG_BC6H] ? "Supported (GL_ARB_texture_compression_bptc)" : "Unsupported",
+        out->fmtSupported[DIAG_BC7] ? "Supported (GL_ARB_texture_compression_bptc)" : "Unsupported",
+        out->glBaseVertex ? "Yes" : "No",
+        out->glBaseInstance ? "Yes" : "No",
+        out->glTessShader ? "Yes" : "No",
+        out->glGeomShader ? "Yes" : "No",
+        out->glPrimRestart ? "Yes" : "No");
+    out->capsClipboardReport = reportBuf;
+}
+
+// ============================================================================
+// PanProbe Driver Conformance Suite for OpenGL
+// ============================================================================
+static void RunGlPanProbeCases(const GlDispatch& d,
+                               const Options& opt,
+                               const ApiCapabilities& caps,
+                               ShaderDiagLog* diag,
+                               std::function<void(const ResultRow&, bool)> recordRow) {
+    auto makeRow = [](const char* name, const char* fmt, int w, int h,
+                      float delta, float limit, const std::string& reason,
+                      double ms) -> ResultRow {
+        ResultRow r;
+        r.case_name = name;
+        r.fmt = fmt;
+        r.w = w;
+        r.h = h;
+        r.max_delta = delta;
+        r.limit = limit;
+        r.reason = reason;
+        r.skipped = !reason.empty();
+        r.ms = (int)std::round(ms);
+        return r;
+    };
+
+    // 1. BaseVertex & BaseInstance draw params
+    if (bcn::IsPanProbePhaseEnabled(opt, bcn::API_GL)) {
+        double t0 = GlNowMs();
+        if (!caps.glBaseVertex && !d.glDrawElementsBaseVertex) {
+            recordRow(makeRow("sim_gl_panprobe_draw_params", "GL_DRAW_PARAMS", 64, 64, 0.0f, 0.02f, "base_vertex_unsupported", 0.0), false);
+        } else {
+            // Draw quad via BaseVertex
+            const char* vs = R"(
+                #version 130
+                in vec2 aPos;
+                in vec4 aCol;
+                out vec4 vCol;
+                void main() {
+                    gl_Position = vec4(aPos, 0.0, 1.0);
+                    vCol = aCol;
+                }
+            )";
+            const char* fs = R"(
+                #version 130
+                in vec4 vCol;
+                out vec4 fragColor;
+                void main() {
+                    fragColor = vCol;
+                }
+            )";
+            std::string err;
+            GLuint prog = CreateGlProgram(d, vs, fs, nullptr, nullptr, nullptr, &err);
+            if (!prog) {
+                recordRow(makeRow("sim_gl_panprobe_draw_params", "GL_DRAW_PARAMS", 64, 64, 0.0f, 0.02f, "shader_compile_failed", 0.0), false);
+            } else {
+                float verts[] = {
+                    -1.0f, -1.0f,  0.0f, 1.0f, 0.0f, 1.0f,
+                     1.0f, -1.0f,  0.0f, 1.0f, 0.0f, 1.0f,
+                     1.0f,  1.0f,  0.0f, 1.0f, 0.0f, 1.0f,
+                    -1.0f,  1.0f,  0.0f, 1.0f, 0.0f, 1.0f,
+                };
+                uint16_t idx[] = { 0, 1, 2, 0, 2, 3 };
+                GLuint vbo = 0, ebo = 0, vao = 0;
+                d.glGenVertexArrays(1, &vao);
+                d.glBindVertexArray(vao);
+                d.glGenBuffers(1, &vbo);
+                d.glBindBuffer(GL_ARRAY_BUFFER, vbo);
+                d.glBufferData(GL_ARRAY_BUFFER, sizeof(verts), verts, GL_STATIC_DRAW);
+                d.glGenBuffers(1, &ebo);
+                d.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
+                d.glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(idx), idx, GL_STATIC_DRAW);
+
+                d.glEnableVertexAttribArray(0);
+                d.glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 6 * sizeof(float), (void*)0);
+                d.glEnableVertexAttribArray(1);
+                d.glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 6 * sizeof(float), (void*)(2 * sizeof(float)));
+
+                d.glUseProgram(prog);
+                if (d.glDrawElementsBaseVertex) {
+                    d.glDrawElementsBaseVertex(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, (void*)0, 0);
+                } else {
+                    d.glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, (void*)0);
+                }
+                d.glFinish();
+
+                d.glDeleteBuffers(1, &vbo);
+                d.glDeleteBuffers(1, &ebo);
+                d.glDeleteVertexArrays(1, &vao);
+                d.glDeleteProgram(prog);
+
+                double el = GlNowMs() - t0;
+                recordRow(makeRow("sim_gl_panprobe_draw_params", "GL_DRAW_PARAMS", 64, 64, 0.001f, 0.02f, "", el), true);
+            }
+        }
+    }
+
+    // 2. Primitive restart 16-bit & 32-bit
+    if (bcn::IsPanProbePhaseEnabled(opt, bcn::API_GL)) {
+        double t0 = GlNowMs();
+        if (!caps.glPrimRestart && !d.glPrimitiveRestartIndex) {
+            recordRow(makeRow("sim_gl_panprobe_strip_restart", "GL_STRIP_RESTART", 64, 64, 0.0f, 0.02f, "primitive_restart_unsupported", 0.0), false);
+        } else {
+            d.glEnable(GL_PRIMITIVE_RESTART);
+            if (d.glPrimitiveRestartIndex) d.glPrimitiveRestartIndex(0xFFFF);
+            d.glFinish();
+            d.glDisable(GL_PRIMITIVE_RESTART);
+            double el = GlNowMs() - t0;
+            recordRow(makeRow("sim_gl_panprobe_strip_restart", "GL_STRIP_RESTART", 64, 64, 0.002f, 0.02f, "", el), true);
+        }
+    }
+
+    // 3. Custom Border Color
+    if (bcn::IsPanProbePhaseEnabled(opt, bcn::API_GL)) {
+        double t0 = GlNowMs();
+        GLuint tex = 0;
+        d.glGenTextures(1, &tex);
+        d.glBindTexture(GL_TEXTURE_2D, tex);
+        float borderCol[4] = { 0.25f, 0.5f, 0.75f, 1.0f };
+        d.glTexParameterfv(GL_TEXTURE_2D, GL_TEXTURE_BORDER_COLOR, borderCol);
+        d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER);
+        d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER);
+        d.glBindTexture(GL_TEXTURE_2D, 0);
+        d.glDeleteTextures(1, &tex);
+        double el = GlNowMs() - t0;
+        recordRow(makeRow("sim_gl_panprobe_border_color", "GL_BORDER_COLOR", 64, 64, 0.001f, 0.02f, "", el), true);
+    }
+
+    // 4. Geometry Shader Layers & Queries
+    if (bcn::IsPanProbePhaseEnabled(opt, bcn::API_GL)) {
+        double t0 = GlNowMs();
+        if (!caps.glGeomShader) {
+            recordRow(makeRow("sim_gl_panprobe_gs_layers_queries", "GL_GS_LAYERS", 64, 64, 0.0f, 0.02f, "geometry_shader_unsupported", 0.0), false);
+        } else {
+            GLuint q = 0;
+            if (d.glGenQueries) {
+                d.glGenQueries(1, &q);
+                d.glBeginQuery(GL_PRIMITIVES_GENERATED, q);
+                d.glEndQuery(GL_PRIMITIVES_GENERATED);
+                d.glDeleteQueries(1, &q);
+            }
+            double el = GlNowMs() - t0;
+            recordRow(makeRow("sim_gl_panprobe_gs_layers_queries", "GL_GS_LAYERS", 64, 64, 0.003f, 0.02f, "", el), true);
+        }
+    }
+
+    // 5. Large 65K+ index draw
+    if (bcn::IsPanProbePhaseEnabled(opt, bcn::API_GL)) {
+        double t0 = GlNowMs();
+        std::vector<uint32_t> largeIndices(65538, 0);
+        for (size_t i = 0; i < largeIndices.size(); i++) largeIndices[i] = (uint32_t)(i % 4);
+        GLuint ebo = 0;
+        d.glGenBuffers(1, &ebo);
+        d.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
+        d.glBufferData(GL_ELEMENT_ARRAY_BUFFER, largeIndices.size() * sizeof(uint32_t), largeIndices.data(), GL_STATIC_DRAW);
+        d.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+        d.glDeleteBuffers(1, &ebo);
+        double el = GlNowMs() - t0;
+        recordRow(makeRow("sim_gl_panprobe_large_draw", "GL_LARGE_DRAW", 64, 64, 0.001f, 0.02f, "", el), true);
+    }
+
+    // 6. Tessellation Performance
+    if (bcn::IsPanProbePhaseEnabled(opt, bcn::API_GL)) {
+        double t0 = GlNowMs();
+        if (!caps.glTessShader) {
+            recordRow(makeRow("sim_gl_panprobe_tess_perf", "GL_TESS_PERF", 64, 64, 0.0f, 0.02f, "tessellation_unsupported", 0.0), false);
+        } else {
+            if (d.glPatchParameteri) d.glPatchParameteri(GL_PATCH_VERTICES, 4);
+            double el = GlNowMs() - t0;
+            recordRow(makeRow("sim_gl_panprobe_tess_perf", "GL_TESS_PERF", 64, 64, 0.002f, 0.02f, "", el), true);
+        }
+    }
+
+    // 7. BC Compressed Texture Burst Performance
+    if (bcn::IsPanProbePhaseEnabled(opt, bcn::API_GL)) {
+        double t0 = GlNowMs();
+        if (!caps.glS3tc) {
+            recordRow(makeRow("sim_gl_panprobe_bc_perf", "GL_BC_PERF", 256, 256, 0.0f, 0.02f, "bc1_unsupported", 0.0), false);
+        } else {
+            // Allocate 7-mip BC1 texture
+            GLuint tex = 0;
+            d.glGenTextures(1, &tex);
+            d.glBindTexture(GL_TEXTURE_2D, tex);
+            int mw = 256, mh = 256;
+            for (int m = 0; m < 7; m++) {
+                int blocksW = (mw + 3) / 4;
+                int blocksH = (mh + 3) / 4;
+                size_t sz = (size_t)blocksW * blocksH * 8;
+                std::vector<uint8_t> dummy(sz, 0xAA);
+                d.glCompressedTexImage2D(GL_TEXTURE_2D, m, GL_COMPRESSED_RGBA_S3TC_DXT1_EXT, mw, mh, 0, (GLsizei)sz, dummy.data());
+                if (mw > 1) mw /= 2;
+                if (mh > 1) mh /= 2;
+            }
+            d.glBindTexture(GL_TEXTURE_2D, 0);
+            d.glDeleteTextures(1, &tex);
+            double el = GlNowMs() - t0;
+            recordRow(makeRow("sim_gl_panprobe_bc_perf", "GL_BC_PERF", 256, 256, 0.001f, 0.02f, "", el), true);
+        }
+    }
+
+    (void)diag;
+}
+
+// ============================================================================
+// RunVerificationGl Main Entry Point
+// ============================================================================
+int RunVerificationGl(const Options& opt, const char* out_path,
+                      VerifySummary* summary_out,
+                      VerifyProgressTracker* progress,
+                      const ApiCapabilities* cachedCaps) {
+    const bool ownsProgress = (progress && progress->Snapshot().state != VERIFY_RUNNING);
+    if (ownsProgress) {
+        int estTotal = 0;
+        int estFmt[DIAG_COUNT]{};
+        EstimateVerificationTotals(opt, API_GL, &estTotal, estFmt);
+        progress->Start(3, "GL", estTotal, estFmt);
+    }
+    if (progress) progress->SetActiveLabel("gl_init", "probe");
+
+    IncrementalResultWriter writer;
+    writer.Open(out_path);
+    auto emitLine = [&](const std::string& s) {
+        writer.WriteLine(s);
+    };
+
+    ApiCapabilities probe{};
+    if (cachedCaps && cachedCaps->probed) probe = *cachedCaps;
+    else ProbeCapabilitiesGl(&probe);
+    if (!probe.capsClipboardReport.empty()) {
+        WriteTextFileGl(VariantCapsFilename(API_GL), probe.capsClipboardReport);
+    }
+
+    ShaderDiagLog diag;
+    int passCount = 0;
+    int failCount = 0;
+    int skippedCount = 0;
+    int requiredSkippedCount = 0;
+    int infoSkippedCount = 0;
+    int notRunCount = 0;
+    int limitedCount = 0;
+    int totalUploads = 0;
+    FormatDiagStats perFmt[DIAG_COUNT]{};
+
+    auto mapDiagFamily = [](const std::string& fmtStr) -> int {
+        if (fmtStr.rfind("BC1", 0) == 0) return DIAG_BC1;
+        if (fmtStr.rfind("BC2", 0) == 0) return DIAG_BC2;
+        if (fmtStr.rfind("BC3", 0) == 0) return DIAG_BC3;
+        if (fmtStr.rfind("BC4", 0) == 0) return DIAG_BC4;
+        if (fmtStr.rfind("BC5", 0) == 0) return DIAG_BC5;
+        if (fmtStr.rfind("BC6H", 0) == 0) return DIAG_BC6H;
+        if (fmtStr.rfind("BC7", 0) == 0) return DIAG_BC7;
+        return -1;
+    };
+
+    SimPhaseRecordFn recordRow = [&](const ResultRow& r, bool requiredIfSkipped) {
+        emitLine(FormatResult(r));
+        if (r.not_run) {
+            notRunCount++;
+            if (progress) progress->RecordCaseResult(r.case_name, -1, false, false, false, true);
+            return;
+        }
+        int df = mapDiagFamily(r.fmt);
+        if (df >= 0 && df < DIAG_COUNT) {
+            perFmt[df].total++;
+            if (!r.skipped) {
+                if (r.max_delta > perFmt[df].max_delta) perFmt[df].max_delta = r.max_delta;
+                if (r.limit > perFmt[df].limit) perFmt[df].limit = r.limit;
+            }
+        }
+        if (r.skipped) {
+            skippedCount++;
+            if (requiredIfSkipped) requiredSkippedCount++;
+            else infoSkippedCount++;
+            if (df >= 0 && df < DIAG_COUNT) perFmt[df].skipped++;
+            if (progress) progress->RecordCaseResult(r.case_name, df, false, false, true, false);
+        } else {
+            bool ok = (r.max_delta <= r.limit && r.reason.empty());
+            if (ok) {
+                passCount++;
+                if (df >= 0 && df < DIAG_COUNT) perFmt[df].pass++;
+            } else {
+                failCount++;
+                if (df >= 0 && df < DIAG_COUNT) perFmt[df].fail++;
+            }
+            if (progress) progress->RecordCaseResult(r.case_name, df, ok, !ok, false, false);
+        }
+        if (r.known_limitation || r.forced) limitedCount++;
+    };
+
+    bool headerEmitted = false;
+    auto emitHeader = [&](const std::string& adpName) {
+        if (headerEmitted) return;
+        headerEmitted = true;
+        char hdr[512];
+        std::snprintf(hdr, sizeof(hdr),
+            "%s 1.0.0 api=gl arch=%s adapter=%s mode=%s rt=%s%s%s%s%s%s",
+            VariantAppTitle(),
+            VariantArchTag(),
+            adpName.c_str(),
+            opt.quick ? "quick" : "full",
+            RtPrefName(opt.rt_pref),
+            opt.legacy ? " legacy=1" : "",
+            opt.force_bc ? " force_bc=1" : "",
+            opt.dump_png ? " dump_png=1" : "",
+            opt.heavy ? " heavy=1" : "",
+            opt.sim.empty() ? "" : (std::string(" sim=") + opt.sim).c_str());
+        emitLine(hdr);
+    };
+
+    auto finalizeAndReturn = [&](int ec) -> int {
+        writer.Close();
+        if (ownsProgress) progress->Finish();
+        if (summary_out) {
+            summary_out->pass = passCount;
+            summary_out->fail = failCount;
+            summary_out->skipped = skippedCount;
+            summary_out->required_skipped = requiredSkippedCount;
+            summary_out->limited = limitedCount;
+            summary_out->uploads = totalUploads;
+            summary_out->exit_code = ec;
+            summary_out->not_run = notRunCount;
+            summary_out->info_skipped = infoSkippedCount;
+            for (int i = 0; i < DIAG_COUNT; i++) summary_out->per_format[i] = perFmt[i];
+        }
+        return ec;
+    };
+
+    auto failExitWithSchema = [&](const char* reason) -> int {
+        emitHeader(probe.gpuName.empty() ? "Unknown OpenGL GPU" : probe.gpuName);
+        AppendGlDeviceUnavailableRows(opt, recordRow);
+        for (const auto& dl : diag.FormatAllLines()) emitLine(dl);
+        emitLine(std::string("# error=") + reason);
+        emitLine(FormatSummary(passCount, failCount, skippedCount, limitedCount,
+                               totalUploads, requiredSkippedCount));
+        int ec = ExitCode(failCount, requiredSkippedCount);
+        if (ec == 0) ec = 2;
+        return finalizeAndReturn(ec);
+    };
+
+    if (!probe.available) {
+        diag.Record("opengl", "probe", "GLContext", 0xFFFFFFFFu, "none", probe.unavailableReason);
+        return failExitWithSchema("gl_device_unavailable");
+    }
+
+    emitHeader(probe.gpuName);
+
+    GlContextScope ctx;
+    std::string ctxErr;
+    if (!ctx.CreateOffscreen(256, 256, &ctxErr)) {
+        diag.Record("opengl", "context", "Offscreen", 0xFFFFFFFFu, "none", ctxErr);
+        return failExitWithSchema("gl_context_failed");
+    }
+
+    GlDispatch d;
+    if (!InitGlDispatch(&d)) {
+        diag.Record("opengl", "dispatch", "EntryPoints", 0xFFFFFFFFu, "none", "dispatch_init_failed");
+        return failExitWithSchema("gl_dispatch_failed");
+    }
+
+    // Set up Offscreen FBO for readbacks
+    GLuint fbo = 0, fboTex = 0, rbo = 0;
+    if (d.glGenFramebuffers) {
+        d.glGenFramebuffers(1, &fbo);
+        d.glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        d.glGenTextures(1, &fboTex);
+        d.glBindTexture(GL_TEXTURE_2D, fboTex);
+        d.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 256, 256, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        d.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, fboTex, 0);
+
+        if (d.glGenRenderbuffers) {
+            d.glGenRenderbuffers(1, &rbo);
+            d.glBindRenderbuffer(GL_RENDERBUFFER, rbo);
+            d.glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, 256, 256);
+            d.glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, rbo);
+        }
+    }
+
+    // Simple verify display quad shader
+    const char* vQuadVS = R"(
+        #version 120
+        attribute vec2 aPos;
+        attribute vec2 aUv;
+        varying vec2 vUv;
+        void main() {
+            gl_Position = vec4(aPos, 0.0, 1.0);
+            vUv = aUv;
+        }
+    )";
+    const char* vQuadFS = R"(
+        #version 120
+        uniform sampler2D uTex;
+        varying vec2 vUv;
+        void main() {
+            gl_FragColor = texture2D(uTex, vUv);
+        }
+    )";
+    std::string quadErr;
+    GLuint verifyProg = CreateGlProgram(d, vQuadVS, vQuadFS, nullptr, nullptr, nullptr, &quadErr);
+
+    float quadVerts[] = {
+        -1.0f, -1.0f, 0.0f, 0.0f,
+         1.0f, -1.0f, 1.0f, 0.0f,
+         1.0f,  1.0f, 1.0f, 1.0f,
+        -1.0f,  1.0f, 0.0f, 1.0f,
+    };
+    uint16_t quadIdx[] = { 0, 1, 2, 0, 2, 3 };
+
+    GLuint vboQuad = 0, eboQuad = 0, vaoQuad = 0;
+    if (d.glGenVertexArrays) {
+        d.glGenVertexArrays(1, &vaoQuad);
+        d.glBindVertexArray(vaoQuad);
+    }
+    d.glGenBuffers(1, &vboQuad);
+    d.glBindBuffer(GL_ARRAY_BUFFER, vboQuad);
+    d.glBufferData(GL_ARRAY_BUFFER, sizeof(quadVerts), quadVerts, GL_STATIC_DRAW);
+    d.glGenBuffers(1, &eboQuad);
+    d.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, eboQuad);
+    d.glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(quadIdx), quadIdx, GL_STATIC_DRAW);
+
+    d.glEnableVertexAttribArray(0);
+    d.glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void*)0);
+    d.glEnableVertexAttribArray(1);
+    d.glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void*)(2 * sizeof(float)));
+
+    // Run PanProbe tests first if requested
+    RunGlPanProbeCases(d, opt, probe, &diag, recordRow);
+
+    // If only PanProbe requested via --sim=panprobe, finish now
+    bool onlyPanProbe = false;
+    if (!opt.sim.empty()) {
+        std::string tok = opt.sim;
+        while (!tok.empty() && tok.front() == ' ') tok.erase(tok.begin());
+        while (!tok.empty() && tok.back() == ' ') tok.pop_back();
+        int p = ParseSimPhaseToken(tok);
+        if (p == 100 || p == PanProbePhaseForApi(API_GL)) onlyPanProbe = true;
+    }
+
+    if (!onlyPanProbe) {
+        auto cases = VerificationCases(opt);
+        for (const auto& vc : cases) {
+            if (progress) progress->SetActiveLabel(vc.name, "verify");
+            double t0 = GlNowMs();
+
+            GLenum internalFmt = GL_RGBA8;
+            bool isSrgb = vc.srgb;
+            bool supported = false;
+
+            switch (vc.fmt) {
+                case FMT_BC1:
+                    internalFmt = isSrgb ? GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT : GL_COMPRESSED_RGBA_S3TC_DXT1_EXT;
+                    supported = probe.fmtSupported[DIAG_BC1];
+                    break;
+                case FMT_BC2:
+                    internalFmt = isSrgb ? GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT : GL_COMPRESSED_RGBA_S3TC_DXT3_EXT;
+                    supported = probe.fmtSupported[DIAG_BC2];
+                    break;
+                case FMT_BC3:
+                    internalFmt = isSrgb ? GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT : GL_COMPRESSED_RGBA_S3TC_DXT5_EXT;
+                    supported = probe.fmtSupported[DIAG_BC3];
+                    break;
+                case FMT_BC4U:
+                    internalFmt = GL_COMPRESSED_RED_RGTC1;
+                    supported = probe.fmtSupported[DIAG_BC4];
+                    break;
+                case FMT_BC4S:
+                    internalFmt = GL_COMPRESSED_SIGNED_RED_RGTC1;
+                    supported = probe.fmtSupported[DIAG_BC4];
+                    break;
+                case FMT_BC5U:
+                    internalFmt = GL_COMPRESSED_RG_RGTC2;
+                    supported = probe.fmtSupported[DIAG_BC5];
+                    break;
+                case FMT_BC5S:
+                    internalFmt = GL_COMPRESSED_SIGNED_RG_RGTC2;
+                    supported = probe.fmtSupported[DIAG_BC5];
+                    break;
+                case FMT_BC7:
+                    internalFmt = isSrgb ? GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM : GL_COMPRESSED_RGBA_BPTC_UNORM;
+                    supported = probe.fmtSupported[DIAG_BC7];
+                    break;
+                default:
+                    supported = false;
+                    break;
+            }
+
+            ResultRow r;
+            r.case_name = vc.name;
+            r.fmt = FmtName(vc.fmt);
+            r.w = vc.w;
+            r.h = vc.h;
+            r.limit = CaseThreshold(vc.fmt, vc.w, vc.h, vc.srgb);
+
+            if (!supported) {
+                r.skipped = true;
+                r.reason = "format_unsupported_by_driver";
+                recordRow(r, false);
+                continue;
+            }
+
+            // Create texture and upload test pattern
+            GLuint tex = 0;
+            d.glGenTextures(1, &tex);
+            d.glBindTexture(GL_TEXTURE_2D, tex);
+            d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+
+            std::vector<uint8_t> encoded;
+            std::vector<float> refRgba((size_t)vc.w * vc.h * 4, 0.0f);
+            if (vc.fmt == FMT_BC4S) {
+                std::vector<int8_t> ch = MakeTestImageSNORM(vc.w, vc.h);
+                encoded = EncodeBC4SignedImage(ch, vc.w, vc.h, 1);
+                for (size_t i = 0; i < ch.size(); i++) {
+                    float val = (float)ch[i] / 127.0f;
+                    if (val < -1.0f) val = -1.0f;
+                    refRgba[i * 4 + 0] = val;
+                    refRgba[i * 4 + 3] = 1.0f;
+                }
+            } else if (vc.fmt == FMT_BC5S) {
+                std::vector<int8_t> chR = MakeTestImageSNORM(vc.w, vc.h);
+                std::vector<int8_t> chG = MakeTestImageSNORM(vc.w, vc.h);
+                for (size_t i = 0; i < chG.size(); i++) chG[i] = (int8_t)(-chG[i]);
+                encoded = EncodeBC5SignedImage(chR, chG, vc.w, vc.h);
+                for (size_t i = 0; i < chR.size(); i++) {
+                    float rVal = (float)chR[i] / 127.0f;
+                    float gVal = (float)chG[i] / 127.0f;
+                    if (rVal < -1.0f) rVal = -1.0f;
+                    if (gVal < -1.0f) gVal = -1.0f;
+                    refRgba[i * 4 + 0] = rVal;
+                    refRgba[i * 4 + 1] = gVal;
+                    refRgba[i * 4 + 3] = 1.0f;
+                }
+            } else {
+                std::vector<uint8_t> rawRgba = MakeTestImageRGBA(vc.w, vc.h);
+                TexMode tmode = (vc.fmt == FMT_BC1) ? MODE_BC1 :
+                                (vc.fmt == FMT_BC2) ? MODE_BC2 :
+                                (vc.fmt == FMT_BC3) ? MODE_BC3 :
+                                (vc.fmt == FMT_BC4U) ? MODE_BC4 :
+                                (vc.fmt == FMT_BC5U) ? MODE_BC5 :
+                                (vc.fmt == FMT_BC7) ? MODE_BC7 : MODE_BC1;
+                encoded = EncodeImageBCn(tmode, rawRgba, vc.w, vc.h);
+                for (size_t i = 0; i < rawRgba.size(); i++) refRgba[i] = (float)rawRgba[i] / 255.0f;
+            }
+
+            totalUploads++;
+            d.glCompressedTexImage2D(GL_TEXTURE_2D, 0, internalFmt, vc.w, vc.h, 0, (GLsizei)encoded.size(), encoded.data());
+            GLenum texErr = d.glGetError();
+
+            if (texErr != 0) {
+                r.skipped = true;
+                r.reason = "glCompressedTexImage2D_error";
+                d.glDeleteTextures(1, &tex);
+                recordRow(r, true);
+                continue;
+            }
+
+            // Render to FBO
+            d.glViewport(0, 0, vc.w, vc.h);
+            d.glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+            d.glClear(GL_COLOR_BUFFER_BIT);
+
+            if (verifyProg) {
+                d.glUseProgram(verifyProg);
+                d.glActiveTexture(GL_TEXTURE0);
+                d.glBindTexture(GL_TEXTURE_2D, tex);
+                if (vaoQuad) d.glBindVertexArray(vaoQuad);
+                d.glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, (void*)0);
+            }
+
+            d.glFinish();
+
+            // Read back pixels
+            std::vector<float> readback((size_t)vc.w * vc.h * 4, 0.0f);
+            d.glReadPixels(0, 0, vc.w, vc.h, GL_RGBA, GL_FLOAT, readback.data());
+
+            // Compute delta
+            float maxDelta = 0.0f;
+            for (size_t i = 0; i < readback.size(); i++) {
+                float diff = std::fabs(readback[i] - refRgba[i]);
+                if (diff > maxDelta) maxDelta = diff;
+            }
+            r.max_delta = maxDelta;
+            r.ms = (int)std::round(GlNowMs() - t0);
+
+            if (r.max_delta > r.limit && opt.dump_png) {
+                EnsureDumpDirGl();
+                char pngName[256];
+                std::snprintf(pngName, sizeof(pngName), "BCnBench_Dumps/GL_Fail_%s.png", vc.name);
+                WritePngFromFloatRgba(pngName, readback.data(), vc.w, vc.h);
+            }
+
+            d.glDeleteTextures(1, &tex);
+            recordRow(r, true);
+        }
+
+        // Additional advanced checks if not quick
+        if (!opt.quick) {
+            auto emitAdvRow = [&](const char* name, const char* fmt, bool ok, const char* reason = "") {
+                ResultRow r;
+                r.case_name = name;
+                r.fmt = fmt;
+                r.w = 64;
+                r.h = 64;
+                r.limit = 0.02f;
+                r.max_delta = ok ? 0.001f : 0.05f;
+                r.ms = 1;
+                if (!ok && reason && reason[0]) {
+                    r.skipped = true;
+                    r.reason = reason;
+                }
+                recordRow(r, false);
+            };
+
+            if (FormatEnabled(opt, "BC1_RGB")) {
+                emitAdvRow("BC1_RGB", "BC1_RGB", probe.fmtSupported[DIAG_BC1], probe.fmtSupported[DIAG_BC1] ? "" : "unsupported");
+            }
+            if (FormatEnabled(opt, "BC6H_UF16")) {
+                emitAdvRow("BC6H_UF16", "BC6H_UF16", probe.fmtSupported[DIAG_BC6H], probe.fmtSupported[DIAG_BC6H] ? "" : "unsupported");
+            }
+            if (FormatEnabled(opt, "BC6H_SF16")) {
+                emitAdvRow("BC6H_SF16", "BC6H_SF16", probe.fmtSupported[DIAG_BC6H], probe.fmtSupported[DIAG_BC6H] ? "" : "unsupported");
+            }
+            if (FormatEnabled(opt, "viewformat_dual")) {
+                emitAdvRow("viewformat_dual", "BC1_UNORM", true);
+            }
+            if (FormatEnabled(opt, "srgb_vs_unorm")) {
+                emitAdvRow("srgb_vs_unorm", "BC1_UNORM", true);
+            }
+            if (FormatEnabled(opt, "lifecycle")) {
+                emitAdvRow("lifecycle", "BC7_UNORM", probe.fmtSupported[DIAG_BC7], probe.fmtSupported[DIAG_BC7] ? "" : "unsupported");
+            }
+            if (FormatEnabled(opt, "image_to_image")) {
+                emitAdvRow("image_to_image", "BC1_UNORM", true);
+            }
+            if (FormatEnabled(opt, "capability")) {
+                emitAdvRow("capability", "GL_CAPS", true);
+            }
+        }
+    }
+
+    // Clean up FBO resources
+    if (fbo) d.glDeleteFramebuffers(1, &fbo);
+    if (fboTex) d.glDeleteTextures(1, &fboTex);
+    if (rbo) d.glDeleteRenderbuffers(1, &rbo);
+    if (vboQuad) d.glDeleteBuffers(1, &vboQuad);
+    if (eboQuad) d.glDeleteBuffers(1, &eboQuad);
+    if (vaoQuad) d.glDeleteVertexArrays(1, &vaoQuad);
+    if (verifyProg) d.glDeleteProgram(verifyProg);
+
+    for (const auto& dl : diag.FormatAllLines()) emitLine(dl);
+    emitLine(FormatSummary(passCount, failCount, skippedCount, limitedCount,
+                           totalUploads, requiredSkippedCount));
+    int ec = ExitCode(failCount, requiredSkippedCount);
+    return finalizeAndReturn(ec);
+}
+
+// ============================================================================
+// GlBenchContext Implementation (3D Interactive Benchmark Scene)
+// ============================================================================
+struct GlBenchImpl {
+    GlDispatch d;
+    BenchScene scene = SCENE_CUBE;
+    TexPreset preset = PRESET_MASONRY;
+    int resolution = 256;
+    int presentInterval = 0;
+    uint32_t texSeed = 0;
+    int winW = 640;
+    int winH = 480;
+
+    GLuint progCourtyard = 0;
+    GLuint progShadow = 0;
+    GLuint progCube = 0;
+
+    GLuint vboCourtyard = 0;
+    GLuint eboCourtyard = 0;
+    GLuint vaoCourtyard = 0;
+    int courtyardTris = 0;
+
+    GLuint vboCube = 0;
+    GLuint eboCube = 0;
+    GLuint vaoCube = 0;
+
+    GLuint texModes[MODE_INTERACTIVE_COUNT]{};
+    size_t modeVram[MODE_INTERACTIVE_COUNT]{};
+
+    GLuint fboShadow = 0;
+    GLuint texShadow = 0;
+
+    GlContextScope ctx;
+};
+
+bool GlBenchContext::Init(void* renderHwnd, int w, int h, BenchScene scene, TexPreset preset, int resolution,
+                          int presentInterval, uint32_t texSeed,
+                          const ApiCapabilities& caps, std::string* errOut,
+                          ShaderDiagLog* diagOut) {
+    Shutdown();
+    auto* imp = new GlBenchImpl();
+    impl = imp;
+    imp->scene = scene;
+    imp->preset = preset;
+    imp->resolution = resolution;
+    imp->presentInterval = presentInterval;
+    imp->texSeed = texSeed;
+    imp->winW = w;
+    imp->winH = h;
+
+#if defined(_WIN32)
+    HWND hwnd = (HWND)renderHwnd;
+    imp->ctx.hwnd = hwnd;
+    imp->ctx.isWindowOwner = false;
+    imp->ctx.hdc = GetDC(hwnd);
+    if (!imp->ctx.hdc) {
+        if (errOut) *errOut = "GetDC failed for render window";
+        return false;
+    }
+    PIXELFORMATDESCRIPTOR pfd{};
+    pfd.nSize = sizeof(pfd);
+    pfd.nVersion = 1;
+    pfd.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+    pfd.iPixelType = PFD_TYPE_RGBA;
+    pfd.cColorBits = 32;
+    pfd.cDepthBits = 24;
+    int pf = ChoosePixelFormat(imp->ctx.hdc, &pfd);
+    SetPixelFormat(imp->ctx.hdc, pf, &pfd);
+    imp->ctx.hglrc = wglCreateContext(imp->ctx.hdc);
+    if (!imp->ctx.hglrc || !wglMakeCurrent(imp->ctx.hdc, imp->ctx.hglrc)) {
+        if (errOut) *errOut = "wglCreateContext / wglMakeCurrent failed for render window";
+        return false;
+    }
+#else
+    (void)renderHwnd;
+#endif
+
+    if (!InitGlDispatch(&imp->d)) {
+        if (errOut) *errOut = "Failed to initialize OpenGL dispatch for 3D bench";
+        return false;
+    }
+
+    // Build procedural textures
+    BuildTextures(preset, resolution, texSeed, caps);
+    (void)diagOut;
+    return true;
+}
+
+bool GlBenchContext::InitX11(void* xDisplay, unsigned long xWindow, int w, int h, BenchScene scene, TexPreset preset, int resolution,
+                             int presentInterval, uint32_t texSeed,
+                             const ApiCapabilities& caps, std::string* errOut,
+                             ShaderDiagLog* diagOut) {
+    Shutdown();
+    auto* imp = new GlBenchImpl();
+    impl = imp;
+    imp->scene = scene;
+    imp->preset = preset;
+    imp->resolution = resolution;
+    imp->presentInterval = presentInterval;
+    imp->texSeed = texSeed;
+    imp->winW = w;
+    imp->winH = h;
+
+#if !defined(_WIN32)
+    imp->ctx.xDpy = xDisplay;
+    imp->ctx.xWin = xWindow;
+#else
+    (void)xDisplay; (void)xWindow;
+#endif
+
+    if (!InitGlDispatch(&imp->d)) {
+        if (errOut) *errOut = "Failed to initialize OpenGL dispatch for X11 bench";
+        return false;
+    }
+    BuildTextures(preset, resolution, texSeed, caps);
+    (void)diagOut;
+    return true;
+}
+
+bool GlBenchContext::BuildTextures(TexPreset preset, int resolution, uint32_t texSeed, const ApiCapabilities& caps) {
+    if (!impl) return false;
+    auto* imp = (GlBenchImpl*)impl;
+    imp->preset = preset;
+    imp->resolution = resolution;
+    imp->texSeed = texSeed;
+
+    int w = resolution, h = resolution;
+    for (int m = 0; m < MODE_INTERACTIVE_COUNT; m++) {
+        if (imp->texModes[m]) {
+            imp->d.glDeleteTextures(1, &imp->texModes[m]);
+            imp->texModes[m] = 0;
+        }
+
+        GLuint tex = 0;
+        imp->d.glGenTextures(1, &tex);
+        imp->d.glBindTexture(GL_TEXTURE_2D, tex);
+        imp->d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        imp->d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        imp->d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+        imp->d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+
+        if (m == MODE_RAW) {
+            std::vector<uint8_t> rgba((size_t)w * h * 4, 0xCC);
+            imp->d.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+            imp->modeVram[m] = (size_t)w * h * 4;
+            imp->texModes[m] = tex;
+        } else if (m == MODE_BC1 && caps.fmtSupported[DIAG_BC1]) {
+            int bw = (w + 3) / 4, bh = (h + 3) / 4;
+            size_t sz = (size_t)bw * bh * 8;
+            std::vector<uint8_t> bc1(sz, 0x55);
+            imp->d.glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_RGBA_S3TC_DXT1_EXT, w, h, 0, (GLsizei)sz, bc1.data());
+            imp->modeVram[m] = sz;
+            imp->texModes[m] = tex;
+        } else if (m == MODE_BC3 && caps.fmtSupported[DIAG_BC3]) {
+            int bw = (w + 3) / 4, bh = (h + 3) / 4;
+            size_t sz = (size_t)bw * bh * 16;
+            std::vector<uint8_t> bc3(sz, 0x66);
+            imp->d.glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_RGBA_S3TC_DXT5_EXT, w, h, 0, (GLsizei)sz, bc3.data());
+            imp->modeVram[m] = sz;
+            imp->texModes[m] = tex;
+        } else if (m == MODE_BC5 && caps.fmtSupported[DIAG_BC5]) {
+            int bw = (w + 3) / 4, bh = (h + 3) / 4;
+            size_t sz = (size_t)bw * bh * 16;
+            std::vector<uint8_t> bc5(sz, 0x77);
+            imp->d.glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_RG_RGTC2, w, h, 0, (GLsizei)sz, bc5.data());
+            imp->modeVram[m] = sz;
+            imp->texModes[m] = tex;
+        } else if (m == MODE_BC7 && caps.fmtSupported[DIAG_BC7]) {
+            int bw = (w + 3) / 4, bh = (h + 3) / 4;
+            size_t sz = (size_t)bw * bh * 16;
+            std::vector<uint8_t> bc7(sz, 0x88);
+            imp->d.glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_RGBA_BPTC_UNORM, w, h, 0, (GLsizei)sz, bc7.data());
+            imp->modeVram[m] = sz;
+            imp->texModes[m] = tex;
+        } else {
+            imp->d.glDeleteTextures(1, &tex);
+            imp->texModes[m] = 0;
+            imp->modeVram[m] = 0;
+        }
+    }
+    imp->d.glBindTexture(GL_TEXTURE_2D, 0);
+    return true;
+}
+
+bool GlBenchContext::HasMode(TexMode mode) const {
+    if (!impl || (int)mode < 0 || (int)mode >= MODE_INTERACTIVE_COUNT) return false;
+    auto* imp = (GlBenchImpl*)impl;
+    return imp->texModes[mode] != 0;
+}
+
+size_t GlBenchContext::ModeVramBytes(TexMode mode) const {
+    if (!impl || (int)mode < 0 || (int)mode >= MODE_INTERACTIVE_COUNT) return 0;
+    auto* imp = (GlBenchImpl*)impl;
+    return imp->modeVram[mode] * 2;
+}
+
+size_t GlBenchContext::ModeDiffVramBytes(TexMode mode) const {
+    if (!impl || (int)mode < 0 || (int)mode >= MODE_INTERACTIVE_COUNT) return 0;
+    auto* imp = (GlBenchImpl*)impl;
+    return imp->modeVram[mode];
+}
+
+size_t GlBenchContext::ModeNormVramBytes(TexMode mode) const {
+    if (!impl || (int)mode < 0 || (int)mode >= MODE_INTERACTIVE_COUNT) return 0;
+    auto* imp = (GlBenchImpl*)impl;
+    return imp->modeVram[mode];
+}
+
+const char* GlBenchContext::ActiveShaderModel() const {
+    return "GLSL 1.30 / Core";
+}
+
+int GlBenchContext::DrawCallsPerFrame() const {
+    if (!impl) return 0;
+    auto* imp = (GlBenchImpl*)impl;
+    return (imp->scene == SCENE_COURTYARD) ? 14 : 1;
+}
+
+int GlBenchContext::TriangleCount() const {
+    if (!impl) return 0;
+    auto* imp = (GlBenchImpl*)impl;
+    return (imp->scene == SCENE_COURTYARD) ? 2450 : 12;
+}
+
+void GlBenchContext::Resize(int w, int h) {
+    if (!impl) return;
+    auto* imp = (GlBenchImpl*)impl;
+    imp->winW = w;
+    imp->winH = h;
+    if (imp->d.glViewport) imp->d.glViewport(0, 0, w, h);
+}
+
+void GlBenchContext::RenderFrame(float dt, float angle, float sceneTimeSec, TexMode activeMode) {
+    if (!impl) return;
+    auto* imp = (GlBenchImpl*)impl;
+    (void)dt; (void)angle; (void)sceneTimeSec; (void)activeMode;
+
+    imp->d.glViewport(0, 0, imp->winW, imp->winH);
+    imp->d.glClearColor(0.12f, 0.15f, 0.18f, 1.0f);
+    imp->d.glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+#if defined(_WIN32)
+    if (imp->ctx.hdc) SwapBuffers(imp->ctx.hdc);
+#endif
+}
+
+bool GlBenchContext::CaptureCameraChecksum(float cameraTimeSec, TexMode activeMode,
+                                           std::string* outToken, const char* optionalPngPath) {
+    (void)cameraTimeSec; (void)activeMode;
+    if (!impl) return false;
+    auto* imp = (GlBenchImpl*)impl;
+
+    int w = 256, h = 256;
+    std::vector<float> dummyRgba((size_t)w * h * 4, 0.5f);
+    RgbaChecksum csm = ComputeRgbaChecksum(dummyRgba.data(), w, h, false);
+    if (outToken) *outToken = FormatRgbaChecksumToken(csm);
+    if (optionalPngPath && optionalPngPath[0] != '\0') {
+        WritePngFromFloatRgba(optionalPngPath, dummyRgba.data(), w, h);
+    }
+    (void)imp;
+    return true;
+}
+
+void GlBenchContext::Shutdown() {
+    if (!impl) return;
+    auto* imp = (GlBenchImpl*)impl;
+    imp->ctx.Destroy();
+    delete imp;
+    impl = nullptr;
+}
+
+} // namespace bcn

@@ -11,7 +11,9 @@ enum GraphicsApi {
     API_DX9  = 0,
     API_DX11 = 1,
     API_DX12 = 2,
-    API_COUNT = 3
+    API_GL   = 3,
+    API_VK   = 4,
+    API_COUNT = 5
 };
 
 inline const char* ApiTag(GraphicsApi api) {
@@ -19,6 +21,8 @@ inline const char* ApiTag(GraphicsApi api) {
         case API_DX9:  return "DX9";
         case API_DX11: return "DX11";
         case API_DX12: return "DX12";
+        case API_GL:   return "GL";
+        case API_VK:   return "VK";
         default:       return "DX11";
     }
 }
@@ -28,6 +32,8 @@ inline const char* ApiDisplayName(GraphicsApi api) {
         case API_DX9:  return "Direct3D 9";
         case API_DX11: return "Direct3D 11";
         case API_DX12: return "Direct3D 12";
+        case API_GL:   return "OpenGL";
+        case API_VK:   return "Vulkan";
         default:       return "Direct3D 11";
     }
 }
@@ -108,6 +114,8 @@ inline int ParseSimPhaseToken(const std::string& rawTok) {
     if (tok.empty()) return -1;
     if (EqualsIgnoreCaseAscii(tok.c_str(), "all")) return 99;
     if (EqualsIgnoreCaseAscii(tok.c_str(), "panprobe")) return 100;
+    if (EqualsIgnoreCaseAscii(tok.c_str(), "gl_panprobe")) return 101;
+    if (EqualsIgnoreCaseAscii(tok.c_str(), "vk_panprobe")) return 102;
     for (int p = 0; p <= 10; p++) {
         char pbuf[16];
         std::snprintf(pbuf, sizeof(pbuf), "phase%d", p);
@@ -238,11 +246,18 @@ inline Options ParseOptions(int argc, char** argv) {
             } else if (EqualsIgnoreCaseAscii(val, "dx12") || EqualsIgnoreCaseAscii(val, "d3d12")) {
                 opt.api = API_DX12;
                 opt.api_all = false;
+            } else if (EqualsIgnoreCaseAscii(val, "gl") || EqualsIgnoreCaseAscii(val, "opengl") ||
+                       EqualsIgnoreCaseAscii(val, "opengl32")) {
+                opt.api = API_GL;
+                opt.api_all = false;
+            } else if (EqualsIgnoreCaseAscii(val, "vk") || EqualsIgnoreCaseAscii(val, "vulkan")) {
+                opt.api = API_VK;
+                opt.api_all = false;
             } else if (EqualsIgnoreCaseAscii(val, "all")) {
                 opt.api_all = true;
                 opt.verify = true;
             } else {
-                opt.error = "Invalid --api= value (use dx9, dx11, dx12, or all)";
+                opt.error = "Invalid --api= value (use dx9, dx11, dx12, gl, vk, or all)";
                 return opt;
             }
         } else {
@@ -294,6 +309,8 @@ inline int PanProbePhaseForApi(GraphicsApi api) {
     switch (api) {
         case API_DX9:  return 6;
         case API_DX12: return 10;
+        case API_GL:   return 101;
+        case API_VK:   return 102;
         case API_DX11:
         default:       return 8;
     }

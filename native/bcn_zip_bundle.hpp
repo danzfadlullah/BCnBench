@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <ctime>
 #include <string>
 #include <vector>
@@ -10,6 +11,9 @@
 namespace bcn {
 
 inline const char* UnifiedBundleFilename(const char* archTag) {
+    if (archTag && std::strcmp(archTag, "linux_x64") == 0) {
+        return "BCnBench_Suite_Linux_x64_Bundle.zip";
+    }
     if (archTag && archTag[0] == 'x' && archTag[1] == '3' && archTag[2] == '2') {
         return "BCnBench_Suite_x32_Bundle.zip";
     }
