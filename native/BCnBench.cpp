@@ -1049,7 +1049,8 @@ enum ControlIds {
     ID_TAB_OVERVIEW      = 219,
     ID_TAB_GL            = 220,
     ID_TAB_VK            = 221,
-    ID_OVERVIEW_COPY     = 222
+    ID_OVERVIEW_COPY     = 222,
+    ID_EXIT_APP          = 223
 };
 
 static constexpr int kTopBarH = 46;
@@ -1079,6 +1080,7 @@ struct AppState {
     HWND btnTabGl = nullptr;
     HWND btnTabVk = nullptr;
     HWND btnOverviewCopy = nullptr;
+    HWND btnExitApp = nullptr;
     HWND comboLang = nullptr;
     HWND btnLaunchVerify = nullptr;
     HWND btnToggleTech = nullptr;
@@ -1186,6 +1188,7 @@ static void SyncLanguageUI() {
     if (gApp.btnTabGl) SetWindowTextW(gApp.btnTabGl, bcn::TrW(bcn::STR_TAB_GL, l).c_str());
     if (gApp.btnTabVk) SetWindowTextW(gApp.btnTabVk, bcn::TrW(bcn::STR_TAB_VK, l).c_str());
     if (gApp.btnOverviewCopy) SetWindowTextW(gApp.btnOverviewCopy, bcn::TrW(bcn::STR_OVERVIEW_COPY_INFO, l).c_str());
+    if (gApp.btnExitApp) SetWindowTextW(gApp.btnExitApp, bcn::TrW(bcn::STR_BTN_EXIT, l).c_str());
 
     if (gApp.btnLaunchVerify)   SetWindowTextW(gApp.btnLaunchVerify,   bcn::TrW(bcn::STR_BTN_RUN_VERIFY, l).c_str());
     if (gApp.btnLaunchRunAll)   SetWindowTextW(gApp.btnLaunchRunAll,   bcn::TrW(bcn::STR_BTN_RUN_ALL, l).c_str());
@@ -1240,6 +1243,7 @@ static void SyncLauncherButtons() {
     if (gApp.btnTabGl)        EnableWindow(gApp.btnTabGl, gApp.verifyRunning ? FALSE : TRUE);
     if (gApp.btnTabVk)        EnableWindow(gApp.btnTabVk, gApp.verifyRunning ? FALSE : TRUE);
     if (gApp.btnOverviewCopy) EnableWindow(gApp.btnOverviewCopy, gApp.verifyRunning ? FALSE : TRUE);
+    if (gApp.btnExitApp)      EnableWindow(gApp.btnExitApp, TRUE);
     if (gApp.comboLang)         EnableWindow(gApp.comboLang, gApp.verifyRunning ? FALSE : TRUE);
     if (gApp.comboScene)        EnableWindow(gApp.comboScene, gApp.verifyRunning ? FALSE : TRUE);
     if (gApp.comboRes)          EnableWindow(gApp.comboRes, gApp.verifyRunning ? FALSE : TRUE);
@@ -2547,7 +2551,7 @@ static void PaintSceneOffscreen(HDC hdc, int cw, int ch) {
     DeleteObject(topDivPen);
 
     // Active Tab accent underline (3px)
-    int tabW = std::min(110, std::max(72, (cw - 36 - 200 - 14 - 178 - 6 * 5) / 6));
+    int tabW = std::min(110, std::max(72, (cw - 36 - 200 - 14 - 104 - 178 - 6 * 5) / 6));
     int tabGap = 6;
     int activeTabIdx = gApp.viewOverview ? 0 : (1 + (int)gApp.activeApi);
     int actX = 0;
@@ -2628,7 +2632,7 @@ static void PaintSceneOffscreen(HDC hdc, int cw, int ch) {
             banBg = RGB(239, 246, 255);
             banBorder = RGB(147, 197, 253);
             banText = RGB(30, 64, 175);
-            banTitle = bcn::TrW(bcn::STR_CARD_RUNNING_TITLE, lang);
+            banTitle = bcn::TrW(bcn::STR_CARD_RUNNING_TITLE, lang) + L": " + bcn::Utf8ToWide(activeCase);
             if (liveSnap.is_suite) {
                 std::snprintf(subBuf, sizeof(subBuf), "[%d/%d %s] %d/%d - %s | %s",
                               liveSnap.suite_step, liveSnap.suite_total, liveSnap.api_tag.c_str(),
@@ -3104,7 +3108,7 @@ static void LayoutLauncherControls(int cw, int ch) {
     int tabGap = 6;
     int runAllW = 200;
     int runAllGap = 14;
-    tabW = std::min(110, std::max(72, (cw - 36 - runAllW - runAllGap - 178 - tabGap * 5) / 6));
+    tabW = std::min(110, std::max(72, (cw - 36 - runAllW - runAllGap - 104 - 178 - tabGap * 5) / 6));
     if (!rtl) {
         if (gApp.btnTabOverview)  MoveWindow(gApp.btnTabOverview, 18, 8, tabW, tabH, TRUE);
         if (gApp.btnTabDx9)       MoveWindow(gApp.btnTabDx9,  18 + (tabW + tabGap) * 1, 8, tabW, tabH, TRUE);
@@ -3113,6 +3117,7 @@ static void LayoutLauncherControls(int cw, int ch) {
         if (gApp.btnTabGl)        MoveWindow(gApp.btnTabGl, 18 + (tabW + tabGap) * 4, 8, tabW, tabH, TRUE);
         if (gApp.btnTabVk)        MoveWindow(gApp.btnTabVk, 18 + (tabW + tabGap) * 5, 8, tabW, tabH, TRUE);
         if (gApp.btnLaunchRunAll) MoveWindow(gApp.btnLaunchRunAll, 18 + tabW * 6 + tabGap * 5 + runAllGap, 8, runAllW, tabH, TRUE);
+        if (gApp.btnExitApp)      MoveWindow(gApp.btnExitApp, 18 + tabW * 6 + tabGap * 5 + runAllGap + runAllW + 14, 8, 90, tabH, TRUE);
         if (gApp.comboLang)       MoveWindow(gApp.comboLang,  cw - 178, 8, 160, 160, TRUE);
     } else {
         if (gApp.btnTabOverview)  MoveWindow(gApp.btnTabOverview, cw - 18 - tabW, 8, tabW, tabH, TRUE);
@@ -3122,6 +3127,7 @@ static void LayoutLauncherControls(int cw, int ch) {
         if (gApp.btnTabGl)        MoveWindow(gApp.btnTabGl, cw - 18 - tabW * 5 - tabGap * 4, 8, tabW, tabH, TRUE);
         if (gApp.btnTabVk)        MoveWindow(gApp.btnTabVk, cw - 18 - tabW * 6 - tabGap * 5, 8, tabW, tabH, TRUE);
         if (gApp.btnLaunchRunAll) MoveWindow(gApp.btnLaunchRunAll, cw - 18 - tabW * 6 - tabGap * 5 - runAllGap - runAllW, 8, runAllW, tabH, TRUE);
+        if (gApp.btnExitApp)      MoveWindow(gApp.btnExitApp, cw - 18 - tabW * 6 - tabGap * 5 - runAllGap - runAllW - 14 - 90, 8, 90, tabH, TRUE);
         if (gApp.comboLang)       MoveWindow(gApp.comboLang,  18, 8, 160, 160, TRUE);
     }
 
@@ -3236,6 +3242,10 @@ static void CreateUIControls(HWND hWnd, HINSTANCE hInst) {
         WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, 0, 0, 0, 0, hWnd, (HMENU)(intptr_t)ID_OVERVIEW_COPY, hInst, nullptr);
     SendMessageW(gApp.btnOverviewCopy, WM_SETFONT, (WPARAM)gApp.uiFont, TRUE);
 
+    gApp.btnExitApp = CreateWindowW(L"BUTTON", bcn::TrW(bcn::STR_BTN_EXIT).c_str(),
+        WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, 0, 0, 0, 0, hWnd, (HMENU)(intptr_t)ID_EXIT_APP, hInst, nullptr);
+    SendMessageW(gApp.btnExitApp, WM_SETFONT, (WPARAM)gApp.uiBoldFont, TRUE);
+
     gApp.btnLaunchRunAll = CreateWindowW(L"BUTTON", bcn::TrW(bcn::STR_BTN_RUN_ALL).c_str(),
         WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, 0, 0, 0, 0, hWnd, (HMENU)(intptr_t)ID_LAUNCH_RUN_ALL, hInst, nullptr);
     SendMessageW(gApp.btnLaunchRunAll, WM_SETFONT, (WPARAM)gApp.uiBoldFont, TRUE);
@@ -3321,7 +3331,7 @@ static void CreateUIControls(HWND hWnd, HINSTANCE hInst) {
     SendMessageW(gApp.chkDx12Heavy, WM_SETFONT, (WPARAM)gApp.uiFont, TRUE);
 
     gApp.launcherCtrls = {
-        gApp.btnTabDx9, gApp.btnTabDx11, gApp.btnTabDx12, gApp.btnTabOverview, gApp.btnTabGl, gApp.btnTabVk, gApp.btnLaunchRunAll, gApp.comboLang,
+        gApp.btnTabDx9, gApp.btnTabDx11, gApp.btnTabDx12, gApp.btnTabOverview, gApp.btnTabGl, gApp.btnTabVk, gApp.btnLaunchRunAll, gApp.btnExitApp, gApp.comboLang,
         gApp.btnLaunchVerify, gApp.btnToggleTech, gApp.btnLaunchCopyCaps, gApp.btnLaunchSave,
         gApp.comboScene, gApp.comboRes, gApp.comboVsync,
         gApp.btnLaunchRun, gApp.btnToggleAdv,
@@ -3398,6 +3408,8 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
                 SwitchSelectedApi(bcn::API_VK);
             } else if (id == ID_OVERVIEW_COPY) {
                 CopyOverviewInfoToClipboard();
+            } else if (id == ID_EXIT_APP) {
+                PostMessageW(hWnd, WM_CLOSE, 0, 0);
             } else if (id == ID_COMBO_LANG && code == CBN_SELCHANGE) {
                 int idx = (int)SendMessageW(gApp.comboLang, CB_GETCURSEL, 0, 0);
                 if (idx >= 0 && idx < bcn::LANG_COUNT) {
@@ -3773,9 +3785,14 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
     // Headless capability probe only (ZERO swapchains on Launcher startup!)
     EnsureApiProbed(gApp.activeApi);
 
+    // Always fullscreen: borderless popup covering the virtual screen.
+    const int fsX = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    const int fsY = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    const int fsW = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
+    const int fsH = std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
     gApp.hwnd = CreateWindowW(wc.lpszClassName, bcn::Utf8ToWide(bcn::VariantWindowTitle(gApp.activeApi)).c_str(),
-        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-        CW_USEDEFAULT, CW_USEDEFAULT, 1060, 650, nullptr, nullptr, hInst, nullptr);
+        WS_POPUP | WS_CLIPCHILDREN,
+        fsX, fsY, fsW, fsH, nullptr, nullptr, hInst, nullptr);
 
     CreateUIControls(gApp.hwnd, hInst);
     if (gApp.chkDumpPng) {
@@ -3783,7 +3800,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
         SendMessageW(gApp.chkDumpPng, BM_SETCHECK, initChecked ? BST_CHECKED : BST_UNCHECKED, 0);
     }
     SwitchToOverview();
-    ShowWindow(gApp.hwnd, nCmdShow);
+    SetWindowPos(gApp.hwnd, HWND_TOP, fsX, fsY, fsW, fsH, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
 
     MSG msg{};
     double lastTime = NowMs();

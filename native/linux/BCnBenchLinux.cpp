@@ -465,10 +465,12 @@ struct LinuxAppState {
     bcn::VerifySummary verifySummary{};
     int verifyExitCode = 0;
     std::string verifyStatus = "Ready";
+    bcn::VerifyProgressTracker verifyTracker;
     bcn::GraphicsApi benchApi = bcn::API_GL;
     Window vkWin = 0;
     bcn::VkBenchContext vkBench;
     UiRect btnBenchVk{};
+    UiRect btnExitApp{};
 };
 
 static LinuxAppState gApp;
@@ -1095,13 +1097,12 @@ static void StartLinuxVerify(bcn::GraphicsApi api) {
     const char* outPath = bcn::VariantResultFilename(api);
     bcn::ApiCapabilities* capsPtr = (api == bcn::API_GL) ? &gApp.capsGl : &gApp.capsVk;
     gApp.verifyThread = std::thread([api, opt, outPath, capsPtr]() mutable {
-        bcn::VerifyProgressTracker tracker;
         bcn::VerifySummary summary{};
         int ec = 0;
         if (api == bcn::API_GL)
-            ec = bcn::RunVerificationGl(opt, outPath, &summary, &tracker, capsPtr);
+            ec = bcn::RunVerificationGl(opt, outPath, &summary, &gApp.verifyTracker, capsPtr);
         else
-            ec = bcn::RunVerificationVk(opt, outPath, &summary, &tracker, capsPtr);
+            ec = bcn::RunVerificationVk(opt, outPath, &summary, &gApp.verifyTracker, capsPtr);
         gApp.verifySummary = summary;
         gApp.verifyExitCode = ec;
         gApp.verifyDoneFlag.store(true);
@@ -1363,6 +1364,8 @@ static void DrawLauncherUI() {
     gApp.btnLaunchSave = { 20, yRun + 42, kSidebarW - 40, 30 };
     DrawButton(gApp.btnLaunchRun,  "Run 3D Benchmark", 1);
     DrawButton(gApp.btnLaunchSave, "Save Probe Report", 0);
+    gApp.btnExitApp = { 20, yRun + 78, kSidebarW - 40, 30 };
+    DrawButton(gApp.btnExitApp, "Exit", 0);
 
     char seedBuf[48];
     std::snprintf(seedBuf, sizeof(seedBuf), "Seed: 0x%08X", (unsigned)gApp.texSeed);
@@ -1933,6 +1936,9 @@ int main(int argc, char** argv) {
         return 1;
     }
     gApp.screen = DefaultScreen(gApp.dpy);
+    // Always fullscreen: size the main window to the whole screen.
+    gApp.winW = std::max(1, DisplayWidth(gApp.dpy, gApp.screen));
+    gApp.winH = std::max(1, DisplayHeight(gApp.dpy, gApp.screen));
 
     int attribs[] = { GLX_RGBA, GLX_DEPTH_SIZE, 24, GLX_DOUBLEBUFFER, None };
     XVisualInfo* vi = glXChooseVisual(gApp.dpy, gApp.screen, attribs);
@@ -2002,6 +2008,24 @@ int main(int argc, char** argv) {
 
     gApp.gc = XCreateGC(gApp.dpy, gApp.mainWin, 0, nullptr);
     XMapWindow(gApp.dpy, gApp.mainWin);
+    {
+        // Ask the WM for fullscreen (no-op under bare Xvfb; the window
+        // is already sized to the full screen either way).
+        Atom wmState = XInternAtom(gApp.dpy, "_NET_WM_STATE", False);
+        Atom fsAtom = XInternAtom(gApp.dpy, "_NET_WM_STATE_FULLSCREEN", False);
+        XEvent xev{};
+        xev.xclient.type = ClientMessage;
+        xev.xclient.window = gApp.mainWin;
+        xev.xclient.message_type = wmState;
+        xev.xclient.format = 32;
+        xev.xclient.data.l[0] = 1; // _NET_WM_STATE_ADD
+        xev.xclient.data.l[1] = (long)fsAtom;
+        xev.xclient.data.l[2] = 0;
+        xev.xclient.data.l[3] = 1; // source indication: application
+        xev.xclient.data.l[4] = 0;
+        XSendEvent(gApp.dpy, DefaultRootWindow(gApp.dpy), False,
+                   SubstructureRedirectMask | SubstructureNotifyMask, &xev);
+    }
     DrawLauncherUI();
 
     double lastTime = NowMs();
@@ -2009,6 +2033,21 @@ int main(int argc, char** argv) {
 
     while (running) {
         if (gApp.viewState == STATE_LAUNCHER) {
+            if (gApp.verifyRunning && !gApp.verifyDoneFlag.load()) {
+                bcn::VerifyProgressSnapshot snap = gApp.verifyTracker.Snapshot();
+                if (!snap.active_case.empty()) {
+                    std::string live = std::string(bcn::ApiDisplayName(gApp.verifyApi)) + ": " + snap.active_case;
+                    if (!snap.active_substep.empty()) live += " (" + snap.active_substep + ")";
+                    char cbuf[64];
+                    std::snprintf(cbuf, sizeof(cbuf), " [%d/%d]", snap.completed_cases, snap.total_cases);
+                    live += cbuf;
+                    if (live != gApp.verifyStatus) {
+                        gApp.verifyStatus = live;
+                        gApp.statusMsg = live;
+                        DrawLauncherUI();
+                    }
+                }
+            }
             if (gApp.verifyRunning && gApp.verifyDoneFlag.load()) {
                 if (gApp.verifyThread.joinable()) gApp.verifyThread.join();
                 gApp.verifyRunning = false;
@@ -2060,6 +2099,7 @@ int main(int argc, char** argv) {
                 else if (gApp.linuxView == 1 && gApp.btnVerifyGl.contains(mx, my)) { StartLinuxVerify(bcn::API_GL); }
                 else if (gApp.linuxView == 2 && gApp.btnVerifyVk.contains(mx, my)) { StartLinuxVerify(bcn::API_VK); }
                 else if (gApp.linuxView == 2 && gApp.btnBenchVk.contains(mx, my)) { StartVkBenchmarkFromLauncher(); }
+                else if (gApp.btnExitApp.contains(mx, my)) { running = false; }
                 else if (gApp.btnToggleTech.contains(mx, my)) {
                     gApp.showTechDetails = !gApp.showTechDetails;
                     DrawLauncherUI();
