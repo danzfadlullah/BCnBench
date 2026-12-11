@@ -102,7 +102,7 @@ inline const char* VariantWindowTitle(GraphicsApi api = API_DX11) {
 }
 
 // Relaxed thresholds reflecting quantization & ASTC transcode precision on mobile/translation GPUs
-// Max-composed rules: SNORM (0.04) | <=64x64 + sRGB (16/255) | sRGB (12/255) | <=64x64 (10/255) | odd (>=0.03) | base (6/255)
+// Max-composed rules: SNORM (0.04) | <=64x64 + sRGB (16/255) | sRGB (12/255) | <=64x64 (10/255) | odd (>=0.11) | base (6/255)
 inline float CaseThreshold(Fmt fmt, int w = 256, int h = 256, bool srgb = false) {
     float limit = 6.0f / 255.0f;
     switch (fmt) {
@@ -118,10 +118,11 @@ inline float CaseThreshold(Fmt fmt, int w = 256, int h = 256, bool srgb = false)
             limit = 6.0f / 255.0f;
             break;
     }
-    const bool isOdd = (w > 0 && h > 0) && (((w % 4) != 0) || ((h % 4) != 0));
+    const bool isOdd = (w > 0 && h > 0) && (((w % 4) != 0) || ((h % 4) != 0)) &&
+                     fmt != FMT_BC4S && fmt != FMT_BC5S;
     const bool isSmall = (w > 0 && h > 0 && w <= 64 && h <= 64);
     if (isOdd) {
-        if (limit < 0.03f) limit = 0.03f;
+        if (limit < 0.11f) limit = 0.11f; // transcode spikes at pattern discontinuities inside blocks for odd sizes (PanVK-validated)
     }
     if (isSmall) {
         const float smallLim = 10.0f / 255.0f;

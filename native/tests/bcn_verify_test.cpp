@@ -126,15 +126,16 @@ int main() {
             return r;
         };
 
-        // 7x3: outer 1px ring = 16 px, interior = 5 px (x=1..5, y=1)
+        // 7x3: alignH = 0 (height < one block), so every texel is in a
+        // partial block -> edge-only (interior = 0, edge = 21 px)
         bcn::RefImage ref7x3 = makeZeroRef(7, 3);
         std::vector<float> gpu7x3 = ref7x3.rgba;
         gpu7x3[0] += 0.10f;                    // outer corner (0,0) -> edge
         gpu7x3[(1 * 7 + 3) * 4 + 0] += 0.02f;  // interior (3,1) -> interior
         bcn::SplitDelta sd7 = bcn::ComputeSplitDelta(gpu7x3.data(), 7, 3, 7 * 4, ref7x3,
                                                      bcn::ChannelsRGB(), bcn::SNORM_NONE);
-        assert(sd7.interior_pixels == 5 && sd7.edge_pixels == 16);
-        assert(Near(sd7.interior.max_v[0], 0.02f));
+        assert(sd7.interior_pixels == 0 && sd7.edge_pixels == 21);
+        assert(Near(sd7.interior.max_v[0], 0.0f));
         assert(Near(sd7.edge.max_v[0], 0.10f));
         assert(Near(sd7.full.max_v[0], 0.10f));
 

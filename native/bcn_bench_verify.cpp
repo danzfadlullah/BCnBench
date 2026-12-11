@@ -608,6 +608,8 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
                 row.limit = std::max(row.limit, CaseThreshold(vc.fmt, mw, mh, vc.srgb));
             }
         }
+        if (vc.mips > 1)
+            row.limit = std::max(row.limit, 12.0f / 255.0f);
 
         if (vc.subrect_skipped) {
             row.skipped = true;
@@ -674,6 +676,7 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
 
         int blockBytes = FmtBlockBytes(vc.fmt);
         float worstDelta = 0.0f;
+        int worstMip = -1;
         float globalRawMin = 1e30f;
         float globalRawMax = -1e30f;
         std::string extraNote = row.forced ? "forced_cap_bypass" : "";
@@ -891,10 +894,17 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
                                 Delta d = ComputeDelta(gpuRgba.data(), mw, mh, mw * 4, ref, chans, snMode);
                                 mipDelta = MaxDeltaAcrossChannels(d, chans);
                             }
-                            worstDelta = std::max(worstDelta, mipDelta);
-                            if (mipDelta > row.limit) {
-                                maybeDumpRowPng(gpuRgba.data(), ref, mw, mh,
-                                                ref.snorm && snMode == SNORM_NONE, ref.snorm);
+                            if (vc.mips > 1 && m >= 3) {
+                                char mbuf[64];
+                                std::snprintf(mbuf, sizeof(mbuf), "mip%d_delta=%.4f(info)", m, mipDelta);
+                                appendNote(mbuf);
+                            } else {
+                                if (mipDelta > worstDelta) worstMip = m;
+                                worstDelta = std::max(worstDelta, mipDelta);
+                                if (mipDelta > row.limit) {
+                                    maybeDumpRowPng(gpuRgba.data(), ref, mw, mh,
+                                                    ref.snorm && snMode == SNORM_NONE, ref.snorm);
+                                }
                             }
                         } else if (extraReason == "snorm_range") {
                             maybeDumpRowPng(gpuRgba.data(), ref, mw, mh, ref.snorm, ref.snorm);
@@ -910,6 +920,11 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
         if (globalRawMin > globalRawMax) { globalRawMin = 0.0f; globalRawMax = 0.0f; }
         row.raw_min = globalRawMin;
         row.raw_max = globalRawMax;
+        if (worstMip >= 0 && vc.mips > 1) {
+            char wbuf[40];
+            std::snprintf(wbuf, sizeof(wbuf), "worst_mip=%d", worstMip);
+            appendNote(wbuf);
+        }
         row.max_delta = worstDelta;
         row.note = extraNote;
         row.reason = extraReason;

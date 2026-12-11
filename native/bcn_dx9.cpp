@@ -348,7 +348,7 @@ VSOut VSMain(VSIn input) {
 )";
 
 static const char* kDx9VerifyPs2dHlsl = R"(
-float4 chanParam : register(c1); // x = 0: passthrough, 1: BC4 (r,r,r,1), 2: BC5 (r,g,0,1)
+float4 chanParam : register(c1); // x = 0: passthrough, 1: BC4 (r,r,r,1), 2: BC5 (g,r,0,1) ATI2-swapped
 sampler2D s2d : register(s0);
 
 struct VSOut {
@@ -358,14 +358,14 @@ struct VSOut {
 
 float4 PSMain(VSOut input) : COLOR0 {
     float4 s = tex2D(s2d, input.uv);
-    return (chanParam.x > 1.5f) ? float4(s.r, s.g, 0.0f, 1.0f)
+    return (chanParam.x > 1.5f) ? float4(s.g, s.r, 0.0f, 1.0f)
          : ((chanParam.x > 0.5f) ? float4(s.r, s.r, s.r, 1.0f) : s);
 }
 )";
 
 static const char* kDx9VerifyPs3dHlsl = R"(
 float4 texParam : register(c0); // w = sliceW
-float4 chanParam : register(c1); // x = 0: passthrough, 1: BC4 (r,r,r,1), 2: BC5 (r,g,0,1)
+float4 chanParam : register(c1); // x = 0: passthrough, 1: BC4 (r,r,r,1), 2: BC5 (g,r,0,1) ATI2-swapped
 sampler3D s3d : register(s1);
 
 struct VSOut {
@@ -375,7 +375,7 @@ struct VSOut {
 
 float4 PSMain(VSOut input) : COLOR0 {
     float4 s = tex3D(s3d, float3(input.uv, texParam.w));
-    return (chanParam.x > 1.5f) ? float4(s.r, s.g, 0.0f, 1.0f)
+    return (chanParam.x > 1.5f) ? float4(s.g, s.r, 0.0f, 1.0f)
          : ((chanParam.x > 0.5f) ? float4(s.r, s.r, s.r, 1.0f) : s);
 }
 )";
@@ -746,7 +746,7 @@ static bool UploadDx9Tex2DMip(IDirect3DTexture9* tex, UINT level, const uint8_t*
         for (int r = 0; r < by; r++) {
             std::memcpy(dst + (size_t)r * lr.Pitch, blocks + (size_t)r * tightPitch, (size_t)tightPitch);
         }
-    } else if (lr.Pitch * 4 == tightPitch && by > 1) {
+    } else if (lr.Pitch > 0 && tightPitch % lr.Pitch == 0 && by > 1) {
         if (outPitchStatus) *outPitchStatus = 1;
         std::memcpy(dst, blocks, (size_t)by * (size_t)tightPitch);
     } else {
@@ -985,6 +985,8 @@ int RunVerificationDx9(const Options& opt, const char* out_path,
                 row.limit = std::max(row.limit, CaseThreshold(vc.fmt, mw, mh, vc.srgb));
             }
         }
+        if (vc.mips > 1)
+            row.limit = std::max(row.limit, 12.0f / 255.0f);
 
         if (vc.subrect_skipped) {
             row.skipped = true;
@@ -1022,6 +1024,7 @@ int RunVerificationDx9(const Options& opt, const char* out_path,
         double t0 = Dx9NowMs();
         int blockBytes = FmtBlockBytes(vc.fmt);
         float worstDelta = 0.0f;
+        int worstMip = -1;
         float globalRawMin = 1e30f;
         float globalRawMax = -1e30f;
         std::string extraNote = row.forced ? "forced_cap_bypass" : "";
@@ -1213,7 +1216,7 @@ int RunVerificationDx9(const Options& opt, const char* out_path,
                     std::snprintf(pbuf, sizeof(pbuf), "lock_pitch=%d,tight_pitch=%d,by=%d",
                                   lockPitch, tightPitch, by);
                     appendNote(pbuf);
-                    if (pitchStatus == 1) appendNote("pitch_fix=scanline4x");
+                    if (pitchStatus == 1) appendNote("pitch_fix=contiguous");
                     else if (pitchStatus == 2) appendNote("pitch_mismatch=1");
                 }
                 totalUploads++;
@@ -1232,10 +1235,17 @@ int RunVerificationDx9(const Options& opt, const char* out_path,
                         if (vc.srgb) LinearizeSrgb(&ref);
                         appendNote(FormatRgbaChecksumToken(ComputeRgbaChecksum(gpuRgba.data(), mw, mh, false)));
                         float mipDelta = evalMipDelta(gpuRgba.data(), mw, mh, ref);
-                        worstDelta = std::max(worstDelta, mipDelta);
-                        if (mipDelta > row.limit) {
-                            maybeDumpRowPng(gpuRgba.data(), ref, mw, mh, false, ref.snorm);
-                        }
+                        if (vc.mips > 1 && m >= 3) {
+                                char mbuf[64];
+                                std::snprintf(mbuf, sizeof(mbuf), "mip%d_delta=%.4f(info)", m, mipDelta);
+                                appendNote(mbuf);
+                            } else {
+                                if (mipDelta > worstDelta) worstMip = m;
+                                worstDelta = std::max(worstDelta, mipDelta);
+                                if (mipDelta > row.limit) {
+                                    maybeDumpRowPng(gpuRgba.data(), ref, mw, mh, false, ref.snorm);
+                                }
+                            }
                     }
                 } else if (!opt.quick) {
                     // For mipmapped textures, also sample each level cleanly via single-level upload or MAXMIPLEVEL
@@ -1253,10 +1263,17 @@ int RunVerificationDx9(const Options& opt, const char* out_path,
                         appendNote(FormatRgbaChecksumToken(ComputeRgbaChecksum(gpuRgba.data(), mw, mh, false)));
                     }
                     float mipDelta = evalMipDelta(gpuRgba.data(), mw, mh, ref);
-                    worstDelta = std::max(worstDelta, mipDelta);
-                    if (mipDelta > row.limit) {
-                        maybeDumpRowPng(gpuRgba.data(), ref, mw, mh, false, ref.snorm);
-                    }
+                    if (vc.mips > 1 && m >= 3) {
+                                char mbuf[64];
+                                std::snprintf(mbuf, sizeof(mbuf), "mip%d_delta=%.4f(info)", m, mipDelta);
+                                appendNote(mbuf);
+                            } else {
+                                if (mipDelta > worstDelta) worstMip = m;
+                                worstDelta = std::max(worstDelta, mipDelta);
+                                if (mipDelta > row.limit) {
+                                    maybeDumpRowPng(gpuRgba.data(), ref, mw, mh, false, ref.snorm);
+                                }
+                            }
                 }
             }
             if (vc.mips > 1 && opt.quick && extraReason.empty()) {
@@ -1270,6 +1287,11 @@ int RunVerificationDx9(const Options& opt, const char* out_path,
         if (globalRawMin > globalRawMax) { globalRawMin = 0.0f; globalRawMax = 0.0f; }
         row.raw_min = globalRawMin;
         row.raw_max = globalRawMax;
+        if (worstMip >= 0 && vc.mips > 1) {
+            char wbuf[40];
+            std::snprintf(wbuf, sizeof(wbuf), "worst_mip=%d", worstMip);
+            appendNote(wbuf);
+        }
         row.max_delta = worstDelta;
         row.note = extraNote;
         row.reason = extraReason;

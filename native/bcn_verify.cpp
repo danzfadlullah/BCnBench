@@ -234,7 +234,7 @@ SplitDelta ComputeSplitDelta(const float* gpu, int w, int h, int row_floats,
     SplitDelta sd{};
     if (!gpu || w <= 0 || h <= 0 || ref.w != w || ref.h != h) return sd;
 
-    const bool hasPartialBorder = (w >= 5 && h >= 5) && (((w % 4) != 0) || ((h % 4) != 0));
+    const bool hasPartialBorder = (((w % 4) != 0) || ((h % 4) != 0));
     const int alignW = (w / 4) * 4;
     const int alignH = (h / 4) * 4;
 
