@@ -162,6 +162,21 @@ namespace bcn {
 #ifndef GL_RGBA16F
 #define GL_RGBA16F                             0x881A
 #endif
+#ifndef GL_MAX_TEXTURE_SIZE
+#define GL_MAX_TEXTURE_SIZE                    0x0D33
+#endif
+#ifndef GL_MAX_3D_TEXTURE_SIZE
+#define GL_MAX_3D_TEXTURE_SIZE                 0x8073
+#endif
+#ifndef GL_MAX_RENDERBUFFER_SIZE
+#define GL_MAX_RENDERBUFFER_SIZE               0x84D6
+#endif
+#ifndef GL_MAX_VERTEX_ATTRIBS
+#define GL_MAX_VERTEX_ATTRIBS                  0x8869
+#endif
+#ifndef GL_MAX_FRAGMENT_UNIFORM_COMPONENTS
+#define GL_MAX_FRAGMENT_UNIFORM_COMPONENTS     0x8B49
+#endif
 #define GL_COMPRESSED_RGBA_BPTC_UNORM          0x8E8C
 #define GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM    0x8E8D
 #define GL_COMPRESSED_RGB_BPTC_SIGNED_FLOAT    0x8E8E
@@ -965,6 +980,13 @@ void ProbeCapabilitiesGl(ApiCapabilities* out) {
         const char* allExt = (const char*)d.glGetString(GL_EXTENSIONS);
         if (allExt) extList = allExt;
     }
+    out->glExtensionsList = extList;
+    while (!out->glExtensionsList.empty() && out->glExtensionsList.back() == ' ') out->glExtensionsList.pop_back();
+    out->glExtensionCount = 0;
+    for (char ch : out->glExtensionsList) {
+        if (ch == ' ') out->glExtensionCount++;
+    }
+    if (!out->glExtensionsList.empty()) out->glExtensionCount++;
 
     auto hasExt = [&](const char* name) -> bool {
         return extList.find(name) != std::string::npos;
@@ -1001,6 +1023,20 @@ void ProbeCapabilitiesGl(ApiCapabilities* out) {
         out->glMaxAniso = maxAniso > 1.0f ? maxAniso : 1.0f;
     } else {
         out->glMaxAniso = 1.0f;
+    }
+
+    {
+        GLint limTex2D = 0, limTex3D = 0, limRb = 0, limAttr = 0, limFragUni = 0;
+        d.glGetIntegerv(GL_MAX_TEXTURE_SIZE, &limTex2D);
+        d.glGetIntegerv(GL_MAX_3D_TEXTURE_SIZE, &limTex3D);
+        d.glGetIntegerv(GL_MAX_RENDERBUFFER_SIZE, &limRb);
+        d.glGetIntegerv(GL_MAX_VERTEX_ATTRIBS, &limAttr);
+        d.glGetIntegerv(GL_MAX_FRAGMENT_UNIFORM_COMPONENTS, &limFragUni);
+        char limBuf[256];
+        std::snprintf(limBuf, sizeof(limBuf),
+                      "Limits: Tex2D=%d Tex3D=%d Renderbuffer=%d Attribs=%d FragUniformComps=%d",
+                      limTex2D, limTex3D, limRb, limAttr, limFragUni);
+        out->glLimitsText = limBuf;
     }
 
     // Modern feature caps
@@ -1130,7 +1166,15 @@ void ProbeCapabilitiesGl(ApiCapabilities* out) {
         out->glTessShader ? "Yes" : "No",
         out->glGeomShader ? "Yes" : "No",
         out->glPrimRestart ? "Yes" : "No");
-    out->capsClipboardReport = reportBuf;
+    {
+        std::string rep = reportBuf;
+        if (!out->glLimitsText.empty()) rep += "\n" + out->glLimitsText + "\n";
+        if (!out->glExtensionsList.empty()) {
+            rep += "\nExtensions (" + std::to_string(out->glExtensionCount) + "):\n";
+            rep += out->glExtensionsList + "\n";
+        }
+        out->capsClipboardReport = rep;
+    }
 }
 
 // ============================================================================

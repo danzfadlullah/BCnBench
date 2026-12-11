@@ -1039,6 +1039,71 @@ void ProbeCapabilitiesVk(ApiCapabilities* out) {
     out->vkSamplerAniso = (vk.feats.samplerAnisotropy == VK_TRUE);
     out->vkPipelineStats = (vk.feats.pipelineStatisticsQuery == VK_TRUE);
 
+    // Complete-info metadata for the Overview cards.
+    if (vk.ldr.vkEnumerateDeviceExtensionProperties) {
+        uint32_t ec = 0;
+        if (vk.ldr.vkEnumerateDeviceExtensionProperties(vk.phys, nullptr, &ec, nullptr) == VK_SUCCESS && ec > 0) {
+            std::vector<VkExtensionProperties> exts(ec);
+            if (vk.ldr.vkEnumerateDeviceExtensionProperties(vk.phys, nullptr, &ec, exts.data()) == VK_SUCCESS) {
+                out->vkExtensionCount = (int)ec;
+                for (const auto& e : exts) {
+                    if (!out->vkExtensionsList.empty()) out->vkExtensionsList += ' ';
+                    out->vkExtensionsList += e.extensionName;
+                }
+            }
+        }
+    }
+    {
+        char lb[512];
+        std::snprintf(lb, sizeof(lb),
+                      "Limits: Img2D=%u Img3D=%u BoundSets=%u PerStageSamplers=%u ComputeWG=%u,%u,%u PushConst=%u",
+                      vk.props.limits.maxImageDimension2D, vk.props.limits.maxImageDimension3D,
+                      vk.props.limits.maxBoundDescriptorSets, vk.props.limits.maxPerStageDescriptorSamplers,
+                      vk.props.limits.maxComputeWorkGroupSize[0], vk.props.limits.maxComputeWorkGroupSize[1],
+                      vk.props.limits.maxComputeWorkGroupSize[2], vk.props.limits.maxPushConstantsSize);
+        out->vkLimitsText = lb;
+    }
+    {
+        struct VkFeatName { const char* name; VkBool32 value; };
+        const VkFeatName featsOn[] = {
+            { "robustBufferAccess", vk.feats.robustBufferAccess },
+            { "fullDrawIndexUint32", vk.feats.fullDrawIndexUint32 },
+            { "imageCubeArray", vk.feats.imageCubeArray },
+            { "independentBlend", vk.feats.independentBlend },
+            { "geometryShader", vk.feats.geometryShader },
+            { "tessellationShader", vk.feats.tessellationShader },
+            { "sampleRateShading", vk.feats.sampleRateShading },
+            { "dualSrcBlend", vk.feats.dualSrcBlend },
+            { "multiDrawIndirect", vk.feats.multiDrawIndirect },
+            { "drawIndirectFirstInstance", vk.feats.drawIndirectFirstInstance },
+            { "depthClamp", vk.feats.depthClamp },
+            { "depthBounds", vk.feats.depthBounds },
+            { "multiViewport", vk.feats.multiViewport },
+            { "samplerAnisotropy", vk.feats.samplerAnisotropy },
+            { "textureCompressionETC2", vk.feats.textureCompressionETC2 },
+            { "textureCompressionASTC_LDR", vk.feats.textureCompressionASTC_LDR },
+            { "textureCompressionBC", vk.feats.textureCompressionBC },
+            { "occlusionQueryPrecise", vk.feats.occlusionQueryPrecise },
+            { "pipelineStatisticsQuery", vk.feats.pipelineStatisticsQuery },
+            { "vertexPipelineStoresAndAtomics", vk.feats.vertexPipelineStoresAndAtomics },
+            { "fragmentStoresAndAtomics", vk.feats.fragmentStoresAndAtomics },
+            { "shaderImageGatherExtended", vk.feats.shaderImageGatherExtended },
+            { "shaderStorageImageMultisample", vk.feats.shaderStorageImageMultisample },
+            { "shaderClipDistance", vk.feats.shaderClipDistance },
+            { "shaderCullDistance", vk.feats.shaderCullDistance },
+            { "shaderFloat64", vk.feats.shaderFloat64 },
+            { "shaderInt64", vk.feats.shaderInt64 },
+            { "sparseBinding", vk.feats.sparseBinding },
+            { "variableMultisampleRate", vk.feats.variableMultisampleRate },
+        };
+        for (const auto& f : featsOn) {
+            if (f.value == VK_TRUE) {
+                if (!out->vkFeaturesText.empty()) out->vkFeaturesText += ", ";
+                out->vkFeaturesText += f.name;
+            }
+        }
+    }
+
     char det[192];
     std::snprintf(det, sizeof(det), "Vulkan %s (%s, VRAM %llu MB)",
                   out->vkApiVersion.c_str(), out->vkDriverName.c_str(), out->vramMB);
@@ -1108,6 +1173,15 @@ void ProbeCapabilitiesVk(ApiCapabilities* out) {
         bool ok = checkFmt(cf.vf, &bits);
         std::snprintf(vbuf, sizeof(vbuf), "  %-10s: %s (opt=0x%08X)\n", cf.name, ok ? "OK" : "NO", bits);
         rep += vbuf;
+    }
+    if (!out->vkLimitsText.empty()) rep += out->vkLimitsText + "\n";
+    if (!out->vkFeaturesText.empty()) rep += "Enabled Features: " + out->vkFeaturesText + "\n";
+    if (!out->vkExtensionsList.empty()) {
+        char eb2[64];
+        std::snprintf(eb2, sizeof(eb2), "Extensions (%d): ", out->vkExtensionCount);
+        rep += eb2;
+        rep += out->vkExtensionsList;
+        rep += "\n";
     }
     out->capsClipboardReport = rep;
     out->available = true;

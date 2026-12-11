@@ -2187,10 +2187,10 @@ static void RunAllSuiteFromLauncher() {
     bcn::EstimateVerificationTotals(opt, bcn::API_DX9, &estTotal, estFmt);
     gVerifyProgress.Start(0, "DX9", estTotal, estFmt, 0, true, 1, 3);
 
-    // Overview has no progress view: move to the first API's panel (and
-    // follow the suite panel to panel) so the running case stays visible.
-    gApp.suiteFollowApi = gApp.viewOverview;
-    if (gApp.viewOverview) SwitchSelectedApi(bcn::API_DX9);
+    // Always follow the suite from the first API's panel so the running
+    // case stays visible, wherever Run All was pressed from.
+    gApp.suiteFollowApi = true;
+    if (gApp.viewOverview || gApp.activeApi != bcn::API_DX9) SwitchSelectedApi(bcn::API_DX9);
 
     gApp.verifyRunning = true;
     gApp.verifyIsSuite = true;
@@ -2540,6 +2540,13 @@ static void DrawOverviewCards(HDC hdc, int cw, int ch, bcn::UiLanguage lang, boo
         body += L"PipelineStats: " + std::wstring(yn(vk.vkPipelineStats)) + L"\r\n";
         body += L"TexCompBC: " + std::wstring(yn(vk.vkTexCompBC)) + L"\r\n";
         body += fmtBadges(vk);
+        if (!vk.vkLimitsText.empty()) body += L"\r\n" + bcn::Utf8ToWide(vk.vkLimitsText);
+        if (!vk.vkFeaturesText.empty()) body += L"\r\nFeatures: " + bcn::Utf8ToWide(vk.vkFeaturesText);
+        if (!vk.vkExtensionsList.empty()) {
+            char eb[64];
+            std::snprintf(eb, sizeof(eb), "Extensions (%d):\r\n", vk.vkExtensionCount);
+            body += L"\r\n" + bcn::Utf8ToWide(eb) + bcn::Utf8ToWide(vk.vkExtensionsList);
+        }
     }
     SelectObject(hdc, gApp.uiFont);
     SetTextColor(hdc, RGB(30, 41, 59));
@@ -2577,6 +2584,12 @@ static void DrawOverviewCards(HDC hdc, int cw, int ch, bcn::UiLanguage lang, boo
         body += L"GeometryShader: " + std::wstring(yn(gl.glGeomShader)) + L"\r\n";
         body += L"PrimitiveRestart: " + std::wstring(yn(gl.glPrimRestart)) + L"\r\n";
         body += fmtBadges(gl);
+        if (!gl.glLimitsText.empty()) body += L"\r\n" + bcn::Utf8ToWide(gl.glLimitsText);
+        if (!gl.glExtensionsList.empty()) {
+            char eb[64];
+            std::snprintf(eb, sizeof(eb), "Extensions (%d):\r\n", gl.glExtensionCount);
+            body += L"\r\n" + bcn::Utf8ToWide(eb) + bcn::Utf8ToWide(gl.glExtensionsList);
+        }
     }
     SelectObject(hdc, gApp.uiFont);
     SetTextColor(hdc, RGB(30, 41, 59));

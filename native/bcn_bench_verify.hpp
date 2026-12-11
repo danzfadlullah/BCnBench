@@ -195,6 +195,10 @@ struct ApiCapabilities {
     bool vkTessShader = false;
     bool vkSamplerAniso = false;
     bool vkPipelineStats = false;
+    std::string vkExtensionsList;
+    int vkExtensionCount = 0;
+    std::string vkLimitsText;
+    std::string vkFeaturesText;
 
     // OpenGL Overview metadata (populated by ProbeCapabilitiesGl)
     std::string glVendor;
@@ -212,6 +216,9 @@ struct ApiCapabilities {
     bool glPrimRestart = false;
     bool glSnormOk = true; // false when signed RGTC sampling clamps negatives (Mesa llvmpipe/Zink)
     bool glIsSurfaceless = false;
+    std::string glExtensionsList;
+    int glExtensionCount = 0;
+    std::string glLimitsText;
 };
 
 struct FormatDiagStats {
