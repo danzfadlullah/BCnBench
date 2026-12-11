@@ -76,7 +76,7 @@ jobs:
         run: |
           mkdir -p release/windows
           ${{ matrix.compiler }} -O2 -std=c++17 native/*.cpp -o release/windows/${{ matrix.exe }} \
-            -static -static-libgcc -static-libstdc++ -mwindows -ld3d11 -ldxgi -lgdi32 -luser32
+            -static -static-libgcc -static-libstdc++ -mwindows -ld3d11 -ldxgi -lgdi32 -luser32 -lopengl32
           file release/windows/${{ matrix.exe }}
 
       - name: Upload Windows ${{ matrix.arch }} binary

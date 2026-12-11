@@ -337,7 +337,7 @@ struct VkLoader {
         return nullptr;
     }
 
-    bool LoadLibrary() {
+    bool OpenLibrary() {
         if (vkGetInstanceProcAddr) return true;
 #if defined(_WIN32)
         lib = LoadLibraryA("vulkan-1.dll");
@@ -541,7 +541,7 @@ struct VkCtx {
     }
 
     bool InitInstance(bool forSurface, const char* platformSurfExt, std::string* errOut) {
-        if (!ldr.LoadLibrary()) {
+        if (!ldr.OpenLibrary()) {
             if (errOut) *errOut = "Vulkan loader unavailable (vulkan-1.dll / libvulkan.so.1 missing)";
             return false;
         }
