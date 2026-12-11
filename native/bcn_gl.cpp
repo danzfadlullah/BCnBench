@@ -147,6 +147,18 @@ namespace bcn {
 #define GL_COMPRESSED_SIGNED_RED_RGTC1         0x8DBC
 #define GL_COMPRESSED_RG_RGTC2                 0x8DBD
 #define GL_COMPRESSED_SIGNED_RG_RGTC2          0x8DBE
+#ifndef GL_DEPTH_COMPONENT
+#define GL_DEPTH_COMPONENT                     0x1902
+#endif
+#ifndef GL_NONE
+#define GL_NONE                                0x0000
+#endif
+#ifndef GL_POLYGON_OFFSET_FILL
+#define GL_POLYGON_OFFSET_FILL                 0x8037
+#endif
+#ifndef GL_PACK_ALIGNMENT
+#define GL_PACK_ALIGNMENT                      0x0D05
+#endif
 #define GL_COMPRESSED_RGBA_BPTC_UNORM          0x8E8C
 #define GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM    0x8E8D
 #define GL_COMPRESSED_RGB_BPTC_SIGNED_FLOAT    0x8E8E
@@ -213,6 +225,11 @@ typedef void (APIENTRY* PFN_glDrawElements)(GLenum mode, GLsizei count, GLenum t
 
 typedef const GLubyte* (APIENTRY* PFN_glGetStringi)(GLenum name, GLuint index);
 typedef void (APIENTRY* PFN_glActiveTexture)(GLenum texture);
+typedef void (APIENTRY* PFN_glGenerateMipmap)(GLenum target);
+typedef void (APIENTRY* PFN_glDrawBuffer)(GLenum mode);
+typedef void (APIENTRY* PFN_glReadBuffer)(GLenum mode);
+typedef void (APIENTRY* PFN_glPixelStorei)(GLenum pname, GLint param);
+typedef void (APIENTRY* PFN_glPolygonOffset)(GLfloat factor, GLfloat units);
 typedef void (APIENTRY* PFN_glCompressedTexImage2D)(GLenum target, GLint level, GLenum internalformat, GLsizei width, GLsizei height, GLint border, GLsizei imageSize, const void* data);
 typedef void (APIENTRY* PFN_glCompressedTexSubImage2D)(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLsizei imageSize, const void* data);
 typedef void (APIENTRY* PFN_glTexImage3D)(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLsizei depth, GLint border, GLenum format, GLenum type, const void* pixels);
@@ -285,6 +302,11 @@ typedef void   (APIENTRY* PFN_glGetQueryObjectui64v)(GLuint id, GLenum pname, GL
 
 struct GlDispatch {
     bool loaded = false;
+    PFN_glGenerateMipmap glGenerateMipmap = nullptr;
+    PFN_glDrawBuffer glDrawBuffer = nullptr;
+    PFN_glReadBuffer glReadBuffer = nullptr;
+    PFN_glPixelStorei glPixelStorei = nullptr;
+    PFN_glPolygonOffset glPolygonOffset = nullptr;
     PFN_glEnable glEnable = nullptr;
     PFN_glDisable glDisable = nullptr;
     PFN_glViewport glViewport = nullptr;
@@ -470,6 +492,11 @@ static bool InitGlDispatch(GlDispatch* d) {
     RESOLVE_GL(glGetFloatv);
     RESOLVE_GL(glGetError);
     RESOLVE_GL(glFinish);
+    RESOLVE_GL(glGenerateMipmap);
+    RESOLVE_GL(glDrawBuffer);
+    RESOLVE_GL(glReadBuffer);
+    RESOLVE_GL(glPixelStorei);
+    RESOLVE_GL(glPolygonOffset);
     RESOLVE_GL(glFlush);
     RESOLVE_GL(glGenTextures);
     RESOLVE_GL(glDeleteTextures);
@@ -1803,8 +1830,199 @@ struct GlBenchImpl {
     GLuint fboShadow = 0;
     GLuint texShadow = 0;
 
+    // Courtyard scene state (ported from the Linux GLX renderer)
+    bcn::CourtyardMeshBundle mesh;
+    std::vector<bcn::SceneDrawBatch> draws;
+    bcn::CourtyardLights lights{};
+    GLuint ctDiff[bcn::MAT_COUNT][MODE_INTERACTIVE_COUNT]{};
+    GLuint ctNorm[bcn::MAT_COUNT][MODE_INTERACTIVE_COUNT]{};
+    size_t ctDiffVram[MODE_INTERACTIVE_COUNT]{};
+    size_t ctNormVram[MODE_INTERACTIVE_COUNT]{};
+    GLint locMvp = -1, locModel = -1, locLightMvp = -1;
+    GLint locTexDiff = -1, locTexNorm = -1, locTexShadow = -1;
+    GLint locCamPosFog = -1, locSunDir = -1, locSunCol = -1;
+    GLint locPt0Pos = -1, locPt0Col = -1, locPt1Pos = -1, locPt1Col = -1;
+    GLint locFogCol = -1, locMatParam = -1, locTintEmissive = -1, locShadowEnabled = -1;
+    GLint locShadowMvp = -1;
+    GLint locCubeMvp = -1, locCubeTex = -1;
+    int drawCalls = 1;
+    int triangles = 12;
+
     GlContextScope ctx;
 };
+
+static const char* kBenchShadowVS = R"(
+#version 120
+attribute vec3 aPos;
+uniform mat4 uLightWorldMvp;
+void main() {
+    gl_Position = uLightWorldMvp * vec4(aPos, 1.0);
+}
+)";
+
+static const char* kBenchShadowFS = R"(
+#version 120
+void main() {
+    gl_FragColor = vec4(1.0);
+}
+)";
+
+static const char* kBenchCubeVS = R"(
+#version 120
+attribute vec3 aPos;
+attribute vec2 aUv;
+uniform mat4 uMvp;
+varying vec2 vUv;
+void main() {
+    vUv = aUv;
+    gl_Position = uMvp * vec4(aPos, 1.0);
+}
+)";
+
+static const char* kBenchCubeFS = R"(
+#version 120
+uniform sampler2D uTex;
+varying vec2 vUv;
+void main() {
+    gl_FragColor = texture2D(uTex, vUv);
+}
+)";
+
+static const char* kBenchCourtyardVS = R"(
+#version 120
+attribute vec3 aPos;
+attribute vec3 aNorm;
+attribute vec3 aTang;
+attribute vec2 aUv;
+
+uniform mat4 uMvp;
+uniform mat4 uModel;
+uniform mat4 uLightMvp;
+
+varying vec3 vWorldPos;
+varying vec3 vWorldN;
+varying vec3 vWorldT;
+varying vec3 vWorldB;
+varying vec2 vUv;
+varying vec4 vLightPos;
+
+void main() {
+    vec4 wp = uModel * vec4(aPos, 1.0);
+    vWorldPos = wp.xyz;
+    mat3 m3 = mat3(uModel[0].xyz, uModel[1].xyz, uModel[2].xyz);
+    vWorldN = normalize(m3 * aNorm);
+    vWorldT = normalize(m3 * aTang);
+    vWorldB = cross(vWorldN, vWorldT);
+    vUv = aUv;
+    vLightPos = uLightMvp * wp;
+    gl_Position = uMvp * vec4(aPos, 1.0);
+}
+)";
+
+static const char* kBenchCourtyardFS = R"(
+#version 120
+uniform sampler2D uTexDiff;
+uniform sampler2D uTexNorm;
+uniform sampler2D uTexShadow;
+
+uniform vec4 uCamPosFog;
+uniform vec4 uSunDir;
+uniform vec4 uSunCol;
+uniform vec4 uPt0Pos;
+uniform vec4 uPt0Col;
+uniform vec4 uPt1Pos;
+uniform vec4 uPt1Col;
+uniform vec4 uFogCol;
+uniform vec4 uMatParam;
+uniform vec4 uTintEmissive;
+uniform float uShadowEnabled;
+
+varying vec3 vWorldPos;
+varying vec3 vWorldN;
+varying vec3 vWorldT;
+varying vec3 vWorldB;
+varying vec2 vUv;
+varying vec4 vLightPos;
+
+float EvalPcfShadow(vec4 lp, float ndotl) {
+    if (uShadowEnabled < 0.5) return 1.0;
+    vec3 ndc = lp.xyz / max(lp.w, 1e-5);
+    vec2 suv = ndc.xy * 0.5 + 0.5;
+    if (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0 || ndc.z > 1.0 || ndc.z < -1.0) {
+        return 1.0;
+    }
+    float bias = max(0.0012, 0.0038 * (1.0 - ndotl));
+    float dRef = (ndc.z * 0.5 + 0.5) - bias;
+    float texel = 1.0 / 1024.0;
+    float s = 0.0;
+    s += (texture2D(uTexShadow, suv + vec2(-0.5, -0.5) * texel).r >= dRef) ? 1.0 : 0.0;
+    s += (texture2D(uTexShadow, suv + vec2( 0.5, -0.5) * texel).r >= dRef) ? 1.0 : 0.0;
+    s += (texture2D(uTexShadow, suv + vec2(-0.5,  0.5) * texel).r >= dRef) ? 1.0 : 0.0;
+    s += (texture2D(uTexShadow, suv + vec2( 0.5,  0.5) * texel).r >= dRef) ? 1.0 : 0.0;
+    return s * 0.25;
+}
+
+void main() {
+    vec4 albTex = texture2D(uTexDiff, vUv);
+    vec3 albedo = albTex.rgb * uTintEmissive.rgb;
+
+    vec2 nXY = texture2D(uTexNorm, vUv).xy * 2.0 - 1.0;
+    float nZ = sqrt(clamp(1.0 - dot(nXY, nXY), 0.0, 1.0));
+    vec3 N = normalize(vWorldT * nXY.x + vWorldB * nXY.y + vWorldN * nZ);
+    vec3 V = normalize(uCamPosFog.xyz - vWorldPos);
+
+    float rough = clamp(uMatParam.x, 0.12, 0.96);
+    float metal = uMatParam.y;
+    float shininess = mix(72.0, 8.0, rough);
+    vec3 diffCol = albedo * (1.0 - 0.85 * metal);
+    vec3 specCol = mix(vec3(0.04, 0.04, 0.04), albedo, metal);
+
+    vec3 Ls = normalize(uSunDir.xyz);
+    float ndotlS = clamp(dot(N, Ls), 0.0, 1.0);
+    float shadow = EvalPcfShadow(vLightPos, ndotlS);
+    vec3 Hs = normalize(Ls + V);
+    float specS = pow(clamp(dot(N, Hs), 0.0, 1.0), shininess) * mix(0.85, 0.12, rough);
+    vec3 lit = (diffCol * ndotlS + specCol * specS) * uSunCol.rgb * shadow;
+
+    vec3 d0 = uPt0Pos.xyz - vWorldPos;
+    float att0 = 1.0 / (1.0 + 0.18 * dot(d0, d0));
+    vec3 L0 = normalize(d0);
+    float ndl0 = clamp(dot(N, L0), 0.0, 1.0);
+    vec3 H0 = normalize(L0 + V);
+    float sp0 = pow(clamp(dot(N, H0), 0.0, 1.0), shininess) * mix(0.70, 0.10, rough);
+    lit += (diffCol * ndl0 + specCol * sp0) * uPt0Col.rgb * att0;
+
+    vec3 d1 = uPt1Pos.xyz - vWorldPos;
+    float att1 = 1.0 / (1.0 + 0.22 * dot(d1, d1));
+    vec3 L1 = normalize(d1);
+    float ndl1 = clamp(dot(N, L1), 0.0, 1.0);
+    vec3 H1 = normalize(L1 + V);
+    float sp1 = pow(clamp(dot(N, H1), 0.0, 1.0), shininess) * mix(0.70, 0.10, rough);
+    lit += (diffCol * ndl1 + specCol * sp1) * uPt1Col.rgb * att1;
+
+    float hemi = 0.5 + 0.5 * N.y;
+    lit += diffCol * mix(vec3(0.06, 0.07, 0.10), vec3(0.18, 0.20, 0.25), hemi);
+
+    float emis = uTintEmissive.w;
+    float runeGlow = clamp((albedo.b - albedo.r) * 1.8, 0.0, 1.0) * emis;
+    lit += albedo * (runeGlow * 1.45 + max(0.0, emis - 0.9) * 0.5);
+
+    float dist = length(uCamPosFog.xyz - vWorldPos);
+    float fogT = 1.0 - exp(-pow(dist * uCamPosFog.w, 1.4));
+    lit = mix(lit, uFogCol.rgb, clamp(fogT, 0.0, 1.0));
+    gl_FragColor = vec4(clamp(lit, 0.0, 1.0), 1.0);
+}
+)";
+
+static float GlDiagIndexForMode(TexMode m) {
+    switch (m) {
+        case MODE_BC1: return DIAG_BC1;
+        case MODE_BC3: return DIAG_BC3;
+        case MODE_BC5: return DIAG_BC5;
+        case MODE_BC7: return DIAG_BC7;
+        default: return -1.0f;
+    }
+}
 
 bool GlBenchContext::Init(void* renderHwnd, int w, int h, BenchScene scene, TexPreset preset, int resolution,
                           int presentInterval, uint32_t texSeed,
@@ -1896,87 +2114,253 @@ bool GlBenchContext::BuildTextures(TexPreset preset, int resolution, uint32_t te
     imp->preset = preset;
     imp->resolution = resolution;
     imp->texSeed = texSeed;
+    auto& d = imp->d;
+    int sz = std::max(4, resolution);
+    bool aniso = caps.glMaxAniso > 1.0f;
 
-    int w = resolution, h = resolution;
-    for (int m = 0; m < MODE_INTERACTIVE_COUNT; m++) {
-        if (imp->texModes[m]) {
-            imp->d.glDeleteTextures(1, &imp->texModes[m]);
-            imp->texModes[m] = 0;
+    auto uploadRgba = [&](const std::vector<uint8_t>& rgba) -> GLuint {
+        GLuint tid = 0;
+        d.glGenTextures(1, &tid);
+        d.glBindTexture(GL_TEXTURE_2D, tid);
+        d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+        d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+        if (aniso && d.glTexParameterf)
+            d.glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, std::min(8.0f, caps.glMaxAniso));
+        d.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, sz, sz, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+        if (d.glGenerateMipmap) d.glGenerateMipmap(GL_TEXTURE_2D);
+        return tid;
+    };
+    auto uploadComp = [&](TexMode m, GLenum glFmt, const std::vector<uint8_t>& src, size_t* outBytes) -> GLuint {
+        float di = GlDiagIndexForMode(m);
+        bool supported = di >= 0.0f && caps.fmtSupported[(int)di];
+        if (!supported || !d.glCompressedTexImage2D) return 0;
+        std::vector<uint8_t> enc = EncodeImageBCn(m, src, sz, sz);
+        GLuint tid = 0;
+        d.glGenTextures(1, &tid);
+        d.glBindTexture(GL_TEXTURE_2D, tid);
+        d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+        d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+        if (aniso && d.glTexParameterf)
+            d.glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, std::min(8.0f, caps.glMaxAniso));
+        d.glCompressedTexImage2D(GL_TEXTURE_2D, 0, glFmt, sz, sz, 0, (GLsizei)enc.size(), enc.data());
+        if (d.glGetError && d.glGetError() != 0) {
+            d.glDeleteTextures(1, &tid);
+            return 0;
         }
+        if (d.glGenerateMipmap) d.glGenerateMipmap(GL_TEXTURE_2D);
+        if (outBytes) *outBytes = enc.size();
+        return tid;
+    };
 
-        GLuint tex = 0;
-        imp->d.glGenTextures(1, &tex);
-        imp->d.glBindTexture(GL_TEXTURE_2D, tex);
-        imp->d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-        imp->d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        imp->d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-        imp->d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
-
-        if (m == MODE_RAW) {
-            std::vector<uint8_t> rgba((size_t)w * h * 4, 0xCC);
-            imp->d.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
-            imp->modeVram[m] = (size_t)w * h * 4;
-            imp->texModes[m] = tex;
-        } else if (m == MODE_BC1 && caps.fmtSupported[DIAG_BC1]) {
-            int bw = (w + 3) / 4, bh = (h + 3) / 4;
-            size_t sz = (size_t)bw * bh * 8;
-            std::vector<uint8_t> bc1(sz, 0x55);
-            imp->d.glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_RGBA_S3TC_DXT1_EXT, w, h, 0, (GLsizei)sz, bc1.data());
-            imp->modeVram[m] = sz;
-            imp->texModes[m] = tex;
-        } else if (m == MODE_BC3 && caps.fmtSupported[DIAG_BC3]) {
-            int bw = (w + 3) / 4, bh = (h + 3) / 4;
-            size_t sz = (size_t)bw * bh * 16;
-            std::vector<uint8_t> bc3(sz, 0x66);
-            imp->d.glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_RGBA_S3TC_DXT5_EXT, w, h, 0, (GLsizei)sz, bc3.data());
-            imp->modeVram[m] = sz;
-            imp->texModes[m] = tex;
-        } else if (m == MODE_BC5 && caps.fmtSupported[DIAG_BC5]) {
-            int bw = (w + 3) / 4, bh = (h + 3) / 4;
-            size_t sz = (size_t)bw * bh * 16;
-            std::vector<uint8_t> bc5(sz, 0x77);
-            imp->d.glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_RG_RGTC2, w, h, 0, (GLsizei)sz, bc5.data());
-            imp->modeVram[m] = sz;
-            imp->texModes[m] = tex;
-        } else if (m == MODE_BC7 && caps.fmtSupported[DIAG_BC7]) {
-            int bw = (w + 3) / 4, bh = (h + 3) / 4;
-            size_t sz = (size_t)bw * bh * 16;
-            std::vector<uint8_t> bc7(sz, 0x88);
-            imp->d.glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_RGBA_BPTC_UNORM, w, h, 0, (GLsizei)sz, bc7.data());
-            imp->modeVram[m] = sz;
-            imp->texModes[m] = tex;
-        } else {
-            imp->d.glDeleteTextures(1, &tex);
-            imp->texModes[m] = 0;
-            imp->modeVram[m] = 0;
+    for (int m = 0; m < MODE_INTERACTIVE_COUNT; m++) {
+        if (imp->texModes[m]) { d.glDeleteTextures(1, &imp->texModes[m]); imp->texModes[m] = 0; }
+        imp->modeVram[m] = 0;
+        imp->ctDiffVram[m] = 0;
+        imp->ctNormVram[m] = 0;
+        for (int mat = 0; mat < MAT_COUNT; mat++) {
+            if (imp->ctDiff[mat][m]) { d.glDeleteTextures(1, &imp->ctDiff[mat][m]); imp->ctDiff[mat][m] = 0; }
+            if (imp->ctNorm[mat][m]) { d.glDeleteTextures(1, &imp->ctNorm[mat][m]); imp->ctNorm[mat][m] = 0; }
         }
     }
-    imp->d.glBindTexture(GL_TEXTURE_2D, 0);
-    return true;
+
+    if (imp->scene == SCENE_CUBE) {
+        std::vector<uint8_t> albedo, normal;
+        BuildProceduralGameTextures(preset, sz, albedo, normal);
+        imp->texModes[MODE_RAW] = uploadRgba(albedo);
+        imp->modeVram[MODE_RAW] = albedo.size();
+        size_t bytes = 0;
+        imp->texModes[MODE_BC1] = uploadComp(MODE_BC1, GL_COMPRESSED_RGBA_S3TC_DXT1_EXT, albedo, &bytes);
+        imp->modeVram[MODE_BC1] = bytes;
+        bytes = 0;
+        imp->texModes[MODE_BC3] = uploadComp(MODE_BC3, GL_COMPRESSED_RGBA_S3TC_DXT5_EXT, albedo, &bytes);
+        imp->modeVram[MODE_BC3] = bytes;
+        bytes = 0;
+        imp->texModes[MODE_BC5] = uploadComp(MODE_BC5, GL_COMPRESSED_RG_RGTC2, normal, &bytes);
+        imp->modeVram[MODE_BC5] = bytes;
+        bytes = 0;
+        imp->texModes[MODE_BC7] = uploadComp(MODE_BC7, GL_COMPRESSED_RGBA_BPTC_UNORM, albedo, &bytes);
+        imp->modeVram[MODE_BC7] = bytes;
+        d.glBindTexture(GL_TEXTURE_2D, 0);
+
+        std::string err;
+        imp->progCube = CreateGlProgram(d, kBenchCubeVS, kBenchCubeFS, nullptr, nullptr, nullptr, &err);
+        if (!imp->progCube) return false;
+        imp->locCubeMvp = d.glGetUniformLocation(imp->progCube, "uMvp");
+        imp->locCubeTex = d.glGetUniformLocation(imp->progCube, "uTex");
+
+        static const float cubeVerts[] = {
+            -1,-1, 1, 0,0,   1,-1, 1, 1,0,   1, 1, 1, 1,1,  -1, 1, 1, 0,1,
+             1,-1,-1, 0,0,  -1,-1,-1, 1,0,  -1, 1,-1, 1,1,   1, 1,-1, 0,1,
+            -1,-1,-1, 0,0,  -1,-1, 1, 1,0,  -1, 1, 1, 1,1,  -1, 1,-1, 0,1,
+             1,-1, 1, 0,0,   1,-1,-1, 1,0,   1, 1,-1, 1,1,   1, 1, 1, 0,1,
+            -1, 1, 1, 0,0,   1, 1, 1, 1,0,   1, 1,-1, 1,1,  -1, 1,-1, 0,1,
+            -1,-1,-1, 0,0,   1,-1,-1, 1,0,   1,-1, 1, 1,1,  -1,-1, 1, 0,1,
+        };
+        static const uint16_t cubeIdx[] = {
+            0,1,2, 0,2,3, 4,5,6, 4,6,7, 8,9,10, 8,10,11,
+            12,13,14, 12,14,15, 16,17,18, 16,18,19, 20,21,22, 20,22,23,
+        };
+        d.glGenVertexArrays(1, &imp->vaoCube);
+        d.glBindVertexArray(imp->vaoCube);
+        d.glGenBuffers(1, &imp->vboCube);
+        d.glBindBuffer(GL_ARRAY_BUFFER, imp->vboCube);
+        d.glBufferData(GL_ARRAY_BUFFER, sizeof(cubeVerts), cubeVerts, GL_STATIC_DRAW);
+        d.glGenBuffers(1, &imp->eboCube);
+        d.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, imp->eboCube);
+        d.glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(cubeIdx), cubeIdx, GL_STATIC_DRAW);
+        d.glEnableVertexAttribArray(0);
+        d.glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)0);
+        d.glEnableVertexAttribArray(1);
+        d.glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)(3 * sizeof(float)));
+        d.glBindVertexArray(0);
+        d.glBindBuffer(GL_ARRAY_BUFFER, 0);
+        d.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+        imp->drawCalls = 1;
+        imp->triangles = 12;
+        return imp->texModes[MODE_RAW] != 0;
+    }
+
+    // Temple Courtyard
+    std::string err;
+    imp->progCourtyard = CreateGlProgram(d, kBenchCourtyardVS, kBenchCourtyardFS, nullptr, nullptr, nullptr, &err);
+    if (!imp->progCourtyard) return false;
+    imp->locMvp = d.glGetUniformLocation(imp->progCourtyard, "uMvp");
+    imp->locModel = d.glGetUniformLocation(imp->progCourtyard, "uModel");
+    imp->locLightMvp = d.glGetUniformLocation(imp->progCourtyard, "uLightMvp");
+    imp->locTexDiff = d.glGetUniformLocation(imp->progCourtyard, "uTexDiff");
+    imp->locTexNorm = d.glGetUniformLocation(imp->progCourtyard, "uTexNorm");
+    imp->locTexShadow = d.glGetUniformLocation(imp->progCourtyard, "uTexShadow");
+    imp->locCamPosFog = d.glGetUniformLocation(imp->progCourtyard, "uCamPosFog");
+    imp->locSunDir = d.glGetUniformLocation(imp->progCourtyard, "uSunDir");
+    imp->locSunCol = d.glGetUniformLocation(imp->progCourtyard, "uSunCol");
+    imp->locPt0Pos = d.glGetUniformLocation(imp->progCourtyard, "uPt0Pos");
+    imp->locPt0Col = d.glGetUniformLocation(imp->progCourtyard, "uPt0Col");
+    imp->locPt1Pos = d.glGetUniformLocation(imp->progCourtyard, "uPt1Pos");
+    imp->locPt1Col = d.glGetUniformLocation(imp->progCourtyard, "uPt1Col");
+    imp->locFogCol = d.glGetUniformLocation(imp->progCourtyard, "uFogCol");
+    imp->locMatParam = d.glGetUniformLocation(imp->progCourtyard, "uMatParam");
+    imp->locTintEmissive = d.glGetUniformLocation(imp->progCourtyard, "uTintEmissive");
+    imp->locShadowEnabled = d.glGetUniformLocation(imp->progCourtyard, "uShadowEnabled");
+
+    imp->progShadow = CreateGlProgram(d, kBenchShadowVS, kBenchShadowFS, nullptr, nullptr, nullptr, &err);
+    if (imp->progShadow) {
+        imp->locShadowMvp = d.glGetUniformLocation(imp->progShadow, "uLightWorldMvp");
+        d.glGenTextures(1, &imp->texShadow);
+        d.glBindTexture(GL_TEXTURE_2D, imp->texShadow);
+        d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        d.glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, 1024, 1024, 0,
+                       GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, nullptr);
+        d.glGenFramebuffers(1, &imp->fboShadow);
+        d.glBindFramebuffer(GL_FRAMEBUFFER, imp->fboShadow);
+        if (d.glDrawBuffer) d.glDrawBuffer(GL_NONE);
+        if (d.glReadBuffer) d.glReadBuffer(GL_NONE);
+        d.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, imp->texShadow, 0);
+        if (d.glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+            d.glDeleteFramebuffers(1, &imp->fboShadow);
+            imp->fboShadow = 0;
+            d.glDeleteTextures(1, &imp->texShadow);
+            imp->texShadow = 0;
+            d.glDeleteProgram(imp->progShadow);
+            imp->progShadow = 0;
+        }
+        d.glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    }
+
+    imp->mesh = BuildCourtyardStaticGeometry(texSeed);
+    BuildCourtyardDrawList(imp->mesh, 0.0f, imp->draws, imp->lights);
+    imp->drawCalls = (int)imp->draws.size();
+    int tris = 0;
+    for (const auto& dr : imp->draws) tris += (int)(dr.indexCount / 3);
+    imp->triangles = tris;
+
+    d.glGenVertexArrays(1, &imp->vaoCourtyard);
+    d.glBindVertexArray(imp->vaoCourtyard);
+    d.glGenBuffers(1, &imp->vboCourtyard);
+    d.glBindBuffer(GL_ARRAY_BUFFER, imp->vboCourtyard);
+    d.glBufferData(GL_ARRAY_BUFFER,
+                   (ptrdiff_t)(imp->mesh.vertices.size() * sizeof(SceneVertex)),
+                   imp->mesh.vertices.data(), GL_STATIC_DRAW);
+    d.glGenBuffers(1, &imp->eboCourtyard);
+    d.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, imp->eboCourtyard);
+    d.glBufferData(GL_ELEMENT_ARRAY_BUFFER,
+                   (ptrdiff_t)(imp->mesh.indices.size() * sizeof(uint16_t)),
+                   imp->mesh.indices.data(), GL_STATIC_DRAW);
+    d.glEnableVertexAttribArray(0);
+    d.glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(SceneVertex), (void*)0);
+    d.glEnableVertexAttribArray(1);
+    d.glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(SceneVertex), (void*)12);
+    d.glEnableVertexAttribArray(2);
+    d.glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, sizeof(SceneVertex), (void*)24);
+    d.glEnableVertexAttribArray(3);
+    d.glVertexAttribPointer(3, 2, GL_FLOAT, GL_FALSE, sizeof(SceneVertex), (void*)36);
+    d.glBindVertexArray(0);
+    d.glBindBuffer(GL_ARRAY_BUFFER, 0);
+    d.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+
+    for (int mat = 0; mat < MAT_COUNT; mat++) {
+        std::vector<uint8_t> albedo, normal;
+        BuildCourtyardMaterialTextures((CourtyardMaterialId)mat, sz, texSeed, albedo, normal);
+        imp->ctDiff[mat][MODE_RAW] = uploadRgba(albedo);
+        imp->ctNorm[mat][MODE_RAW] = uploadRgba(normal);
+        if (imp->ctDiff[mat][MODE_RAW]) imp->ctDiffVram[MODE_RAW] += albedo.size();
+        if (imp->ctNorm[mat][MODE_RAW]) imp->ctNormVram[MODE_RAW] += normal.size();
+        size_t bytes = 0;
+        imp->ctDiff[mat][MODE_BC1] = uploadComp(MODE_BC1, GL_COMPRESSED_RGBA_S3TC_DXT1_EXT, albedo, &bytes);
+        if (imp->ctDiff[mat][MODE_BC1]) imp->ctDiffVram[MODE_BC1] += bytes;
+        bytes = 0;
+        imp->ctDiff[mat][MODE_BC3] = uploadComp(MODE_BC3, GL_COMPRESSED_RGBA_S3TC_DXT5_EXT, albedo, &bytes);
+        if (imp->ctDiff[mat][MODE_BC3]) imp->ctDiffVram[MODE_BC3] += bytes;
+        bytes = 0;
+        imp->ctNorm[mat][MODE_BC5] = uploadComp(MODE_BC5, GL_COMPRESSED_RG_RGTC2, normal, &bytes);
+        if (imp->ctNorm[mat][MODE_BC5]) imp->ctNormVram[MODE_BC5] += bytes;
+        bytes = 0;
+        imp->ctDiff[mat][MODE_BC7] = uploadComp(MODE_BC7, GL_COMPRESSED_RGBA_BPTC_UNORM, albedo, &bytes);
+        if (imp->ctDiff[mat][MODE_BC7]) imp->ctDiffVram[MODE_BC7] += bytes;
+    }
+    if (imp->ctDiffVram[MODE_BC1] > 0) imp->ctNormVram[MODE_BC1] = imp->ctNormVram[MODE_RAW];
+    if (imp->ctDiffVram[MODE_BC3] > 0) imp->ctNormVram[MODE_BC3] = imp->ctNormVram[MODE_RAW];
+    if (imp->ctNormVram[MODE_BC5] > 0) imp->ctDiffVram[MODE_BC5] = imp->ctDiffVram[MODE_RAW];
+    if (imp->ctDiffVram[MODE_BC7] > 0) imp->ctNormVram[MODE_BC7] = imp->ctNormVram[MODE_RAW];
+    for (int m = 0; m < MODE_INTERACTIVE_COUNT; m++)
+        imp->modeVram[m] = imp->ctDiffVram[m] + imp->ctNormVram[m];
+    return imp->ctDiff[0][MODE_RAW] != 0;
 }
 
 bool GlBenchContext::HasMode(TexMode mode) const {
     if (!impl || (int)mode < 0 || (int)mode >= MODE_INTERACTIVE_COUNT) return false;
     auto* imp = (GlBenchImpl*)impl;
+    if (imp->scene == SCENE_COURTYARD) {
+        TexMode dm = (mode == MODE_BC5) ? MODE_RAW : mode;
+        return imp->ctDiff[0][dm] != 0;
+    }
     return imp->texModes[mode] != 0;
 }
 
 size_t GlBenchContext::ModeVramBytes(TexMode mode) const {
     if (!impl || (int)mode < 0 || (int)mode >= MODE_INTERACTIVE_COUNT) return 0;
     auto* imp = (GlBenchImpl*)impl;
-    return imp->modeVram[mode] * 2;
+    return imp->modeVram[mode];
 }
 
 size_t GlBenchContext::ModeDiffVramBytes(TexMode mode) const {
     if (!impl || (int)mode < 0 || (int)mode >= MODE_INTERACTIVE_COUNT) return 0;
     auto* imp = (GlBenchImpl*)impl;
-    return imp->modeVram[mode];
+    if (imp->scene == SCENE_COURTYARD) return imp->ctDiffVram[mode];
+    return (mode == MODE_BC5) ? imp->modeVram[MODE_RAW] : imp->modeVram[mode];
 }
 
 size_t GlBenchContext::ModeNormVramBytes(TexMode mode) const {
     if (!impl || (int)mode < 0 || (int)mode >= MODE_INTERACTIVE_COUNT) return 0;
     auto* imp = (GlBenchImpl*)impl;
-    return imp->modeVram[mode];
+    if (imp->scene == SCENE_COURTYARD) return imp->ctNormVram[mode];
+    return (mode == MODE_BC5) ? imp->modeVram[mode] : 0;
 }
 
 const char* GlBenchContext::ActiveShaderModel() const {
@@ -1986,13 +2370,13 @@ const char* GlBenchContext::ActiveShaderModel() const {
 int GlBenchContext::DrawCallsPerFrame() const {
     if (!impl) return 0;
     auto* imp = (GlBenchImpl*)impl;
-    return (imp->scene == SCENE_COURTYARD) ? 14 : 1;
+    return imp->drawCalls > 0 ? imp->drawCalls : 1;
 }
 
 int GlBenchContext::TriangleCount() const {
     if (!impl) return 0;
     auto* imp = (GlBenchImpl*)impl;
-    return (imp->scene == SCENE_COURTYARD) ? 2450 : 12;
+    return imp->triangles > 0 ? imp->triangles : 12;
 }
 
 void GlBenchContext::Resize(int w, int h) {
@@ -2003,15 +2387,165 @@ void GlBenchContext::Resize(int w, int h) {
     if (imp->d.glViewport) imp->d.glViewport(0, 0, w, h);
 }
 
+static void GlRenderSceneImpl(GlBenchImpl& imp, float angle, float sceneTimeSec, TexMode activeMode) {
+    auto& d = imp.d;
+    int w = std::max(1, imp.winW), h = std::max(1, imp.winH);
+    if (imp.scene == SCENE_CUBE) {
+        if (!imp.progCube) return;
+        float aspect = (float)w / (float)h;
+        const float kDeg = 3.14159265358979323846f / 180.0f;
+        float proj[16], rx[16], ry[16], tr[16], tmp[16], model[16], mvp[16];
+        MatPerspGLLH(0.92f, aspect, 1.0f, 40.0f, proj);
+        MatRotX(22.0f * kDeg, rx);
+        MatRotY(angle * kDeg, ry);
+        MatTrans(0.0f, 0.0f, 3.4f, tr); // LH view space: +Z is forward
+        MatMul(rx, tr, tmp);
+        MatMul(ry, tmp, model);
+        MatMul(model, proj, mvp);
+        d.glViewport(0, 0, w, h);
+        d.glClearColor(0.043f, 0.055f, 0.078f, 1.0f);
+        d.glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        d.glDisable(GL_CULL_FACE);
+        d.glFrontFace(GL_CCW);
+        d.glEnable(GL_DEPTH_TEST);
+        d.glUseProgram(imp.progCube);
+        GLuint tex = imp.texModes[activeMode] ? imp.texModes[activeMode] : imp.texModes[MODE_RAW];
+        d.glActiveTexture(GL_TEXTURE0);
+        d.glBindTexture(GL_TEXTURE_2D, tex);
+        if (imp.locCubeTex >= 0 && d.glGetUniformLocation) d.glUniform1i(imp.locCubeTex, 0);
+        if (imp.locCubeMvp >= 0 && d.glUniformMatrix4fv) d.glUniformMatrix4fv(imp.locCubeMvp, 1, GL_FALSE, mvp);
+        d.glBindVertexArray(imp.vaoCube);
+        d.glDrawElements(GL_TRIANGLES, 36, GL_UNSIGNED_SHORT, (void*)0);
+        if (std::getenv("BCNBENCH_GL_DEBUG")) {
+            std::fprintf(stderr,
+                "[GLDBG] cube prog=%u locMvp=%d locTex=%d vao=%u tex=%u err=0x%X\n",
+                (unsigned)imp.progCube, (int)imp.locCubeMvp, (int)imp.locCubeTex,
+                (unsigned)imp.vaoCube, (unsigned)tex,
+                d.glGetError ? (unsigned)d.glGetError() : 0u);
+        }
+        d.glBindVertexArray(0);
+        d.glUseProgram(0);
+        return;
+    }
+
+    BuildCourtyardDrawList(imp.mesh, sceneTimeSec, imp.draws, imp.lights);
+    imp.drawCalls = (int)imp.draws.size();
+
+    float eye[3], tgt[3], up[3];
+    EvaluateCourtyardCamera(sceneTimeSec, eye, tgt, up);
+    float camView[16], camProj[16], camVp[16];
+    MatLookAtLH({ eye[0], eye[1], eye[2] }, { tgt[0], tgt[1], tgt[2] }, { up[0], up[1], up[2] }, camView);
+    MatPerspGLLH(0.92f, (float)w / (float)h, 0.25f, 80.0f, camProj);
+    MatMul(camView, camProj, camVp);
+
+    Vec3 lightPos = V3Scale(V3Norm({ imp.lights.sunDir[0], imp.lights.sunDir[1], imp.lights.sunDir[2] }), 18.0f);
+    float lightView[16], lightProj[16], lightVp[16];
+    MatLookAtLH(lightPos, { 0.0f, 1.0f, 0.0f }, { 0.0f, 1.0f, 0.0f }, lightView);
+    MatOrthoGLLH(18.0f, 18.0f, 1.0f, 36.0f, lightProj);
+    MatMul(lightView, lightProj, lightVp);
+
+    d.glEnable(GL_DEPTH_TEST);
+    d.glEnable(GL_CULL_FACE);
+    d.glFrontFace(GL_CW);
+    d.glCullFace(GL_BACK);
+    d.glBindBuffer(GL_ARRAY_BUFFER, imp.vboCourtyard);
+    d.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, imp.eboCourtyard);
+
+    bool shadowActive = (imp.fboShadow != 0 && imp.progShadow != 0 && imp.texShadow != 0);
+    if (shadowActive) {
+        d.glBindFramebuffer(GL_FRAMEBUFFER, imp.fboShadow);
+        d.glViewport(0, 0, 1024, 1024);
+        d.glClear(GL_DEPTH_BUFFER_BIT);
+        if (d.glPolygonOffset) {
+            d.glEnable(GL_POLYGON_OFFSET_FILL);
+            d.glPolygonOffset(1.5f, 4.0f);
+        }
+        d.glUseProgram(imp.progShadow);
+        d.glEnableVertexAttribArray(0);
+        d.glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(SceneVertex), (void*)0);
+        for (const auto& dr : imp.draws) {
+            if (!dr.castShadow) continue;
+            float lmvp[16];
+            MatMul(dr.model, lightVp, lmvp);
+            if (imp.locShadowMvp >= 0 && d.glUniformMatrix4fv)
+                d.glUniformMatrix4fv(imp.locShadowMvp, 1, GL_FALSE, lmvp);
+            d.glDrawElements(GL_TRIANGLES, (GLsizei)dr.indexCount, GL_UNSIGNED_SHORT,
+                             (const void*)(uintptr_t)(dr.indexOffset * sizeof(uint16_t)));
+        }
+        d.glDisableVertexAttribArray(0);
+        if (d.glPolygonOffset) d.glDisable(GL_POLYGON_OFFSET_FILL);
+        d.glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    }
+
+    d.glViewport(0, 0, w, h);
+    d.glClearColor(imp.lights.fogColor[0], imp.lights.fogColor[1], imp.lights.fogColor[2], 1.0f);
+    d.glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    d.glUseProgram(imp.progCourtyard);
+    d.glEnableVertexAttribArray(0);
+    d.glEnableVertexAttribArray(1);
+    d.glEnableVertexAttribArray(2);
+    d.glEnableVertexAttribArray(3);
+    d.glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(SceneVertex), (void*)0);
+    d.glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(SceneVertex), (void*)12);
+    d.glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, sizeof(SceneVertex), (void*)24);
+    d.glVertexAttribPointer(3, 2, GL_FLOAT, GL_FALSE, sizeof(SceneVertex), (void*)36);
+
+    if (imp.locTexDiff >= 0 && d.glUniform1i) d.glUniform1i(imp.locTexDiff, 0);
+    if (imp.locTexNorm >= 0 && d.glUniform1i) d.glUniform1i(imp.locTexNorm, 1);
+    if (imp.locTexShadow >= 0 && d.glUniform1i) d.glUniform1i(imp.locTexShadow, 2);
+    if (imp.locCamPosFog >= 0 && d.glUniform4f) d.glUniform4f(imp.locCamPosFog, eye[0], eye[1], eye[2], imp.lights.fogDensity);
+    if (imp.locSunDir >= 0 && d.glUniform4f) d.glUniform4f(imp.locSunDir, imp.lights.sunDir[0], imp.lights.sunDir[1], imp.lights.sunDir[2], 0.0f);
+    if (imp.locSunCol >= 0 && d.glUniform4f) d.glUniform4f(imp.locSunCol, imp.lights.sunColor[0], imp.lights.sunColor[1], imp.lights.sunColor[2], 1.0f);
+    if (imp.locPt0Pos >= 0 && d.glUniform4f) d.glUniform4f(imp.locPt0Pos, imp.lights.pt0Pos[0], imp.lights.pt0Pos[1], imp.lights.pt0Pos[2], 0.0f);
+    if (imp.locPt0Col >= 0 && d.glUniform4f) d.glUniform4f(imp.locPt0Col, imp.lights.pt0Color[0], imp.lights.pt0Color[1], imp.lights.pt0Color[2], 1.0f);
+    if (imp.locPt1Pos >= 0 && d.glUniform4f) d.glUniform4f(imp.locPt1Pos, imp.lights.pt1Pos[0], imp.lights.pt1Pos[1], imp.lights.pt1Pos[2], 0.0f);
+    if (imp.locPt1Col >= 0 && d.glUniform4f) d.glUniform4f(imp.locPt1Col, imp.lights.pt1Color[0], imp.lights.pt1Color[1], imp.lights.pt1Color[2], 1.0f);
+    if (imp.locFogCol >= 0 && d.glUniform4f) d.glUniform4f(imp.locFogCol, imp.lights.fogColor[0], imp.lights.fogColor[1], imp.lights.fogColor[2], 1.0f);
+    if (imp.locLightMvp >= 0 && d.glUniformMatrix4fv) d.glUniformMatrix4fv(imp.locLightMvp, 1, GL_FALSE, lightVp);
+    if (imp.locShadowEnabled >= 0 && d.glUniform1f) d.glUniform1f(imp.locShadowEnabled, shadowActive ? 1.0f : 0.0f);
+
+    if (shadowActive && d.glActiveTexture) {
+        d.glActiveTexture(GL_TEXTURE2);
+        d.glBindTexture(GL_TEXTURE_2D, imp.texShadow);
+    }
+
+    TexMode diffMode = (activeMode == MODE_BC5) ? MODE_RAW : activeMode;
+    TexMode normMode = (activeMode == MODE_BC5) ? MODE_BC5 : MODE_RAW;
+
+    for (const auto& dr : imp.draws) {
+        GLuint td = imp.ctDiff[dr.mat][diffMode] ? imp.ctDiff[dr.mat][diffMode] : imp.ctDiff[dr.mat][MODE_RAW];
+        GLuint tn = imp.ctNorm[dr.mat][normMode] ? imp.ctNorm[dr.mat][normMode] : imp.ctNorm[dr.mat][MODE_RAW];
+        d.glActiveTexture(GL_TEXTURE0);
+        d.glBindTexture(GL_TEXTURE_2D, td);
+        d.glActiveTexture(GL_TEXTURE1);
+        d.glBindTexture(GL_TEXTURE_2D, tn);
+        float mvp[16];
+        MatMul(dr.model, camVp, mvp);
+        if (imp.locMvp >= 0 && d.glUniformMatrix4fv) d.glUniformMatrix4fv(imp.locMvp, 1, GL_FALSE, mvp);
+        if (imp.locModel >= 0 && d.glUniformMatrix4fv) d.glUniformMatrix4fv(imp.locModel, 1, GL_FALSE, dr.model);
+        if (imp.locMatParam >= 0 && d.glUniform4f) d.glUniform4f(imp.locMatParam, dr.roughness, dr.metallic, 0.0f, 0.0f);
+        if (imp.locTintEmissive >= 0 && d.glUniform4f) d.glUniform4f(imp.locTintEmissive, dr.tint[0], dr.tint[1], dr.tint[2], dr.emissive);
+        d.glDrawElements(GL_TRIANGLES, (GLsizei)dr.indexCount, GL_UNSIGNED_SHORT,
+                         (const void*)(uintptr_t)(dr.indexOffset * sizeof(uint16_t)));
+    }
+
+    d.glActiveTexture(GL_TEXTURE0);
+    d.glDisableVertexAttribArray(0);
+    d.glDisableVertexAttribArray(1);
+    d.glDisableVertexAttribArray(2);
+    d.glDisableVertexAttribArray(3);
+    d.glUseProgram(0);
+    d.glBindBuffer(GL_ARRAY_BUFFER, 0);
+    d.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+    d.glDisable(GL_CULL_FACE);
+    d.glFrontFace(GL_CCW);
+}
+
 void GlBenchContext::RenderFrame(float dt, float angle, float sceneTimeSec, TexMode activeMode) {
     if (!impl) return;
     auto* imp = (GlBenchImpl*)impl;
-    (void)dt; (void)angle; (void)sceneTimeSec; (void)activeMode;
-
-    imp->d.glViewport(0, 0, imp->winW, imp->winH);
-    imp->d.glClearColor(0.12f, 0.15f, 0.18f, 1.0f);
-    imp->d.glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-
+    (void)dt;
+    GlRenderSceneImpl(*imp, angle, sceneTimeSec, activeMode);
 #if defined(_WIN32)
     if (imp->ctx.hdc) SwapBuffers(imp->ctx.hdc);
 #endif
@@ -2019,24 +2553,55 @@ void GlBenchContext::RenderFrame(float dt, float angle, float sceneTimeSec, TexM
 
 bool GlBenchContext::CaptureCameraChecksum(float cameraTimeSec, TexMode activeMode,
                                            std::string* outToken, const char* optionalPngPath) {
-    (void)cameraTimeSec; (void)activeMode;
     if (!impl) return false;
     auto* imp = (GlBenchImpl*)impl;
-
-    int w = 256, h = 256;
-    std::vector<float> dummyRgba((size_t)w * h * 4, 0.5f);
-    RgbaChecksum csm = ComputeRgbaChecksum(dummyRgba.data(), w, h, false);
-    if (outToken) *outToken = FormatRgbaChecksumToken(csm);
-    if (optionalPngPath && optionalPngPath[0] != '\0') {
-        WritePngFromFloatRgba(optionalPngPath, dummyRgba.data(), w, h);
+    auto& d = imp->d;
+    if (imp->scene == SCENE_CUBE) {
+        float pose = std::fmod(cameraTimeSec * 45.0f, 360.0f);
+        GlRenderSceneImpl(*imp, pose, cameraTimeSec, activeMode);
+    } else {
+        GlRenderSceneImpl(*imp, 0.0f, cameraTimeSec, activeMode);
     }
-    (void)imp;
+    if (d.glFinish) d.glFinish();
+    int w = std::max(1, imp->winW), h = std::max(1, imp->winH);
+    std::vector<uint8_t> raw((size_t)w * h * 4, 0);
+    std::vector<uint8_t> flipped((size_t)w * h * 4, 0);
+    if (d.glPixelStorei) d.glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    if (d.glReadPixels) d.glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, raw.data());
+    for (int y = 0; y < h; y++) {
+        const uint8_t* src = &raw[(size_t)(h - 1 - y) * (size_t)w * 4];
+        uint8_t* dst = &flipped[(size_t)y * (size_t)w * 4];
+        std::memcpy(dst, src, (size_t)w * 4);
+    }
+    RgbaChecksum csm = ComputeRgba8Checksum(flipped.data(), w, h);
+    if (outToken) *outToken = FormatRgbaChecksumToken(csm);
+    if (optionalPngPath && optionalPngPath[0] != '\0')
+        WritePngBytes(optionalPngPath, flipped.data(), w, h, 4);
     return true;
 }
 
 void GlBenchContext::Shutdown() {
     if (!impl) return;
     auto* imp = (GlBenchImpl*)impl;
+    auto& d = imp->d;
+    for (int m = 0; m < MODE_INTERACTIVE_COUNT; m++) {
+        if (imp->texModes[m] && d.glDeleteTextures) d.glDeleteTextures(1, &imp->texModes[m]);
+        for (int mat = 0; mat < MAT_COUNT; mat++) {
+            if (imp->ctDiff[mat][m] && d.glDeleteTextures) d.glDeleteTextures(1, &imp->ctDiff[mat][m]);
+            if (imp->ctNorm[mat][m] && d.glDeleteTextures) d.glDeleteTextures(1, &imp->ctNorm[mat][m]);
+        }
+    }
+    if (imp->texShadow && d.glDeleteTextures) d.glDeleteTextures(1, &imp->texShadow);
+    if (imp->fboShadow && d.glDeleteFramebuffers) d.glDeleteFramebuffers(1, &imp->fboShadow);
+    if (imp->vboCourtyard && d.glDeleteBuffers) d.glDeleteBuffers(1, &imp->vboCourtyard);
+    if (imp->eboCourtyard && d.glDeleteBuffers) d.glDeleteBuffers(1, &imp->eboCourtyard);
+    if (imp->vaoCourtyard && d.glDeleteVertexArrays) d.glDeleteVertexArrays(1, &imp->vaoCourtyard);
+    if (imp->vboCube && d.glDeleteBuffers) d.glDeleteBuffers(1, &imp->vboCube);
+    if (imp->eboCube && d.glDeleteBuffers) d.glDeleteBuffers(1, &imp->eboCube);
+    if (imp->vaoCube && d.glDeleteVertexArrays) d.glDeleteVertexArrays(1, &imp->vaoCube);
+    if (imp->progCube && d.glDeleteProgram) d.glDeleteProgram(imp->progCube);
+    if (imp->progCourtyard && d.glDeleteProgram) d.glDeleteProgram(imp->progCourtyard);
+    if (imp->progShadow && d.glDeleteProgram) d.glDeleteProgram(imp->progShadow);
     imp->ctx.Destroy();
     delete imp;
     impl = nullptr;
