@@ -1230,7 +1230,7 @@ static void SyncLauncherButtons() {
     BOOL canRun = (c.available && !gApp.verifyRunning) ? TRUE : FALSE;
     if (gApp.btnLaunchVerify)   EnableWindow(gApp.btnLaunchVerify, canRun);
     if (gApp.btnLaunchRunAll)   EnableWindow(gApp.btnLaunchRunAll, gApp.verifyRunning ? FALSE : TRUE);
-    if (gApp.btnLaunchRun)      EnableWindow(gApp.btnLaunchRun, (canRun && gApp.activeApi != bcn::API_VK) ? TRUE : FALSE);
+    if (gApp.btnLaunchRun)      EnableWindow(gApp.btnLaunchRun, canRun);
     if (gApp.btnLaunchCopyCaps) EnableWindow(gApp.btnLaunchCopyCaps, gApp.verifyRunning ? FALSE : TRUE);
     if (gApp.btnLaunchSave)     EnableWindow(gApp.btnLaunchSave, gApp.verifyRunning ? FALSE : TRUE);
     if (gApp.btnTabDx9)         EnableWindow(gApp.btnTabDx9, gApp.verifyRunning ? FALSE : TRUE);
@@ -1578,8 +1578,6 @@ static void SwitchSelectedApi(bcn::GraphicsApi nextApi) {
             "%s Verification: %d PASS | %d FAIL | %d SKIP -> %s",
             bcn::ApiDisplayName(nextApi), s.pass, s.fail, s.skipped, bcn::VariantResultFilename(nextApi));
         gApp.statusText = sbuf;
-    } else if (nextApi == bcn::API_VK) {
-        gApp.statusText = "Vulkan: 3D benchmark arrives in a later milestone";
     } else {
         gApp.statusText = std::string("Ready (") + bcn::ApiDisplayName(nextApi) + ") - click Run Verification or Run 3D Benchmark.";
     }
