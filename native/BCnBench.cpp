@@ -1107,6 +1107,15 @@ struct AppState {
     bcn::GraphicsApi activeApi = bcn::API_DX11;
     bool viewOverview = true;
     bool viewSummary = false; // Run All Summary panel (shown automatically when a suite finishes)
+    int ovScrollVk = 0;
+    int ovScrollGl = 0;
+    RECT ovVkView{}, ovVkTrack{}, ovVkThumb{};
+    RECT ovGlView{}, ovGlTrack{}, ovGlThumb{};
+    int ovVkMaxScroll = 0, ovGlMaxScroll = 0;
+    int ovVkViewH = 0, ovGlViewH = 0;
+    bool ovDragging = false;
+    bool ovDragIsGl = false;
+    int ovDragGrab = 0;
     bool suiteFollowApi = false; // follow the running API panel during a Run All started from Overview
     bool glProbePending = false;
     std::atomic<bool> glProbeAbandoned{false};
@@ -1505,6 +1514,8 @@ static void StartGlProbeAsync() {
 static void SwitchToOverview() {
     gApp.viewOverview = true;
     gApp.viewSummary = false;
+    gApp.ovScrollVk = 0;
+    gApp.ovScrollGl = 0;
     EnsureApiProbed(bcn::API_VK);
     StartGlProbeAsync();
     SetApiCardsVisible(false);
@@ -2506,6 +2517,46 @@ static void DrawOverviewCards(HDC hdc, int cw, int ch, bcn::UiLanguage lang, boo
         return s;
     };
 
+    auto drawScrollBody = [&](const std::wstring& text, int cardX, RECT& viewOut, RECT& trackOut, RECT& thumbOut,
+                              int& scrollOff, int& maxScrollOut, int& viewHOut) {
+        RECT view{ cardX + 16, yCards + 48, cardX + cardW - 16, yCards + cardH - 56 };
+        RECT meas = view;
+        int contentH = DrawTextW(hdc, text.c_str(), -1, &meas, txtAlign | DT_WORDBREAK | DT_EXPANDTABS | DT_CALCRECT);
+        int viewH = view.bottom - view.top;
+        bool scrollable = contentH > viewH;
+        if (scrollable) {
+            RECT meas2 = view;
+            meas2.right -= 14;
+            contentH = DrawTextW(hdc, text.c_str(), -1, &meas2, txtAlign | DT_WORDBREAK | DT_EXPANDTABS | DT_CALCRECT);
+        }
+        maxScrollOut = std::max(0, contentH - viewH);
+        viewHOut = viewH;
+        if (scrollOff > maxScrollOut) scrollOff = maxScrollOut;
+        if (scrollOff < 0) scrollOff = 0;
+        viewOut = view;
+        trackOut = {};
+        thumbOut = {};
+        RECT clip = view;
+        if (scrollable) clip.right -= 14;
+        int savedDc = SaveDC(hdc);
+        IntersectClipRect(hdc, clip.left, clip.top, clip.right, clip.bottom);
+        RECT dr = clip;
+        dr.top -= scrollOff;
+        dr.bottom = dr.top + std::max(contentH, viewH);
+        DrawTextW(hdc, text.c_str(), -1, &dr, txtAlign | DT_WORDBREAK | DT_EXPANDTABS);
+        RestoreDC(hdc, savedDc);
+        if (scrollable) {
+            RECT track{ view.right - 12, view.top, view.right - 2, view.bottom };
+            int thumbH = std::max(24, (viewH * viewH) / std::max(1, contentH));
+            int thumbY = view.top + (maxScrollOut > 0 ? (int)((long long)scrollOff * (viewH - thumbH) / maxScrollOut) : 0);
+            RECT thumb{ track.left, thumbY, track.right, thumbY + thumbH };
+            trackOut = track;
+            thumbOut = thumb;
+            DrawSolidBorderRect(hdc, track.left, track.top, track.right - track.left, track.bottom - track.top, RGB(226, 232, 240), RGB(203, 213, 225));
+            DrawSolidBorderRect(hdc, thumb.left, thumb.top, thumb.right - thumb.left, thumb.bottom - thumb.top, RGB(148, 163, 184), RGB(100, 116, 139));
+        }
+    };
+
     // Vulkan Info card
     DrawSolidBorderRect(hdc, cardAx, yCards, cardW, cardH, RGB(255, 255, 255), RGB(203, 213, 225));
     SelectObject(hdc, gApp.titleFont);
@@ -2540,18 +2591,17 @@ static void DrawOverviewCards(HDC hdc, int cw, int ch, bcn::UiLanguage lang, boo
         body += L"PipelineStats: " + std::wstring(yn(vk.vkPipelineStats)) + L"\r\n";
         body += L"TexCompBC: " + std::wstring(yn(vk.vkTexCompBC)) + L"\r\n";
         body += fmtBadges(vk);
-        if (!vk.vkLimitsText.empty()) body += L"\r\n" + bcn::Utf8ToWide(vk.vkLimitsText);
-        if (!vk.vkFeaturesText.empty()) body += L"\r\nFeatures: " + bcn::Utf8ToWide(vk.vkFeaturesText);
+        if (!vk.vkLimitsText.empty()) body += L"\r\n\r\n---\r\n" + bcn::Utf8ToWide(vk.vkLimitsText);
+        if (!vk.vkFeaturesText.empty()) body += L"\r\n\r\n---\r\nFeatures: " + bcn::Utf8ToWide(vk.vkFeaturesText);
         if (!vk.vkExtensionsList.empty()) {
             char eb[64];
             std::snprintf(eb, sizeof(eb), "Extensions (%d):\r\n", vk.vkExtensionCount);
-            body += L"\r\n" + bcn::Utf8ToWide(eb) + bcn::Utf8ToWide(vk.vkExtensionsList);
+            body += L"\r\n\r\n---\r\n" + bcn::Utf8ToWide(eb) + bcn::Utf8ToWide(vk.vkExtensionsList);
         }
     }
     SelectObject(hdc, gApp.uiFont);
     SetTextColor(hdc, RGB(30, 41, 59));
-    RECT vbR{ cardAx + 16, yCards + 48, cardAx + cardW - 16, yCards + cardH - 56 };
-    DrawTextW(hdc, body.c_str(), -1, &vbR, txtAlign | DT_WORDBREAK | DT_EXPANDTABS);
+    drawScrollBody(body, cardAx, gApp.ovVkView, gApp.ovVkTrack, gApp.ovVkThumb, gApp.ovScrollVk, gApp.ovVkMaxScroll, gApp.ovVkViewH);
 
     // OpenGL Info card
     DrawSolidBorderRect(hdc, cardBx, yCards, cardW, cardH, RGB(255, 255, 255), RGB(203, 213, 225));
@@ -2584,17 +2634,16 @@ static void DrawOverviewCards(HDC hdc, int cw, int ch, bcn::UiLanguage lang, boo
         body += L"GeometryShader: " + std::wstring(yn(gl.glGeomShader)) + L"\r\n";
         body += L"PrimitiveRestart: " + std::wstring(yn(gl.glPrimRestart)) + L"\r\n";
         body += fmtBadges(gl);
-        if (!gl.glLimitsText.empty()) body += L"\r\n" + bcn::Utf8ToWide(gl.glLimitsText);
+        if (!gl.glLimitsText.empty()) body += L"\r\n\r\n---\r\n" + bcn::Utf8ToWide(gl.glLimitsText);
         if (!gl.glExtensionsList.empty()) {
             char eb[64];
             std::snprintf(eb, sizeof(eb), "Extensions (%d):\r\n", gl.glExtensionCount);
-            body += L"\r\n" + bcn::Utf8ToWide(eb) + bcn::Utf8ToWide(gl.glExtensionsList);
+            body += L"\r\n\r\n---\r\n" + bcn::Utf8ToWide(eb) + bcn::Utf8ToWide(gl.glExtensionsList);
         }
     }
     SelectObject(hdc, gApp.uiFont);
     SetTextColor(hdc, RGB(30, 41, 59));
-    RECT gbR{ cardBx + 16, yCards + 48, cardBx + cardW - 16, yCards + cardH - 56 };
-    DrawTextW(hdc, body.c_str(), -1, &gbR, txtAlign | DT_WORDBREAK | DT_EXPANDTABS);
+    drawScrollBody(body, cardBx, gApp.ovGlView, gApp.ovGlTrack, gApp.ovGlThumb, gApp.ovScrollGl, gApp.ovGlMaxScroll, gApp.ovGlViewH);
 }
 
 static void PaintSceneOffscreen(HDC hdc, int cw, int ch) {
@@ -3697,6 +3746,74 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
             SyncLauncherButtons();
             InvalidateRect(hWnd, nullptr, FALSE);
             return 0;
+        }
+        case WM_MOUSEWHEEL: {
+            if (gApp.viewState == STATE_LAUNCHER && gApp.viewOverview && !gApp.viewSummary) {
+                POINT pt{ (int)(short)LOWORD(lp), (int)(short)HIWORD(lp) };
+                ScreenToClient(hWnd, &pt);
+                int step = (GET_WHEEL_DELTA_WPARAM(wp) / 120) * 48;
+                if (PtInRect(&gApp.ovVkView, pt)) {
+                    gApp.ovScrollVk -= step;
+                    InvalidateRect(hWnd, nullptr, FALSE);
+                } else if (PtInRect(&gApp.ovGlView, pt)) {
+                    gApp.ovScrollGl -= step;
+                    InvalidateRect(hWnd, nullptr, FALSE);
+                }
+            }
+            return 0;
+        }
+        case WM_LBUTTONDOWN: {
+            if (gApp.viewState == STATE_LAUNCHER && gApp.viewOverview && !gApp.viewSummary) {
+                POINT pt{ (int)(short)LOWORD(lp), (int)(short)HIWORD(lp) };
+                auto hitCard = [&](const RECT& track, const RECT& thumb, bool isGl) -> bool {
+                    if (thumb.right > thumb.left && PtInRect(&thumb, pt)) {
+                        gApp.ovDragging = true;
+                        gApp.ovDragIsGl = isGl;
+                        gApp.ovDragGrab = pt.y - thumb.top;
+                        SetCapture(hWnd);
+                        return true;
+                    }
+                    if (track.right > track.left && PtInRect(&track, pt)) {
+                        int& off = isGl ? gApp.ovScrollGl : gApp.ovScrollVk;
+                        int& mx = isGl ? gApp.ovGlMaxScroll : gApp.ovVkMaxScroll;
+                        int vh = isGl ? gApp.ovGlViewH : gApp.ovVkViewH;
+                        off += (pt.y < thumb.top) ? -vh : vh;
+                        if (off > mx) off = mx;
+                        if (off < 0) off = 0;
+                        InvalidateRect(hWnd, nullptr, FALSE);
+                        return true;
+                    }
+                    return false;
+                };
+                if (!hitCard(gApp.ovVkTrack, gApp.ovVkThumb, false)) hitCard(gApp.ovGlTrack, gApp.ovGlThumb, true);
+            }
+            break;
+        }
+        case WM_MOUSEMOVE: {
+            if (gApp.ovDragging && gApp.viewOverview) {
+                POINT pt{ (int)(short)LOWORD(lp), (int)(short)HIWORD(lp) };
+                const RECT& track = gApp.ovDragIsGl ? gApp.ovGlTrack : gApp.ovVkTrack;
+                const RECT& thumb = gApp.ovDragIsGl ? gApp.ovGlThumb : gApp.ovVkThumb;
+                int& off = gApp.ovDragIsGl ? gApp.ovScrollGl : gApp.ovScrollVk;
+                int mx = gApp.ovDragIsGl ? gApp.ovGlMaxScroll : gApp.ovVkMaxScroll;
+                int trackH = track.bottom - track.top;
+                int thumbH = thumb.bottom - thumb.top;
+                if (trackH > thumbH && thumbH > 0) {
+                    int newTop = pt.y - gApp.ovDragGrab;
+                    off = (int)((long long)(newTop - track.top) * mx / (trackH - thumbH));
+                    if (off > mx) off = mx;
+                    if (off < 0) off = 0;
+                    InvalidateRect(hWnd, nullptr, FALSE);
+                }
+            }
+            break;
+        }
+        case WM_LBUTTONUP: {
+            if (gApp.ovDragging) {
+                gApp.ovDragging = false;
+                if (GetCapture() == hWnd) ReleaseCapture();
+            }
+            break;
         }
         case WM_DESTROY:
             gApp.verifyClosing = true;
