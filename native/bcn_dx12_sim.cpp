@@ -1,8 +1,9 @@
-// bcn_dx12_sim.cpp — DX12 Phase 0-9 real-game workload simulation & vkd3d-proton capability probe
+// bcn_dx12_sim.cpp — DX12 Phase 0-10 real-game workload simulation & vkd3d-proton capability probe
 #include "bcn_dx12_sim.hpp"
 #include "bcn_bench_verify.hpp"
 #include "bcn_core.hpp"
 #include "bcn_dx12_dxil.hpp"
+#include "bcn_panprobe.hpp"
 #include "bcn_verify.hpp"
 
 #include <algorithm>
@@ -363,6 +364,28 @@ void AppendDeviceUnavailableSimRows(const Options& opt,
     emitSkip(9, "sim_phase9_enhanced_barriers", "ENHANCED_BARRIERS", "CmdList7Barrier", 64, 64, "vkd3d", false, "");
     emitSkip(9, "sim_phase9_tiled_sparse", "TILED_SPARSE_2D", "ReservedRes+TileMap", 128, 128, "vkd3d", false, "");
     emitSkip(9, "sim_phase9_pso_cache_burst", "D3D12_PSO_CACHE", "ColdWarm+PipeLib", 64, 64, "vkd3d", false, "");
+
+    // Phase 10: PanProbe-adapted DX12 patterns (excluded in --quick)
+    if (IsPanProbePhaseEnabled(opt, API_DX12)) {
+        auto emitPp = [&](const char* cname, const char* fmt, const char* vke) {
+            ResultRow r{};
+            r.case_name = cname;
+            r.fmt = fmt;
+            r.vke = vke;
+            r.w = 64; r.h = 64; r.mips = 1; r.layers = 1;
+            r.mode = "vkd3d";
+            r.skipped = true;
+            r.reason = "device_unavailable";
+            recordRow(r, false);
+        };
+        emitPp("sim_phase10_panprobe_draw_params", "PP_DRAW_PARAMS", "BaseVertex_StartInst");
+        emitPp("sim_phase10_panprobe_strip_restart", "PP_STRIP_RESTART", "IBStripCutValue_16_32");
+        emitPp("sim_phase10_panprobe_border_color", "PP_BORDER_COLOR", "CustomBorderRGBA");
+        emitPp("sim_phase10_panprobe_gs_layers_queries", "PP_GS_LAYERS_QUERY", "RTArray_PipeStats");
+        emitPp("sim_phase10_panprobe_large_draw", "PP_LARGE_DRAW", "Index32_MultiDraw");
+        emitPp("sim_phase10_panprobe_tess_perf", "PP_TESS_PERF", "QuadFracEven_LowHigh");
+        emitPp("sim_phase10_panprobe_bc_perf", "PP_BC_PERF", "MipChain_ColdWarmBC");
+    }
 }
 
 // =========================================================================
@@ -1356,7 +1379,8 @@ int RunDx12SimulationPhases(ID3D12Device* dev,
                             const SimRowCallback& recordRow,
                             bool runPhase0Row,
                             bool runPhases1To7,
-                            bool runPhase8Probes) {
+                            bool runPhase8Probes,
+                            VerifyProgressTracker* progress) {
     int totalUploads = 0;
 
     // -----------------------------------------------------------------
@@ -3652,6 +3676,1284 @@ float4 PSMain(VSOut i) : SV_TARGET {
                 } else {
                     r.raw_min = 1.0f; r.raw_max = 1.0f;
                 }
+            }
+            r.ms = (int)(SimNowMs() - t0);
+            recordRow(r, false);
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Phase 10: PanProbe-Adapted DX12 Suite (7 cases, excluded in --quick)
+    //           (Executed BEFORE Phase 9 so 9d tiled_sparse crash cannot block it)
+    // -----------------------------------------------------------------
+    if (IsPanProbePhaseEnabled(opt, API_DX12)) {
+        auto comp12 = [&](const char* src, const char* entry, const char* target, ID3DBlob** outB) -> bool {
+            if (!compileFn || !src || !outB) return false;
+            ID3DBlob* err = nullptr;
+            HRESULT hr = compileFn(src, std::strlen(src), nullptr, nullptr, nullptr, entry, target, 0, 0, outB, &err);
+            if (err) err->Release();
+            return SUCCEEDED(hr) && *outB != nullptr;
+        };
+        auto maybeDump12 = [&](ResultRow& r, const std::vector<float>& gpu, const std::vector<float>& ref, int dw, int dh) {
+            if (!opt.dump_png || gpu.empty() || ref.empty()) return;
+            CreateDirectoryA("BCnBench_Dumps", nullptr);
+            std::string prefix = panprobe::MaybeWritePanProbeFailPng("dx12", VariantArchTag(), r.case_name, gpu, ref, dw, dh);
+            if (!prefix.empty()) {
+                if (!r.note.empty()) r.note += ",";
+                r.note += "dump=" + prefix;
+            }
+        };
+        auto extractReadbackRgba = [](ID3D12Resource* rb, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& fp,
+                                      int w, int h, std::vector<float>* out) -> bool {
+            void* p = nullptr;
+            if (!rb || !out || FAILED(rb->Map(0, nullptr, &p)) || !p) return false;
+            std::vector<uint8_t> tmp((size_t)w * (size_t)h * 4u);
+            const uint8_t* src = static_cast<const uint8_t*>(p) + fp.Offset;
+            for (int y = 0; y < h; y++) {
+                std::memcpy(tmp.data() + (size_t)y * (size_t)w * 4u,
+                            src + (size_t)y * fp.Footprint.RowPitch, (size_t)w * 4u);
+            }
+            rb->Unmap(0, nullptr);
+            *out = panprobe::Rgba8ToFloatRgba(tmp.data(), w, h);
+            return true;
+        };
+
+        // 10a. draw_params (StartIndex, BaseVertex, StartInstance, Negative BaseVertex)
+        {
+            double t0 = SimNowMs();
+            ResultRow r = makeSimRow("sim_phase10_panprobe_draw_params", "PP_DRAW_PARAMS", "BaseVertex_StartInst", 64, 64, "vkd3d", 0.03f);
+            if (progress) progress->BeginCase(r.case_name, -1, "quadrants");
+            if (!compileFn) {
+                r.skipped = true; r.reason = "d3dcompiler_unavailable";
+            } else {
+                static const char* kDp12Hlsl = R"(
+cbuffer CB0 : register(b0) { float useInst; float3 _pad; };
+struct VSIn {
+    float2 pos : POSITION;
+    float4 col : COLOR0;
+    float4 instCol : COLOR1;
+};
+struct VSOut {
+    float4 pos : SV_POSITION;
+    float4 col : COLOR0;
+};
+VSOut VSMain(VSIn input) {
+    VSOut o;
+    o.pos = float4(input.pos, 0.5f, 1.0f);
+    o.col = (useInst > 0.5f) ? input.instCol : input.col;
+    return o;
+}
+float4 PSMain(VSOut i) : SV_TARGET { return i.col; }
+)";
+                ID3DBlob* vsB = nullptr; ID3DBlob* psB = nullptr;
+                ID3D12RootSignature* rs = nullptr;
+                ID3D12PipelineState* pso = nullptr;
+                if (comp12(kDp12Hlsl, "VSMain", "vs_5_0", &vsB) && comp12(kDp12Hlsl, "PSMain", "ps_5_0", &psB)) {
+                    D3D12_ROOT_PARAMETER rp{};
+                    rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+                    rp.Constants = { 0, 0, 4 };
+                    rp.ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
+                    D3D12_ROOT_SIGNATURE_DESC rsd{ 1, &rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT };
+                    ID3DBlob* rsB = nullptr;
+                    if (SUCCEEDED(serializeRsFn(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rsB, nullptr)) && rsB) {
+                        dev->CreateRootSignature(0, rsB->GetBufferPointer(), rsB->GetBufferSize(), __uuidof(ID3D12RootSignature), (void**)&rs);
+                        rsB->Release();
+                    }
+                    if (rs) {
+                        D3D12_INPUT_ELEMENT_DESC elems[3] = {
+                            { "POSITION", 0, DXGI_FORMAT_R32G32_FLOAT,       0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,   0 },
+                            { "COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 8, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,   0 },
+                            { "COLOR",    1, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 0, D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA, 1 },
+                        };
+                        D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+                        pd.pRootSignature = rs;
+                        pd.VS = { vsB->GetBufferPointer(), vsB->GetBufferSize() };
+                        pd.PS = { psB->GetBufferPointer(), psB->GetBufferSize() };
+                        pd.InputLayout = { elems, 3 };
+                        pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+                        pd.SampleMask = UINT_MAX;
+                        pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+                        pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+                        pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+                        pd.NumRenderTargets = 1;
+                        pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+                        pd.SampleDesc.Count = 1;
+                        dev->CreateGraphicsPipelineState(&pd, __uuidof(ID3D12PipelineState), (void**)&pso);
+                    }
+                }
+                if (vsB) vsB->Release(); if (psB) psB->Release();
+
+                struct PVert12 { float x, y; float c[4]; };
+                auto pushQuad12 = [](std::vector<PVert12>& v, float x0, float y0, float x1, float y1, const float c[4]) {
+                    v.push_back({ x0, y1, { c[0], c[1], c[2], c[3] } });
+                    v.push_back({ x1, y1, { c[0], c[1], c[2], c[3] } });
+                    v.push_back({ x1, y0, { c[0], c[1], c[2], c[3] } });
+                    v.push_back({ x0, y0, { c[0], c[1], c[2], c[3] } });
+                };
+                std::vector<PVert12> verts;
+                pushQuad12(verts, -1.0f,  0.0f, 0.0f,  1.0f, panprobe::kDrawQ0);
+                pushQuad12(verts,  0.0f, -1.0f, 1.0f,  0.0f, panprobe::kDrawQ3);
+                pushQuad12(verts,  0.0f, -1.0f, 1.0f,  0.0f, panprobe::kDrawSentinelMagenta);
+                pushQuad12(verts,  0.0f,  0.0f, 1.0f,  1.0f, panprobe::kDrawQ1);
+                pushQuad12(verts, -1.0f, -1.0f, 0.0f,  0.0f, panprobe::kStripClear);
+
+                struct PInst12 { float c[4]; };
+                PInst12 insts[4] = {
+                    { { panprobe::kDrawSentinelMagenta[0], panprobe::kDrawSentinelMagenta[1], panprobe::kDrawSentinelMagenta[2], 1.0f } },
+                    { { panprobe::kDrawSentinelMagenta[0], panprobe::kDrawSentinelMagenta[1], panprobe::kDrawSentinelMagenta[2], 1.0f } },
+                    { { panprobe::kDrawQ2[0], panprobe::kDrawQ2[1], panprobe::kDrawQ2[2], panprobe::kDrawQ2[3] } },
+                    { { panprobe::kDrawSentinelMagenta[0], panprobe::kDrawSentinelMagenta[1], panprobe::kDrawSentinelMagenta[2], 1.0f } },
+                };
+                const uint16_t indices[24] = {
+                    0, 1, 2, 0, 2, 3,
+                    0, 1, 2, 0, 2, 3,
+                    0, 1, 2, 0, 2, 3,
+                    8, 9, 10, 8, 10, 11
+                };
+                ID3D12Resource* vb = ctx.CreateUploadBuffer(verts.data(), verts.size() * sizeof(PVert12));
+                ID3D12Resource* vbInst = ctx.CreateUploadBuffer(insts, sizeof(insts));
+                ID3D12Resource* ib = ctx.CreateUploadBuffer(indices, sizeof(indices));
+                D3D12_HEAP_PROPERTIES defH = SimHeap(D3D12_HEAP_TYPE_DEFAULT);
+                D3D12_RESOURCE_DESC rtD = SimTex2D(64, 64, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+                ID3D12Resource* rt = nullptr;
+                dev->CreateCommittedResource(&defH, D3D12_HEAP_FLAG_NONE, &rtD, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, __uuidof(ID3D12Resource), (void**)&rt);
+                D3D12_DESCRIPTOR_HEAP_DESC hdRtv{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+                ID3D12DescriptorHeap* hRtv = nullptr;
+                dev->CreateDescriptorHeap(&hdRtv, __uuidof(ID3D12DescriptorHeap), (void**)&hRtv);
+                D3D12_PLACED_SUBRESOURCE_FOOTPRINT fpRt{}; UINT64 rbSz = 0;
+                if (rt) dev->GetCopyableFootprints(&rtD, 0, 1, 0, &fpRt, nullptr, nullptr, &rbSz);
+                ID3D12Resource* rbRt = rt ? ctx.CreateReadbackBuffer(std::max<UINT64>(rbSz, 256)) : nullptr;
+
+                if (!rs || !pso || !vb || !vbInst || !ib || !rt || !hRtv || !rbRt) {
+                    r.reason = "draw_params_setup_failed"; r.max_delta = 1.0f;
+                } else {
+                    D3D12_CPU_DESCRIPTOR_HANDLE rtvH = hRtv->GetCPUDescriptorHandleForHeapStart();
+                    dev->CreateRenderTargetView(rt, nullptr, rtvH);
+                    ctx.BeginDirect();
+                    const float clr[4] = { 0, 0, 0, 1 };
+                    ctx.directCl->ClearRenderTargetView(rtvH, clr, 0, nullptr);
+                    D3D12_VIEWPORT vp{ 0, 0, 64, 64, 0, 1 }; D3D12_RECT sc{ 0, 0, 64, 64 };
+                    ctx.directCl->RSSetViewports(1, &vp); ctx.directCl->RSSetScissorRects(1, &sc);
+                    ctx.directCl->OMSetRenderTargets(1, &rtvH, FALSE, nullptr);
+                    ctx.directCl->SetGraphicsRootSignature(rs);
+                    ctx.directCl->SetPipelineState(pso);
+                    D3D12_VERTEX_BUFFER_VIEW vbvs[2] = {
+                        { vb->GetGPUVirtualAddress(), (UINT)(verts.size() * sizeof(PVert12)), (UINT)sizeof(PVert12) },
+                        { vbInst->GetGPUVirtualAddress(), (UINT)sizeof(insts), (UINT)sizeof(PInst12) },
+                    };
+                    D3D12_INDEX_BUFFER_VIEW ibv{ ib->GetGPUVirtualAddress(), (UINT)sizeof(indices), DXGI_FORMAT_R16_UINT };
+                    ctx.directCl->IASetVertexBuffers(0, 2, vbvs);
+                    ctx.directCl->IASetIndexBuffer(&ibv);
+                    ctx.directCl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+                    const float cOff[4] = { 0.0f, 0, 0, 0 };
+                    const float cOn[4]  = { 1.0f, 0, 0, 0 };
+                    ctx.directCl->SetGraphicsRoot32BitConstants(0, 4, cOff, 0);
+                    ctx.directCl->DrawIndexedInstanced(6, 1, 0, 0, 0);
+                    ctx.directCl->DrawIndexedInstanced(6, 1, 6, 12, 0);
+                    ctx.directCl->SetGraphicsRoot32BitConstants(0, 4, cOn, 0);
+                    ctx.directCl->DrawIndexedInstanced(6, 1, 12, 16, 2);
+                    if (probe.fl12_0RequestedSucceeded) {
+                        ctx.directCl->SetGraphicsRoot32BitConstants(0, 4, cOff, 0);
+                        ctx.directCl->DrawIndexedInstanced(6, 1, 18, -4, 0);
+                    }
+                    totalUploads += 4;
+
+                    SimBarrier(ctx.directCl, rt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    D3D12_TEXTURE_COPY_LOCATION dL{}; dL.pResource = rbRt; dL.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; dL.PlacedFootprint = fpRt;
+                    D3D12_TEXTURE_COPY_LOCATION sL{ rt, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { 0 } };
+                    ctx.directCl->CopyTextureRegion(&dL, 0, 0, 0, &sL, nullptr);
+                    SimWaitResult wr = ctx.FlushDirect("phase10_draw_params");
+                    std::vector<float> fgpu;
+                    if (!wr.ok) {
+                        r.reason = wr.errReason; r.max_delta = 1.0f;
+                    } else if (!extractReadbackRgba(rbRt, fpRt, 64, 64, &fgpu)) {
+                        r.reason = "readback_failed"; r.max_delta = 1.0f;
+                    } else {
+                        float d0 = panprobe::SampleDeltaRgb(fgpu, 64, 64, 16, 16, panprobe::kDrawQ0);
+                        float d1 = panprobe::SampleDeltaRgb(fgpu, 64, 64, 48, 16, panprobe::kDrawQ1);
+                        float d2 = panprobe::SampleDeltaRgb(fgpu, 64, 64, 16, 48, panprobe::kDrawQ2);
+                        float d3 = probe.fl12_0RequestedSucceeded ? panprobe::SampleDeltaRgb(fgpu, 64, 64, 48, 48, panprobe::kDrawQ3) : 0.0f;
+                        float coreMax = std::max(d0, std::max(d1, d2));
+                        r.raw_min = std::min(std::min(d0, d1), std::min(d2, d3));
+                        r.raw_max = std::max(coreMax, d3);
+                        r.max_delta = r.raw_max;
+                        char nb[128];
+                        std::snprintf(nb, sizeof(nb), "q0=%.3f,q1=%.3f,q2=%.3f,q3=%.3f,neg_bv=%d",
+                                      d0, d1, d2, d3, probe.fl12_0RequestedSucceeded ? 1 : 0);
+                        r.note = nb;
+                        if (coreMax > r.limit) {
+                            r.reason = "draw_params_core_mismatch";
+                            maybeDump12(r, fgpu, panprobe::BuildQuadrantRefRgba(64, 64, probe.fl12_0RequestedSucceeded), 64, 64);
+                        } else if (probe.fl12_0RequestedSucceeded && d3 > r.limit) {
+                            r.reason = "neg_base_vertex_mismatch";
+                            maybeDump12(r, fgpu, panprobe::BuildQuadrantRefRgba(64, 64, true), 64, 64);
+                        }
+                    }
+                }
+                if (rbRt) rbRt->Release(); if (hRtv) hRtv->Release(); if (rt) rt->Release();
+                if (ib) ib->Release(); if (vbInst) vbInst->Release(); if (vb) vb->Release();
+                if (pso) pso->Release(); if (rs) rs->Release();
+            }
+            r.ms = (int)(SimNowMs() - t0);
+            recordRow(r, false);
+        }
+
+        // 10b. strip_restart (TRUE D3D12 PSO IBStripCutValue 0xFFFF & 0xFFFFFFFF)
+        {
+            double t0 = SimNowMs();
+            ResultRow r = makeSimRow("sim_phase10_panprobe_strip_restart", "PP_STRIP_RESTART", "IBStripCutValue_16_32", 64, 64, "vkd3d", 0.03f);
+            if (progress) progress->BeginCase(r.case_name, -1, "ib_strip_cut");
+            if (!compileFn) {
+                r.skipped = true; r.reason = "d3dcompiler_unavailable";
+            } else {
+                static const char* kStrip12Hlsl = R"(
+struct VSIn { float2 pos : POSITION; float4 col : COLOR0; };
+struct VSOut { float4 pos : SV_POSITION; float4 col : COLOR0; };
+VSOut VSMain(VSIn input) { VSOut o; o.pos = float4(input.pos, 0.5f, 1.0f); o.col = input.col; return o; }
+float4 PSMain(VSOut i) : SV_TARGET { return i.col; }
+)";
+                ID3DBlob* vsB = nullptr; ID3DBlob* psB = nullptr;
+                ID3D12RootSignature* rs = nullptr;
+                ID3D12PipelineState* pso16 = nullptr;
+                ID3D12PipelineState* pso32 = nullptr;
+                if (comp12(kStrip12Hlsl, "VSMain", "vs_5_0", &vsB) && comp12(kStrip12Hlsl, "PSMain", "ps_5_0", &psB)) {
+                    D3D12_ROOT_SIGNATURE_DESC rsd{ 0, nullptr, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT };
+                    ID3DBlob* rsB = nullptr;
+                    if (SUCCEEDED(serializeRsFn(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rsB, nullptr)) && rsB) {
+                        dev->CreateRootSignature(0, rsB->GetBufferPointer(), rsB->GetBufferSize(), __uuidof(ID3D12RootSignature), (void**)&rs);
+                        rsB->Release();
+                    }
+                    if (rs) {
+                        D3D12_INPUT_ELEMENT_DESC elems[2] = {
+                            { "POSITION", 0, DXGI_FORMAT_R32G32_FLOAT,       0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+                            { "COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 8, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+                        };
+                        D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+                        pd.pRootSignature = rs;
+                        pd.VS = { vsB->GetBufferPointer(), vsB->GetBufferSize() };
+                        pd.PS = { psB->GetBufferPointer(), psB->GetBufferSize() };
+                        pd.InputLayout = { elems, 2 };
+                        pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+                        pd.SampleMask = UINT_MAX;
+                        pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+                        pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+                        pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+                        pd.NumRenderTargets = 1;
+                        pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+                        pd.SampleDesc.Count = 1;
+                        pd.IBStripCutValue = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF;
+                        dev->CreateGraphicsPipelineState(&pd, __uuidof(ID3D12PipelineState), (void**)&pso16);
+                        pd.IBStripCutValue = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFFFFFF;
+                        dev->CreateGraphicsPipelineState(&pd, __uuidof(ID3D12PipelineState), (void**)&pso32);
+                    }
+                }
+                if (vsB) vsB->Release(); if (psB) psB->Release();
+
+                struct SVert12 { float x, y; float c[4]; };
+                const float* cL = panprobe::kStripLeft;
+                const float* cR = panprobe::kStripRight;
+                SVert12 verts[8] = {
+                    { -0.875f,  0.5f, { cL[0], cL[1], cL[2], cL[3] } },
+                    { -0.875f, -0.5f, { cL[0], cL[1], cL[2], cL[3] } },
+                    { -0.250f,  0.5f, { cL[0], cL[1], cL[2], cL[3] } },
+                    { -0.250f, -0.5f, { cL[0], cL[1], cL[2], cL[3] } },
+                    {  0.250f,  0.5f, { cR[0], cR[1], cR[2], cR[3] } },
+                    {  0.250f, -0.5f, { cR[0], cR[1], cR[2], cR[3] } },
+                    {  0.875f,  0.5f, { cR[0], cR[1], cR[2], cR[3] } },
+                    {  0.875f, -0.5f, { cR[0], cR[1], cR[2], cR[3] } },
+                };
+                const uint16_t idx16[9] = { 0, 1, 2, 3, 0xFFFFu, 4, 5, 6, 7 };
+                const uint32_t idx32[9] = { 0, 1, 2, 3, 0xFFFFFFFFu, 4, 5, 6, 7 };
+
+                ID3D12Resource* vb = ctx.CreateUploadBuffer(verts, sizeof(verts));
+                ID3D12Resource* ib16 = ctx.CreateUploadBuffer(idx16, sizeof(idx16));
+                ID3D12Resource* ib32 = ctx.CreateUploadBuffer(idx32, sizeof(idx32));
+                D3D12_HEAP_PROPERTIES defH = SimHeap(D3D12_HEAP_TYPE_DEFAULT);
+                D3D12_RESOURCE_DESC rtD = SimTex2D(64, 64, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+                ID3D12Resource* rt = nullptr;
+                dev->CreateCommittedResource(&defH, D3D12_HEAP_FLAG_NONE, &rtD, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, __uuidof(ID3D12Resource), (void**)&rt);
+                D3D12_DESCRIPTOR_HEAP_DESC hdRtv{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+                ID3D12DescriptorHeap* hRtv = nullptr;
+                dev->CreateDescriptorHeap(&hdRtv, __uuidof(ID3D12DescriptorHeap), (void**)&hRtv);
+                D3D12_PLACED_SUBRESOURCE_FOOTPRINT fpRt{}; UINT64 rbSz = 0;
+                if (rt) dev->GetCopyableFootprints(&rtD, 0, 1, 0, &fpRt, nullptr, nullptr, &rbSz);
+                ID3D12Resource* rbRt = rt ? ctx.CreateReadbackBuffer(std::max<UINT64>(rbSz, 256)) : nullptr;
+
+                if (!rs || !pso16 || !pso32 || !vb || !ib16 || !ib32 || !rt || !hRtv || !rbRt) {
+                    r.reason = "strip_restart_setup_failed"; r.max_delta = 1.0f;
+                } else {
+                    D3D12_CPU_DESCRIPTOR_HANDLE rtvH = hRtv->GetCPUDescriptorHandleForHeapStart();
+                    dev->CreateRenderTargetView(rt, nullptr, rtvH);
+
+                    auto runCutPass = [&](ID3D12PipelineState* pso, ID3D12Resource* ib, UINT ibBytes, DXGI_FORMAT fmt,
+                                          std::vector<float>* out, const char* tag) -> bool {
+                        ctx.BeginDirect();
+                        const float clr[4] = { 0, 0, 0, 1 };
+                        ctx.directCl->ClearRenderTargetView(rtvH, clr, 0, nullptr);
+                        D3D12_VIEWPORT vp{ 0, 0, 64, 64, 0, 1 }; D3D12_RECT sc{ 0, 0, 64, 64 };
+                        ctx.directCl->RSSetViewports(1, &vp); ctx.directCl->RSSetScissorRects(1, &sc);
+                        ctx.directCl->OMSetRenderTargets(1, &rtvH, FALSE, nullptr);
+                        ctx.directCl->SetGraphicsRootSignature(rs);
+                        ctx.directCl->SetPipelineState(pso);
+                        D3D12_VERTEX_BUFFER_VIEW vbv{ vb->GetGPUVirtualAddress(), (UINT)sizeof(verts), (UINT)sizeof(SVert12) };
+                        D3D12_INDEX_BUFFER_VIEW ibv{ ib->GetGPUVirtualAddress(), ibBytes, fmt };
+                        ctx.directCl->IASetVertexBuffers(0, 1, &vbv);
+                        ctx.directCl->IASetIndexBuffer(&ibv);
+                        ctx.directCl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                        ctx.directCl->DrawIndexedInstanced(9, 1, 0, 0, 0);
+                        totalUploads++;
+                        SimBarrier(ctx.directCl, rt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        D3D12_TEXTURE_COPY_LOCATION dL{}; dL.pResource = rbRt; dL.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; dL.PlacedFootprint = fpRt;
+                        D3D12_TEXTURE_COPY_LOCATION sL{ rt, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { 0 } };
+                        ctx.directCl->CopyTextureRegion(&dL, 0, 0, 0, &sL, nullptr);
+                        SimBarrier(ctx.directCl, rt, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                        if (!ctx.FlushDirect(tag).ok) return false;
+                        return extractReadbackRgba(rbRt, fpRt, 64, 64, out);
+                    };
+
+                    std::vector<float> f16, f32;
+                    if (!runCutPass(pso16, ib16, sizeof(idx16), DXGI_FORMAT_R16_UINT, &f16, "phase10_cut16") ||
+                        !runCutPass(pso32, ib32, sizeof(idx32), DXGI_FORMAT_R32_UINT, &f32, "phase10_cut32")) {
+                        r.reason = "readback_failed"; r.max_delta = 1.0f;
+                    } else {
+                        auto evalCut = [](const std::vector<float>& f, float* dGapOut) -> float {
+                            float dL = panprobe::SampleDeltaRgb(f, 64, 64, 14, 32, panprobe::kStripLeft);
+                            float dR = panprobe::SampleDeltaRgb(f, 64, 64, 50, 32, panprobe::kStripRight);
+                            float dGap = 0.0f;
+                            for (int gy = 20; gy <= 44; gy += 4) {
+                                for (int gx = 27; gx <= 37; gx += 2) {
+                                    dGap = std::max(dGap, panprobe::SampleDeltaRgb(f, 64, 64, gx, gy, panprobe::kStripClear));
+                                }
+                            }
+                            *dGapOut = dGap;
+                            return std::max(std::max(dL, dR), dGap);
+                        };
+                        float gap16 = 0.0f, gap32 = 0.0f;
+                        float m16 = evalCut(f16, &gap16);
+                        float m32 = evalCut(f32, &gap32);
+                        r.raw_min = std::min(m16, m32);
+                        r.raw_max = std::max(m16, m32);
+                        r.max_delta = r.raw_max;
+                        char nb[96];
+                        std::snprintf(nb, sizeof(nb), "cut16=%.3f,cut32=%.3f,gap=%.3f", m16, m32, std::max(gap16, gap32));
+                        r.note = nb;
+                        if (r.max_delta > r.limit) {
+                            r.reason = (std::max(gap16, gap32) > r.limit) ? "strip_cut_bridge_leak" : "strip_cut_mismatch";
+                            const std::vector<float>& bad = (m16 >= m32) ? f16 : f32;
+                            maybeDump12(r, bad, panprobe::BuildStripIsolationRefRgba(64, 64), 64, 64);
+                        }
+                    }
+                }
+                if (rbRt) rbRt->Release(); if (hRtv) hRtv->Release(); if (rt) rt->Release();
+                if (ib32) ib32->Release(); if (ib16) ib16->Release(); if (vb) vb->Release();
+                if (pso32) pso32->Release(); if (pso16) pso16->Release(); if (rs) rs->Release();
+            }
+            r.ms = (int)(SimNowMs() - t0);
+            recordRow(r, false);
+        }
+
+        // 10c. border_color (Custom non-black/non-white Border RGBA, capability-gated)
+        {
+            double t0 = SimNowMs();
+            ResultRow r = makeSimRow("sim_phase10_panprobe_border_color", "PP_BORDER_COLOR", "CustomBorderRGBA", 64, 64, "vkd3d", 0.03f);
+            if (progress) progress->BeginCase(r.case_name, -1, "custom_border");
+            if (!compileFn) {
+                r.skipped = true; r.reason = "d3dcompiler_unavailable";
+            } else {
+                static const char* kBorder12Hlsl = R"(
+Texture2D<float4> tex : register(t0);
+SamplerState samp : register(s0);
+struct VSOut { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+VSOut VSMain(uint vid : SV_VertexID) {
+    VSOut o;
+    float2 uv = float2((vid << 1) & 2, vid & 2);
+    o.pos = float4(uv * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f), 0.5f, 1.0f);
+    o.uv = uv * 2.0f - 0.5f;
+    return o;
+}
+float4 PSMain(VSOut i) : SV_TARGET { return tex.SampleLevel(samp, i.uv, 0.0f); }
+)";
+                ID3DBlob* vsB = nullptr; ID3DBlob* psB = nullptr;
+                ID3D12RootSignature* rs = nullptr;
+                ID3D12PipelineState* pso = nullptr;
+                if (comp12(kBorder12Hlsl, "VSMain", "vs_5_0", &vsB) && comp12(kBorder12Hlsl, "PSMain", "ps_5_0", &psB)) {
+                    D3D12_DESCRIPTOR_RANGE rngSrv{ D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0 };
+                    D3D12_DESCRIPTOR_RANGE rngSamp{ D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 1, 0, 0, 0 };
+                    D3D12_ROOT_PARAMETER rps[2]{};
+                    rps[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                    rps[0].DescriptorTable = { 1, &rngSrv };
+                    rps[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+                    rps[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                    rps[1].DescriptorTable = { 1, &rngSamp };
+                    rps[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+                    D3D12_ROOT_SIGNATURE_DESC rsd{ 2, rps, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+                    ID3DBlob* rsB = nullptr;
+                    if (SUCCEEDED(serializeRsFn(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rsB, nullptr)) && rsB) {
+                        dev->CreateRootSignature(0, rsB->GetBufferPointer(), rsB->GetBufferSize(), __uuidof(ID3D12RootSignature), (void**)&rs);
+                        rsB->Release();
+                    }
+                    if (rs) {
+                        D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+                        pd.pRootSignature = rs;
+                        pd.VS = { vsB->GetBufferPointer(), vsB->GetBufferSize() };
+                        pd.PS = { psB->GetBufferPointer(), psB->GetBufferSize() };
+                        pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+                        pd.SampleMask = UINT_MAX;
+                        pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+                        pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+                        pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+                        pd.NumRenderTargets = 1;
+                        pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+                        pd.SampleDesc.Count = 1;
+                        dev->CreateGraphicsPipelineState(&pd, __uuidof(ID3D12PipelineState), (void**)&pso);
+                    }
+                }
+                if (vsB) vsB->Release(); if (psB) psB->Release();
+
+                D3D12_HEAP_PROPERTIES defH = SimHeap(D3D12_HEAP_TYPE_DEFAULT);
+                D3D12_RESOURCE_DESC txD = SimTex2D(4, 4, DXGI_FORMAT_R8G8B8A8_UNORM);
+                D3D12_RESOURCE_DESC rtD = SimTex2D(64, 64, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+                ID3D12Resource* srcTex = nullptr; ID3D12Resource* rt = nullptr;
+                dev->CreateCommittedResource(&defH, D3D12_HEAP_FLAG_NONE, &txD, D3D12_RESOURCE_STATE_COMMON, nullptr, __uuidof(ID3D12Resource), (void**)&srcTex);
+                dev->CreateCommittedResource(&defH, D3D12_HEAP_FLAG_NONE, &rtD, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, __uuidof(ID3D12Resource), (void**)&rt);
+                D3D12_PLACED_SUBRESOURCE_FOOTPRINT fpTx{}, fpRt{}; UINT64 txSz = 0, rbSz = 0;
+                if (srcTex) dev->GetCopyableFootprints(&txD, 0, 1, 0, &fpTx, nullptr, nullptr, &txSz);
+                if (rt) dev->GetCopyableFootprints(&rtD, 0, 1, 0, &fpRt, nullptr, nullptr, &rbSz);
+                std::vector<uint8_t> upPx(std::max<size_t>((size_t)txSz, 256), 0);
+                for (int y = 0; y < 4; y++) {
+                    for (int x = 0; x < 4; x++) {
+                        size_t off = fpTx.Offset + (size_t)y * fpTx.Footprint.RowPitch + (size_t)x * 4u;
+                        upPx[off + 0] = (uint8_t)(panprobe::kBorderInside[0] * 255.0f + 0.5f);
+                        upPx[off + 1] = (uint8_t)(panprobe::kBorderInside[1] * 255.0f + 0.5f);
+                        upPx[off + 2] = (uint8_t)(panprobe::kBorderInside[2] * 255.0f + 0.5f);
+                        upPx[off + 3] = 255;
+                    }
+                }
+                ID3D12Resource* upTex = ctx.CreateUploadBuffer(upPx.data(), std::max<UINT64>(txSz, 256));
+                ID3D12Resource* rbRt = rt ? ctx.CreateReadbackBuffer(std::max<UINT64>(rbSz, 256)) : nullptr;
+                D3D12_DESCRIPTOR_HEAP_DESC hdSrv{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+                D3D12_DESCRIPTOR_HEAP_DESC hdSamp{ D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 2, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+                D3D12_DESCRIPTOR_HEAP_DESC hdRtv{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+                ID3D12DescriptorHeap* hSrv = nullptr; ID3D12DescriptorHeap* hSamp = nullptr; ID3D12DescriptorHeap* hRtv = nullptr;
+                dev->CreateDescriptorHeap(&hdSrv, __uuidof(ID3D12DescriptorHeap), (void**)&hSrv);
+                dev->CreateDescriptorHeap(&hdSamp, __uuidof(ID3D12DescriptorHeap), (void**)&hSamp);
+                dev->CreateDescriptorHeap(&hdRtv, __uuidof(ID3D12DescriptorHeap), (void**)&hRtv);
+
+                if (!rs || !pso || !srcTex || !rt || !upTex || !rbRt || !hSrv || !hSamp || !hRtv) {
+                    r.skipped = true; r.reason = "border_setup_unsupported";
+                } else {
+                    D3D12_SHADER_RESOURCE_VIEW_DESC srvD{};
+                    srvD.Format = DXGI_FORMAT_R8G8B8A8_UNORM; srvD.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                    srvD.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING; srvD.Texture2D.MipLevels = 1;
+                    dev->CreateShaderResourceView(srcTex, &srvD, hSrv->GetCPUDescriptorHandleForHeapStart());
+
+                    UINT sampInc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+                    D3D12_CPU_DESCRIPTOR_HANDLE sCpu = hSamp->GetCPUDescriptorHandleForHeapStart();
+                    D3D12_SAMPLER_DESC sd{};
+                    sd.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+                    sd.AddressU = sd.AddressV = sd.AddressW = D3D12_TEXTURE_ADDRESS_MODE_BORDER;
+                    sd.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+                    sd.MaxLOD = D3D12_FLOAT32_MAX;
+                    for (int c = 0; c < 4; c++) sd.BorderColor[c] = panprobe::kBorderWhite[c];
+                    dev->CreateSampler(&sd, sCpu);
+                    for (int c = 0; c < 4; c++) sd.BorderColor[c] = panprobe::kBorderCustom[c];
+                    dev->CreateSampler(&sd, { sCpu.ptr + sampInc });
+
+                    D3D12_CPU_DESCRIPTOR_HANDLE rtvH = hRtv->GetCPUDescriptorHandleForHeapStart();
+                    dev->CreateRenderTargetView(rt, nullptr, rtvH);
+
+                    ctx.BeginDirect();
+                    SimBarrier(ctx.directCl, srcTex, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+                    D3D12_TEXTURE_COPY_LOCATION dTx{ srcTex, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { 0 } };
+                    D3D12_TEXTURE_COPY_LOCATION sTx{}; sTx.pResource = upTex; sTx.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; sTx.PlacedFootprint = fpTx;
+                    ctx.directCl->CopyTextureRegion(&dTx, 0, 0, 0, &sTx, nullptr);
+                    SimBarrier(ctx.directCl, srcTex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                    bool initOk = ctx.FlushDirect("phase10_border_up").ok;
+
+                    auto drawBorderAndRead = [&](UINT sampIdx, std::vector<float>* out, const char* tag) -> bool {
+                        ctx.BeginDirect();
+                        const float clr[4] = { 0, 0, 0, 1 };
+                        ctx.directCl->ClearRenderTargetView(rtvH, clr, 0, nullptr);
+                        D3D12_VIEWPORT vp{ 0, 0, 64, 64, 0, 1 }; D3D12_RECT sc{ 0, 0, 64, 64 };
+                        ctx.directCl->RSSetViewports(1, &vp); ctx.directCl->RSSetScissorRects(1, &sc);
+                        ctx.directCl->OMSetRenderTargets(1, &rtvH, FALSE, nullptr);
+                        ID3D12DescriptorHeap* hs[2] = { hSrv, hSamp };
+                        ctx.directCl->SetDescriptorHeaps(2, hs);
+                        ctx.directCl->SetGraphicsRootSignature(rs);
+                        ctx.directCl->SetPipelineState(pso);
+                        ctx.directCl->SetGraphicsRootDescriptorTable(0, hSrv->GetGPUDescriptorHandleForHeapStart());
+                        D3D12_GPU_DESCRIPTOR_HANDLE sGpu = hSamp->GetGPUDescriptorHandleForHeapStart();
+                        sGpu.ptr += (UINT64)sampIdx * sampInc;
+                        ctx.directCl->SetGraphicsRootDescriptorTable(1, sGpu);
+                        ctx.directCl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                        ctx.directCl->DrawInstanced(3, 1, 0, 0);
+                        totalUploads++;
+                        SimBarrier(ctx.directCl, rt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        D3D12_TEXTURE_COPY_LOCATION dR{}; dR.pResource = rbRt; dR.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; dR.PlacedFootprint = fpRt;
+                        D3D12_TEXTURE_COPY_LOCATION sR{ rt, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { 0 } };
+                        ctx.directCl->CopyTextureRegion(&dR, 0, 0, 0, &sR, nullptr);
+                        SimBarrier(ctx.directCl, rt, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                        if (!ctx.FlushDirect(tag).ok) return false;
+                        return extractReadbackRgba(rbRt, fpRt, 64, 64, out);
+                    };
+
+                    std::vector<float> fWhite, fCustom;
+                    if (!initOk ||
+                        !drawBorderAndRead(0, &fWhite, "phase10_bdr_w") ||
+                        !drawBorderAndRead(1, &fCustom, "phase10_bdr_c")) {
+                        r.reason = "readback_failed"; r.max_delta = 1.0f;
+                    } else {
+                        float dInStd = panprobe::SampleDeltaRgba(fWhite, 64, 64, 32, 32, panprobe::kBorderInside);
+                        float dOutStd = panprobe::SampleDeltaRgba(fWhite, 64, 64, 4, 4, panprobe::kBorderWhite);
+                        float dIn = panprobe::SampleDeltaRgba(fCustom, 64, 64, 32, 32, panprobe::kBorderInside);
+                        float dOut = std::max(
+                            std::max(panprobe::SampleDeltaRgba(fCustom, 64, 64, 4, 4, panprobe::kBorderCustom),
+                                     panprobe::SampleDeltaRgba(fCustom, 64, 64, 60, 4, panprobe::kBorderCustom)),
+                            std::max(panprobe::SampleDeltaRgba(fCustom, 64, 64, 4, 60, panprobe::kBorderCustom),
+                                     panprobe::SampleDeltaRgba(fCustom, 64, 64, 60, 60, panprobe::kBorderCustom)));
+                        bool stdOk = (dInStd <= r.limit && dOutStd <= r.limit);
+                        char nb[96];
+                        std::snprintf(nb, sizeof(nb), "in=%.3f,out=%.3f,std_ok=%d", dIn, dOut, stdOk ? 1 : 0);
+                        r.note = nb;
+                        r.raw_min = dIn; r.raw_max = dOut;
+
+                        if (!stdOk || dIn > r.limit) {
+                            r.max_delta = std::max(dIn, std::max(dInStd, dOutStd));
+                            r.reason = "border_interior_or_std_mismatch";
+                            maybeDump12(r, fCustom, panprobe::BuildBorderTestRefRgba(64, 64), 64, 64);
+                        } else if (dOut <= r.limit) {
+                            r.max_delta = std::max(dIn, dOut);
+                        } else if (panprobe::MatchesBorderFallback(fCustom, 64, 64, 4, 4, panprobe::kBorderInside, 0.06f)) {
+                            r.skipped = true;
+                            r.reason = "custom_border_color_unsupported";
+                        } else {
+                            r.max_delta = dOut;
+                            r.reason = "border_color_mismatch";
+                            maybeDump12(r, fCustom, panprobe::BuildBorderTestRefRgba(64, 64), 64, 64);
+                        }
+                    }
+                }
+                if (hRtv) hRtv->Release(); if (hSamp) hSamp->Release(); if (hSrv) hSrv->Release();
+                if (rbRt) rbRt->Release(); if (upTex) upTex->Release(); if (rt) rt->Release(); if (srcTex) srcTex->Release();
+                if (pso) pso->Release(); if (rs) rs->Release();
+            }
+            r.ms = (int)(SimNowMs() - t0);
+            recordRow(r, false);
+        }
+
+        // 10d. gs_layers_queries (SV_RenderTargetArrayIndex 4-slice + PIPELINE_STATISTICS)
+        {
+            double t0 = SimNowMs();
+            ResultRow r = makeSimRow("sim_phase10_panprobe_gs_layers_queries", "PP_GS_LAYERS_QUERY", "RTArray_PipeStats", 64, 64, "vkd3d", 0.03f);
+            r.layers = 4;
+            if (progress) progress->BeginCase(r.case_name, -1, "rtarray_queries");
+            if (!compileFn) {
+                r.skipped = true; r.reason = "d3dcompiler_unavailable";
+            } else {
+                static const char* kGs12Hlsl = R"(
+struct VSOut { float4 pos : SV_POSITION; uint layer : TEXCOORD0; };
+struct GSOut { float4 pos : SV_POSITION; float4 col : COLOR0; uint rtIdx : SV_RenderTargetArrayIndex; };
+VSOut VSMain(uint vid : SV_VertexID) {
+    VSOut o;
+    o.pos = float4(0, 0, 0.5f, 1.0f);
+    o.layer = vid;
+    return o;
+}
+[maxvertexcount(3)]
+void GSMain(point VSOut inp[1], inout TriangleStream<GSOut> stream) {
+    uint l = inp[0].layer;
+    float4 pal[4] = {
+        float4(0.90f, 0.15f, 0.15f, 1.0f),
+        float4(0.15f, 0.85f, 0.20f, 1.0f),
+        float4(0.15f, 0.35f, 0.92f, 1.0f),
+        float4(0.92f, 0.78f, 0.15f, 1.0f)
+    };
+    float2 p[3] = { float2(-1, -1), float2(-1, 3), float2(3, -1) };
+    [unroll] for (uint k = 0; k < 3; k++) {
+        GSOut g;
+        g.pos = float4(p[k], 0.5f, 1.0f);
+        g.col = pal[l & 3u];
+        g.rtIdx = l & 3u;
+        stream.Append(g);
+    }
+    stream.RestartStrip();
+}
+float4 PSMain(GSOut i) : SV_TARGET { return i.col; }
+)";
+                ID3DBlob* vsB = nullptr; ID3DBlob* gsB = nullptr; ID3DBlob* psB = nullptr;
+                ID3D12RootSignature* rs = nullptr;
+                ID3D12PipelineState* pso = nullptr;
+                if (comp12(kGs12Hlsl, "VSMain", "vs_5_0", &vsB) &&
+                    comp12(kGs12Hlsl, "GSMain", "gs_5_0", &gsB) &&
+                    comp12(kGs12Hlsl, "PSMain", "ps_5_0", &psB)) {
+                    D3D12_ROOT_SIGNATURE_DESC rsd{ 0, nullptr, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+                    ID3DBlob* rsB = nullptr;
+                    if (SUCCEEDED(serializeRsFn(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rsB, nullptr)) && rsB) {
+                        dev->CreateRootSignature(0, rsB->GetBufferPointer(), rsB->GetBufferSize(), __uuidof(ID3D12RootSignature), (void**)&rs);
+                        rsB->Release();
+                    }
+                    if (rs) {
+                        D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+                        pd.pRootSignature = rs;
+                        pd.VS = { vsB->GetBufferPointer(), vsB->GetBufferSize() };
+                        pd.GS = { gsB->GetBufferPointer(), gsB->GetBufferSize() };
+                        pd.PS = { psB->GetBufferPointer(), psB->GetBufferSize() };
+                        pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+                        pd.SampleMask = UINT_MAX;
+                        pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+                        pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+                        pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT;
+                        pd.NumRenderTargets = 1;
+                        pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+                        pd.SampleDesc.Count = 1;
+                        dev->CreateGraphicsPipelineState(&pd, __uuidof(ID3D12PipelineState), (void**)&pso);
+                    }
+                }
+                if (vsB) vsB->Release(); if (gsB) gsB->Release(); if (psB) psB->Release();
+
+                D3D12_HEAP_PROPERTIES defH = SimHeap(D3D12_HEAP_TYPE_DEFAULT);
+                D3D12_RESOURCE_DESC arrD = SimTex2D(64, 64, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+                arrD.DepthOrArraySize = 4;
+                ID3D12Resource* arrTex = nullptr;
+                dev->CreateCommittedResource(&defH, D3D12_HEAP_FLAG_NONE, &arrD, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, __uuidof(ID3D12Resource), (void**)&arrTex);
+                D3D12_DESCRIPTOR_HEAP_DESC hdRtv{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+                ID3D12DescriptorHeap* hRtv = nullptr;
+                dev->CreateDescriptorHeap(&hdRtv, __uuidof(ID3D12DescriptorHeap), (void**)&hRtv);
+                D3D12_QUERY_HEAP_DESC qhd{ D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS, 1, 0 };
+                ID3D12QueryHeap* qHeap = nullptr;
+                dev->CreateQueryHeap(&qhd, __uuidof(ID3D12QueryHeap), (void**)&qHeap);
+                D3D12_PLACED_SUBRESOURCE_FOOTPRINT fpSlice{}; UINT64 slSz = 0;
+                if (arrTex) dev->GetCopyableFootprints(&arrD, 0, 1, 0, &fpSlice, nullptr, nullptr, &slSz);
+                ID3D12Resource* rbS0 = arrTex ? ctx.CreateReadbackBuffer(std::max<UINT64>(slSz, 256)) : nullptr;
+                ID3D12Resource* rbS3 = arrTex ? ctx.CreateReadbackBuffer(std::max<UINT64>(slSz, 256)) : nullptr;
+                ID3D12Resource* rbQ  = ctx.CreateReadbackBuffer(std::max<UINT64>(sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS), 256));
+
+                if (!rs || !pso || !arrTex || !hRtv || !qHeap || !rbS0 || !rbS3 || !rbQ) {
+                    r.skipped = true; r.reason = "gs_layers_setup_unsupported";
+                } else {
+                    D3D12_RENDER_TARGET_VIEW_DESC rtvd{};
+                    rtvd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                    rtvd.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+                    rtvd.Texture2DArray.MipSlice = 0; rtvd.Texture2DArray.FirstArraySlice = 0; rtvd.Texture2DArray.ArraySize = 4;
+                    D3D12_CPU_DESCRIPTOR_HANDLE rtvH = hRtv->GetCPUDescriptorHandleForHeapStart();
+                    dev->CreateRenderTargetView(arrTex, &rtvd, rtvH);
+
+                    ctx.BeginDirect();
+                    const float clr[4] = { 0, 0, 0, 1 };
+                    ctx.directCl->ClearRenderTargetView(rtvH, clr, 0, nullptr);
+                    D3D12_VIEWPORT vp{ 0, 0, 64, 64, 0, 1 }; D3D12_RECT sc{ 0, 0, 64, 64 };
+                    ctx.directCl->RSSetViewports(1, &vp); ctx.directCl->RSSetScissorRects(1, &sc);
+                    ctx.directCl->OMSetRenderTargets(1, &rtvH, FALSE, nullptr);
+                    ctx.directCl->SetGraphicsRootSignature(rs);
+                    ctx.directCl->SetPipelineState(pso);
+                    ctx.directCl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_POINTLIST);
+                    ctx.directCl->BeginQuery(qHeap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0);
+                    ctx.directCl->DrawInstanced(4, 1, 0, 0);
+                    ctx.directCl->EndQuery(qHeap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0);
+                    ctx.directCl->ResolveQueryData(qHeap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0, 1, rbQ, 0);
+                    totalUploads++;
+
+                    SimBarrier(ctx.directCl, arrTex, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    D3D12_TEXTURE_COPY_LOCATION d0{}; d0.pResource = rbS0; d0.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; d0.PlacedFootprint = fpSlice;
+                    D3D12_TEXTURE_COPY_LOCATION s0L{ arrTex, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { 0 } };
+                    ctx.directCl->CopyTextureRegion(&d0, 0, 0, 0, &s0L, nullptr);
+                    D3D12_TEXTURE_COPY_LOCATION d3L{}; d3L.pResource = rbS3; d3L.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; d3L.PlacedFootprint = fpSlice;
+                    D3D12_TEXTURE_COPY_LOCATION s3L{ arrTex, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { 3 } };
+                    ctx.directCl->CopyTextureRegion(&d3L, 0, 0, 0, &s3L, nullptr);
+
+                    SimWaitResult wr = ctx.FlushDirect("phase10_gs_layers");
+                    std::vector<float> s0, s3;
+                    D3D12_QUERY_DATA_PIPELINE_STATISTICS pStats{};
+                    bool qOk = false;
+                    void* pq = nullptr;
+                    if (wr.ok && SUCCEEDED(rbQ->Map(0, nullptr, &pq)) && pq) {
+                        std::memcpy(&pStats, pq, sizeof(pStats));
+                        rbQ->Unmap(0, nullptr);
+                        qOk = true;
+                    }
+                    if (!wr.ok || !qOk || !extractReadbackRgba(rbS0, fpSlice, 64, 64, &s0) || !extractReadbackRgba(rbS3, fpSlice, 64, 64, &s3)) {
+                        r.reason = !wr.ok ? wr.errReason : "readback_failed";
+                        r.max_delta = 1.0f;
+                    } else {
+                        float dL0 = panprobe::SampleDeltaRgb(s0, 64, 64, 32, 32, panprobe::kLayerColors[0]);
+                        float dL3 = panprobe::SampleDeltaRgb(s3, 64, 64, 32, 32, panprobe::kLayerColors[3]);
+                        r.raw_min = std::min(dL0, dL3);
+                        r.raw_max = std::max(dL0, dL3);
+                        r.max_delta = r.raw_max;
+                        char nb[128];
+                        std::snprintf(nb, sizeof(nb), "l0=%.3f,l3=%.3f,gs_prims=%llu",
+                                      dL0, dL3, (unsigned long long)pStats.GSPrimitives);
+                        r.note = nb;
+                        if (pStats.GSPrimitives < 4) {
+                            r.max_delta = 1.0f; r.reason = "gs_pipe_stats_mismatch";
+                        } else if (r.max_delta > r.limit) {
+                            r.reason = "rt_array_layer_mismatch";
+                            maybeDump12(r, s3, panprobe::BuildSolidRefRgba(64, 64, panprobe::kLayerColors[3]), 64, 64);
+                        }
+                    }
+                }
+                if (rbQ) rbQ->Release(); if (rbS3) rbS3->Release(); if (rbS0) rbS0->Release();
+                if (qHeap) qHeap->Release(); if (hRtv) hRtv->Release(); if (arrTex) arrTex->Release();
+                if (pso) pso->Release(); if (rs) rs->Release();
+            }
+            r.ms = (int)(SimNowMs() - t0);
+            recordRow(r, false);
+        }
+
+        // 10e. large_draw (High-Vertex >= 65536 32-bit Index Buffer + Multi-Draw Loop)
+        {
+            double t0 = SimNowMs();
+            ResultRow r = makeSimRow("sim_phase10_panprobe_large_draw", "PP_LARGE_DRAW", "Index32_MultiDraw", 64, 64, "vkd3d", 0.03f);
+            if (progress) progress->BeginCase(r.case_name, -1, "index32_loop");
+            if (!compileFn) {
+                r.skipped = true; r.reason = "d3dcompiler_unavailable";
+            } else {
+                const bool isHeavy = (opt.heavy || opt.dx12_heavy);
+                const int gridN = isHeavy ? 180 : 108;
+                const int drawLoops = isHeavy ? 8 : 4;
+                struct LVert12 { float x, y; };
+                std::vector<LVert12> verts((size_t)(gridN + 1) * (size_t)(gridN + 1));
+                for (int y = 0; y <= gridN; y++) {
+                    float ny = 1.0f - 2.0f * ((float)y / (float)gridN);
+                    for (int x = 0; x <= gridN; x++) {
+                        float nx = -1.0f + 2.0f * ((float)x / (float)gridN);
+                        verts[(size_t)y * (size_t)(gridN + 1) + (size_t)x] = { nx, ny };
+                    }
+                }
+                std::vector<uint32_t> indices;
+                indices.reserve((size_t)gridN * (size_t)gridN * 6u);
+                for (int y = 0; y < gridN; y++) {
+                    for (int x = 0; x < gridN; x++) {
+                        uint32_t i00 = (uint32_t)(y * (gridN + 1) + x);
+                        uint32_t i10 = i00 + 1u;
+                        uint32_t i01 = i00 + (uint32_t)(gridN + 1);
+                        uint32_t i11 = i01 + 1u;
+                        indices.push_back(i00); indices.push_back(i10); indices.push_back(i11);
+                        indices.push_back(i00); indices.push_back(i11); indices.push_back(i01);
+                    }
+                }
+                static const char* kLd12Hlsl = R"(
+cbuffer CB0 : register(b0) { float4 uColor; };
+struct VSIn { float2 pos : POSITION; };
+float4 VSMain(VSIn i) : SV_POSITION { return float4(i.pos, 0.5f, 1.0f); }
+float4 PSMain() : SV_TARGET { return uColor; }
+)";
+                ID3DBlob* vsB = nullptr; ID3DBlob* psB = nullptr;
+                ID3D12RootSignature* rs = nullptr;
+                ID3D12PipelineState* pso = nullptr;
+                if (comp12(kLd12Hlsl, "VSMain", "vs_5_0", &vsB) && comp12(kLd12Hlsl, "PSMain", "ps_5_0", &psB)) {
+                    D3D12_ROOT_PARAMETER rp{};
+                    rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+                    rp.Constants = { 0, 0, 4 };
+                    rp.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+                    D3D12_ROOT_SIGNATURE_DESC rsd{ 1, &rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT };
+                    ID3DBlob* rsB = nullptr;
+                    if (SUCCEEDED(serializeRsFn(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rsB, nullptr)) && rsB) {
+                        dev->CreateRootSignature(0, rsB->GetBufferPointer(), rsB->GetBufferSize(), __uuidof(ID3D12RootSignature), (void**)&rs);
+                        rsB->Release();
+                    }
+                    if (rs) {
+                        D3D12_INPUT_ELEMENT_DESC elem{ "POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 };
+                        D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+                        pd.pRootSignature = rs;
+                        pd.VS = { vsB->GetBufferPointer(), vsB->GetBufferSize() };
+                        pd.PS = { psB->GetBufferPointer(), psB->GetBufferSize() };
+                        pd.InputLayout = { &elem, 1 };
+                        pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+                        pd.SampleMask = UINT_MAX;
+                        pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+                        pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+                        pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+                        pd.NumRenderTargets = 1;
+                        pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+                        pd.SampleDesc.Count = 1;
+                        dev->CreateGraphicsPipelineState(&pd, __uuidof(ID3D12PipelineState), (void**)&pso);
+                    }
+                }
+                if (vsB) vsB->Release(); if (psB) psB->Release();
+
+                ID3D12Resource* vb = ctx.CreateUploadBuffer(verts.data(), verts.size() * sizeof(LVert12));
+                ID3D12Resource* ib = ctx.CreateUploadBuffer(indices.data(), indices.size() * sizeof(uint32_t));
+                D3D12_HEAP_PROPERTIES defH = SimHeap(D3D12_HEAP_TYPE_DEFAULT);
+                D3D12_RESOURCE_DESC rtD = SimTex2D(64, 64, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+                ID3D12Resource* rt = nullptr;
+                dev->CreateCommittedResource(&defH, D3D12_HEAP_FLAG_NONE, &rtD, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, __uuidof(ID3D12Resource), (void**)&rt);
+                D3D12_DESCRIPTOR_HEAP_DESC hdRtv{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+                ID3D12DescriptorHeap* hRtv = nullptr;
+                dev->CreateDescriptorHeap(&hdRtv, __uuidof(ID3D12DescriptorHeap), (void**)&hRtv);
+                D3D12_PLACED_SUBRESOURCE_FOOTPRINT fpRt{}; UINT64 rbSz = 0;
+                if (rt) dev->GetCopyableFootprints(&rtD, 0, 1, 0, &fpRt, nullptr, nullptr, &rbSz);
+                ID3D12Resource* rbRt = rt ? ctx.CreateReadbackBuffer(std::max<UINT64>(rbSz, 256)) : nullptr;
+
+                if (!rs || !pso || !vb || !ib || !rt || !hRtv || !rbRt) {
+                    r.reason = "large_draw_setup_failed"; r.max_delta = 1.0f;
+                } else {
+                    D3D12_CPU_DESCRIPTOR_HANDLE rtvH = hRtv->GetCPUDescriptorHandleForHeapStart();
+                    dev->CreateRenderTargetView(rt, nullptr, rtvH);
+                    ctx.BeginDirect();
+                    const float clr[4] = { 0, 0, 0, 1 };
+                    ctx.directCl->ClearRenderTargetView(rtvH, clr, 0, nullptr);
+                    D3D12_VIEWPORT vp{ 0, 0, 64, 64, 0, 1 }; D3D12_RECT sc{ 0, 0, 64, 64 };
+                    ctx.directCl->RSSetViewports(1, &vp); ctx.directCl->RSSetScissorRects(1, &sc);
+                    ctx.directCl->OMSetRenderTargets(1, &rtvH, FALSE, nullptr);
+                    ctx.directCl->SetGraphicsRootSignature(rs);
+                    ctx.directCl->SetPipelineState(pso);
+                    ctx.directCl->SetGraphicsRoot32BitConstants(0, 4, panprobe::kLargeDrawColor, 0);
+                    D3D12_VERTEX_BUFFER_VIEW vbv{ vb->GetGPUVirtualAddress(), (UINT)(verts.size() * sizeof(LVert12)), (UINT)sizeof(LVert12) };
+                    D3D12_INDEX_BUFFER_VIEW ibv{ ib->GetGPUVirtualAddress(), (UINT)(indices.size() * sizeof(uint32_t)), DXGI_FORMAT_R32_UINT };
+                    ctx.directCl->IASetVertexBuffers(0, 1, &vbv);
+                    ctx.directCl->IASetIndexBuffer(&ibv);
+                    ctx.directCl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    for (int d = 0; d < drawLoops; d++) {
+                        if (progress) {
+                            char sb[32]; std::snprintf(sb, sizeof(sb), "draw %d/%d", d + 1, drawLoops);
+                            progress->Heartbeat(sb);
+                        }
+                        ctx.directCl->DrawIndexedInstanced((UINT)indices.size(), 1, 0, 0, 0);
+                        totalUploads++;
+                    }
+                    SimBarrier(ctx.directCl, rt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    D3D12_TEXTURE_COPY_LOCATION dL{}; dL.pResource = rbRt; dL.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; dL.PlacedFootprint = fpRt;
+                    D3D12_TEXTURE_COPY_LOCATION sL{ rt, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { 0 } };
+                    ctx.directCl->CopyTextureRegion(&dL, 0, 0, 0, &sL, nullptr);
+                    SimWaitResult wr = ctx.FlushDirect("phase10_large_draw");
+                    std::vector<float> fgpu;
+                    if (!wr.ok || !extractReadbackRgba(rbRt, fpRt, 64, 64, &fgpu)) {
+                        r.reason = !wr.ok ? wr.errReason : "readback_failed"; r.max_delta = 1.0f;
+                    } else {
+                        float dC = panprobe::SampleDeltaRgb(fgpu, 64, 64, 32, 32, panprobe::kLargeDrawColor);
+                        float dA = panprobe::SampleDeltaRgb(fgpu, 64, 64, 8, 8, panprobe::kLargeDrawColor);
+                        float dB = panprobe::SampleDeltaRgb(fgpu, 64, 64, 56, 56, panprobe::kLargeDrawColor);
+                        r.raw_min = std::min(dC, std::min(dA, dB));
+                        r.raw_max = std::max(dC, std::max(dA, dB));
+                        r.max_delta = r.raw_max;
+                        if (r.max_delta > r.limit) {
+                            r.reason = "large_draw_mismatch";
+                            maybeDump12(r, fgpu, panprobe::BuildSolidRefRgba(64, 64, panprobe::kLargeDrawColor), 64, 64);
+                        }
+                    }
+                    char nb[96];
+                    std::snprintf(nb, sizeof(nb), "draws=%d,idx=%u,ms=%d", drawLoops, (unsigned)indices.size(), (int)(SimNowMs() - t0));
+                    r.note = nb;
+                }
+                if (rbRt) rbRt->Release(); if (hRtv) hRtv->Release(); if (rt) rt->Release();
+                if (ib) ib->Release(); if (vb) vb->Release();
+                if (pso) pso->Release(); if (rs) rs->Release();
+            }
+            r.ms = (int)(SimNowMs() - t0);
+            recordRow(r, false);
+        }
+
+        // 10f. tess_perf (Quad-Domain fractional_even Tessellation Low vs High, capability-gated)
+        {
+            double t0 = SimNowMs();
+            ResultRow r = makeSimRow("sim_phase10_panprobe_tess_perf", "PP_TESS_PERF", "QuadFracEven_LowHigh", 64, 64, "vkd3d", 0.03f);
+            if (progress) progress->BeginCase(r.case_name, -1, "quad_frac_even");
+            if (!compileFn) {
+                r.skipped = true; r.reason = "d3dcompiler_unavailable";
+            } else {
+                static const char* kQuadTess12Hlsl = R"(
+cbuffer CB0 : register(b0) { float tessFactor; float3 _pad; };
+struct VSOut { float3 pos : POSITION; };
+VSOut VSMain(uint vid : SV_VertexID) {
+    float2 p[4] = { float2(-1, 1), float2(1, 1), float2(-1, -1), float2(1, -1) };
+    VSOut o; o.pos = float3(p[vid & 3u], 0.5f); return o;
+}
+struct HSConst { float edges[4] : SV_TessFactor; float inside[2] : SV_InsideTessFactor; };
+HSConst HSConstFn() {
+    HSConst c;
+    c.edges[0] = tessFactor; c.edges[1] = tessFactor; c.edges[2] = tessFactor; c.edges[3] = tessFactor;
+    c.inside[0] = tessFactor; c.inside[1] = tessFactor;
+    return c;
+}
+[domain("quad")]
+[partitioning("fractional_even")]
+[outputtopology("triangle_cw")]
+[outputcontrolpoints(4)]
+[patchconstantfunc("HSConstFn")]
+VSOut HSMain(InputPatch<VSOut, 4> patch, uint pid : SV_OutputControlPointID) {
+    return patch[pid];
+}
+struct DSOut { float4 pos : SV_POSITION; };
+[domain("quad")]
+DSOut DSMain(HSConst c, float2 uv : SV_DomainLocation, const OutputPatch<VSOut, 4> p) {
+    float3 top = lerp(p[0].pos, p[1].pos, uv.x);
+    float3 bot = lerp(p[2].pos, p[3].pos, uv.x);
+    DSOut o; o.pos = float4(lerp(top, bot, uv.y), 1.0f); return o;
+}
+float4 PSMain(DSOut i) : SV_TARGET { return float4(0.30f, 0.62f, 0.92f, 1.0f); }
+)";
+                ID3DBlob* vsB = nullptr; ID3DBlob* hsB = nullptr; ID3DBlob* dsB = nullptr; ID3DBlob* psB = nullptr;
+                ID3D12RootSignature* rs = nullptr;
+                ID3D12PipelineState* pso = nullptr;
+                if (comp12(kQuadTess12Hlsl, "VSMain", "vs_5_0", &vsB) &&
+                    comp12(kQuadTess12Hlsl, "HSMain", "hs_5_0", &hsB) &&
+                    comp12(kQuadTess12Hlsl, "DSMain", "ds_5_0", &dsB) &&
+                    comp12(kQuadTess12Hlsl, "PSMain", "ps_5_0", &psB)) {
+                    D3D12_ROOT_PARAMETER rp{};
+                    rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+                    rp.Constants = { 0, 0, 4 };
+                    rp.ShaderVisibility = D3D12_SHADER_VISIBILITY_HULL;
+                    D3D12_ROOT_SIGNATURE_DESC rsd{ 1, &rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+                    ID3DBlob* rsB = nullptr;
+                    if (SUCCEEDED(serializeRsFn(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rsB, nullptr)) && rsB) {
+                        dev->CreateRootSignature(0, rsB->GetBufferPointer(), rsB->GetBufferSize(), __uuidof(ID3D12RootSignature), (void**)&rs);
+                        rsB->Release();
+                    }
+                    if (rs) {
+                        D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+                        pd.pRootSignature = rs;
+                        pd.VS = { vsB->GetBufferPointer(), vsB->GetBufferSize() };
+                        pd.HS = { hsB->GetBufferPointer(), hsB->GetBufferSize() };
+                        pd.DS = { dsB->GetBufferPointer(), dsB->GetBufferSize() };
+                        pd.PS = { psB->GetBufferPointer(), psB->GetBufferSize() };
+                        pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+                        pd.SampleMask = UINT_MAX;
+                        pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+                        pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+                        pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH;
+                        pd.NumRenderTargets = 1;
+                        pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+                        pd.SampleDesc.Count = 1;
+                        dev->CreateGraphicsPipelineState(&pd, __uuidof(ID3D12PipelineState), (void**)&pso);
+                    }
+                }
+                if (vsB) vsB->Release(); if (hsB) hsB->Release(); if (dsB) dsB->Release(); if (psB) psB->Release();
+
+                if (!rs || !pso) {
+                    r.skipped = true; r.reason = "quad_tessellation_unsupported";
+                } else {
+                    D3D12_HEAP_PROPERTIES defH = SimHeap(D3D12_HEAP_TYPE_DEFAULT);
+                    D3D12_RESOURCE_DESC rtD = SimTex2D(64, 64, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+                    ID3D12Resource* rt = nullptr;
+                    dev->CreateCommittedResource(&defH, D3D12_HEAP_FLAG_NONE, &rtD, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, __uuidof(ID3D12Resource), (void**)&rt);
+                    D3D12_DESCRIPTOR_HEAP_DESC hdRtv{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+                    ID3D12DescriptorHeap* hRtv = nullptr;
+                    dev->CreateDescriptorHeap(&hdRtv, __uuidof(ID3D12DescriptorHeap), (void**)&hRtv);
+                    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fpRt{}; UINT64 rbSz = 0;
+                    if (rt) dev->GetCopyableFootprints(&rtD, 0, 1, 0, &fpRt, nullptr, nullptr, &rbSz);
+                    ID3D12Resource* rbRt = rt ? ctx.CreateReadbackBuffer(std::max<UINT64>(rbSz, 256)) : nullptr;
+
+                    if (!rt || !hRtv || !rbRt) {
+                        r.reason = "tess_perf_setup_failed"; r.max_delta = 1.0f;
+                    } else {
+                        D3D12_CPU_DESCRIPTOR_HANDLE rtvH = hRtv->GetCPUDescriptorHandleForHeapStart();
+                        dev->CreateRenderTargetView(rt, nullptr, rtvH);
+                        auto runTess12 = [&](float factor, int draws, std::vector<float>* out, double* elapsedMs, const char* tag) -> bool {
+                            double ts = SimNowMs();
+                            ctx.BeginDirect();
+                            const float clr[4] = { 0, 0, 0, 1 };
+                            ctx.directCl->ClearRenderTargetView(rtvH, clr, 0, nullptr);
+                            D3D12_VIEWPORT vp{ 0, 0, 64, 64, 0, 1 }; D3D12_RECT sc{ 0, 0, 64, 64 };
+                            ctx.directCl->RSSetViewports(1, &vp); ctx.directCl->RSSetScissorRects(1, &sc);
+                            ctx.directCl->OMSetRenderTargets(1, &rtvH, FALSE, nullptr);
+                            ctx.directCl->SetGraphicsRootSignature(rs);
+                            ctx.directCl->SetPipelineState(pso);
+                            const float fConst[4] = { factor, 0, 0, 0 };
+                            ctx.directCl->SetGraphicsRoot32BitConstants(0, 4, fConst, 0);
+                            ctx.directCl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_4_CONTROL_POINT_PATCHLIST);
+                            for (int d = 0; d < draws; d++) {
+                                ctx.directCl->DrawInstanced(4, 1, 0, 0);
+                                totalUploads++;
+                            }
+                            SimBarrier(ctx.directCl, rt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                            D3D12_TEXTURE_COPY_LOCATION dL{}; dL.pResource = rbRt; dL.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; dL.PlacedFootprint = fpRt;
+                            D3D12_TEXTURE_COPY_LOCATION sL{ rt, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { 0 } };
+                            ctx.directCl->CopyTextureRegion(&dL, 0, 0, 0, &sL, nullptr);
+                            SimBarrier(ctx.directCl, rt, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                            bool ok = ctx.FlushDirect(tag).ok && extractReadbackRgba(rbRt, fpRt, 64, 64, out);
+                            *elapsedMs = SimNowMs() - ts;
+                            return ok;
+                        };
+                        std::vector<float> fLow, fHigh;
+                        double lowMs = 0.0, highMs = 0.0;
+                        float highFactor = (opt.heavy || opt.dx12_heavy) ? 32.0f : 16.0f;
+                        if (progress) progress->Heartbeat("tess_low");
+                        bool okA = runTess12(2.0f, 4, &fLow, &lowMs, "phase10_tess_lo");
+                        if (progress) progress->Heartbeat("tess_high");
+                        bool okB = runTess12(highFactor, 4, &fHigh, &highMs, "phase10_tess_hi");
+                        if (!okA || !okB) {
+                            r.reason = "readback_failed"; r.max_delta = 1.0f;
+                        } else {
+                            float dL = panprobe::SampleDeltaRgb(fLow, 64, 64, 32, 32, panprobe::kTessQuadColor);
+                            float dH = panprobe::SampleDeltaRgb(fHigh, 64, 64, 32, 32, panprobe::kTessQuadColor);
+                            r.raw_min = std::min(dL, dH);
+                            r.raw_max = std::max(dL, dH);
+                            r.max_delta = r.raw_max;
+                            char nb[96];
+                            std::snprintf(nb, sizeof(nb), "low_ms=%.2f,high_ms=%.2f,f=%.0f", lowMs, highMs, highFactor);
+                            r.note = nb;
+                            if (r.max_delta > r.limit) {
+                                r.reason = "tess_quad_mismatch";
+                                maybeDump12(r, fHigh, panprobe::BuildSolidRefRgba(64, 64, panprobe::kTessQuadColor), 64, 64);
+                            }
+                        }
+                    }
+                    if (rbRt) rbRt->Release(); if (hRtv) hRtv->Release(); if (rt) rt->Release();
+                }
+                if (pso) pso->Release(); if (rs) rs->Release();
+            }
+            r.ms = (int)(SimNowMs() - t0);
+            recordRow(r, false);
+        }
+
+        // 10g. bc_perf (Cold Mipmapped BC Upload vs Warm Sampling Burst + CaseThreshold Check)
+        {
+            double t0 = SimNowMs();
+            ResultRow r = makeSimRow("sim_phase10_panprobe_bc_perf", "PP_BC_PERF", "MipChain_ColdWarmBC", 64, 64, "vkd3d", 0.04f);
+            r.mips = 7;
+            if (progress) progress->BeginCase(r.case_name, -1, "mipchain");
+            if (!compileFn) {
+                r.skipped = true; r.reason = "d3dcompiler_unavailable";
+            } else {
+                static const char* kBcPerf12Hlsl = R"(
+cbuffer CB0 : register(b0) { float mipLod; float3 _pad; };
+Texture2D<float4> tex : register(t0);
+SamplerState samp : register(s0);
+struct VSOut { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+VSOut VSMain(uint vid : SV_VertexID) {
+    VSOut o;
+    float2 uv = float2((vid << 1) & 2, vid & 2);
+    o.pos = float4(uv * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f), 0.5f, 1.0f);
+    o.uv = uv;
+    return o;
+}
+float4 PSMain(VSOut i) : SV_TARGET { return tex.SampleLevel(samp, i.uv, mipLod); }
+)";
+                ID3DBlob* vsB = nullptr; ID3DBlob* psB = nullptr;
+                ID3D12RootSignature* rs = nullptr;
+                ID3D12PipelineState* pso = nullptr;
+                if (comp12(kBcPerf12Hlsl, "VSMain", "vs_5_0", &vsB) && comp12(kBcPerf12Hlsl, "PSMain", "ps_5_0", &psB)) {
+                    D3D12_DESCRIPTOR_RANGE rngSrv{ D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0 };
+                    D3D12_ROOT_PARAMETER rps[2]{};
+                    rps[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+                    rps[0].Constants = { 0, 0, 4 };
+                    rps[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+                    rps[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                    rps[1].DescriptorTable = { 1, &rngSrv };
+                    rps[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+                    D3D12_STATIC_SAMPLER_DESC samp{};
+                    samp.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+                    samp.AddressU = samp.AddressV = samp.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+                    samp.MaxLOD = D3D12_FLOAT32_MAX;
+                    samp.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+                    D3D12_ROOT_SIGNATURE_DESC rsd{ 2, rps, 1, &samp, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+                    ID3DBlob* rsB = nullptr;
+                    if (SUCCEEDED(serializeRsFn(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rsB, nullptr)) && rsB) {
+                        dev->CreateRootSignature(0, rsB->GetBufferPointer(), rsB->GetBufferSize(), __uuidof(ID3D12RootSignature), (void**)&rs);
+                        rsB->Release();
+                    }
+                    if (rs) {
+                        D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+                        pd.pRootSignature = rs;
+                        pd.VS = { vsB->GetBufferPointer(), vsB->GetBufferSize() };
+                        pd.PS = { psB->GetBufferPointer(), psB->GetBufferSize() };
+                        pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+                        pd.SampleMask = UINT_MAX;
+                        pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+                        pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+                        pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+                        pd.NumRenderTargets = 1;
+                        pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+                        pd.SampleDesc.Count = 1;
+                        dev->CreateGraphicsPipelineState(&pd, __uuidof(ID3D12PipelineState), (void**)&pso);
+                    }
+                }
+                if (vsB) vsB->Release(); if (psB) psB->Release();
+
+                auto chkSup12 = [&](DXGI_FORMAT fmt) -> bool {
+                    D3D12_FEATURE_DATA_FORMAT_SUPPORT fs{};
+                    fs.Format = fmt;
+                    return SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof(fs))) &&
+                           (fs.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D) &&
+                           (fs.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE);
+                };
+                struct Bc12Cand { Fmt fmt; DXGI_FORMAT dx; const char* name; };
+                const Bc12Cand kCands[3] = {
+                    { FMT_BC1, DXGI_FORMAT_BC1_UNORM, "BC1_UNORM" },
+                    { FMT_BC3, DXGI_FORMAT_BC3_UNORM, "BC3_UNORM" },
+                    { FMT_BC7, DXGI_FORMAT_BC7_UNORM, "BC7_UNORM" },
+                };
+                std::vector<Bc12Cand> active;
+                for (const auto& c : kCands) {
+                    if (FormatEnabled(opt, c.name) && chkSup12(c.dx)) active.push_back(c);
+                }
+                if (active.empty()) {
+                    for (const auto& c : kCands) {
+                        if (chkSup12(c.dx)) active.push_back(c);
+                    }
+                }
+
+                D3D12_HEAP_PROPERTIES defH = SimHeap(D3D12_HEAP_TYPE_DEFAULT);
+                D3D12_RESOURCE_DESC rtD = SimTex2D(64, 64, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+                ID3D12Resource* rt = nullptr;
+                dev->CreateCommittedResource(&defH, D3D12_HEAP_FLAG_NONE, &rtD, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, __uuidof(ID3D12Resource), (void**)&rt);
+                D3D12_DESCRIPTOR_HEAP_DESC hdSrv{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+                D3D12_DESCRIPTOR_HEAP_DESC hdRtv{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+                ID3D12DescriptorHeap* hSrv = nullptr; ID3D12DescriptorHeap* hRtv = nullptr;
+                dev->CreateDescriptorHeap(&hdSrv, __uuidof(ID3D12DescriptorHeap), (void**)&hSrv);
+                dev->CreateDescriptorHeap(&hdRtv, __uuidof(ID3D12DescriptorHeap), (void**)&hRtv);
+                D3D12_PLACED_SUBRESOURCE_FOOTPRINT fpRt{}; UINT64 rbSz = 0;
+                if (rt) dev->GetCopyableFootprints(&rtD, 0, 1, 0, &fpRt, nullptr, nullptr, &rbSz);
+                ID3D12Resource* rbRt = rt ? ctx.CreateReadbackBuffer(std::max<UINT64>(rbSz, 256)) : nullptr;
+
+                if (!rs || !pso || !rt || !hSrv || !hRtv || !rbRt || active.empty()) {
+                    r.skipped = active.empty();
+                    r.reason = active.empty() ? "bc_perf_formats_unsupported" : "bc_perf_setup_failed";
+                    if (!r.skipped) r.max_delta = 1.0f;
+                } else {
+                    D3D12_CPU_DESCRIPTOR_HANDLE rtvH = hRtv->GetCPUDescriptorHandleForHeapStart();
+                    dev->CreateRenderTargetView(rt, nullptr, rtvH);
+
+                    const auto mipChain = BuildMipChainFromMip0RGBA(64, 64, 7);
+                    const int warmDraws = (opt.heavy || opt.dx12_heavy) ? 24 : 12;
+                    double coldMs = 0.0, warmMs = 0.0;
+                    float worstDelta = 0.0f;
+                    float worstLimit = CaseThreshold(FMT_BC1, 64, 64, false);
+                    bool dumped = false;
+
+                    for (size_t fi = 0; fi < active.size(); fi++) {
+                        const auto& c = active[fi];
+                        if (progress) progress->Heartbeat(c.name);
+                        const int bpb = FmtBlockBytes(c.fmt);
+                        std::vector<std::vector<uint8_t>> encodedMips(mipChain.size());
+                        for (size_t m = 0; m < mipChain.size(); m++) {
+                            encodedMips[m] = panprobe::EncodePanProbeBcLevel(c.fmt, mipChain[m]);
+                        }
+
+                        double tCold = SimNowMs();
+                        D3D12_RESOURCE_DESC td = SimTex2D(64, 64, c.dx, D3D12_RESOURCE_FLAG_NONE, 7);
+                        ID3D12Resource* bcTex = nullptr;
+                        dev->CreateCommittedResource(&defH, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COMMON, nullptr, __uuidof(ID3D12Resource), (void**)&bcTex);
+                        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fps[7]{};
+                        UINT numRows[7]{};
+                        UINT64 rowSz[7]{};
+                        UINT64 upTotal = 0;
+                        if (bcTex) dev->GetCopyableFootprints(&td, 0, 7, 0, fps, numRows, rowSz, &upTotal);
+
+                        std::vector<uint8_t> upBytes(std::max<size_t>((size_t)upTotal, 256), 0);
+                        for (size_t m = 0; m < 7; m++) {
+                            int bx = std::max(1, (mipChain[m].w + 3) / 4);
+                            int by = std::max(1, (mipChain[m].h + 3) / 4);
+                            size_t srcRowBytes = (size_t)bx * (size_t)bpb;
+                            for (int row = 0; row < by; row++) {
+                                std::memcpy(upBytes.data() + fps[m].Offset + (size_t)row * fps[m].Footprint.RowPitch,
+                                            encodedMips[m].data() + (size_t)row * srcRowBytes,
+                                            srcRowBytes);
+                            }
+                        }
+                        ID3D12Resource* upBuf = bcTex ? ctx.CreateUploadBuffer(upBytes.data(), std::max<UINT64>(upTotal, 256)) : nullptr;
+                        if (!bcTex || !upBuf) {
+                            worstDelta = 1.0f; r.reason = "bc_perf_tex_failed";
+                            if (upBuf) upBuf->Release(); if (bcTex) bcTex->Release();
+                            break;
+                        }
+
+                        D3D12_SHADER_RESOURCE_VIEW_DESC srvD{};
+                        srvD.Format = c.dx; srvD.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                        srvD.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                        srvD.Texture2D.MipLevels = 7;
+                        dev->CreateShaderResourceView(bcTex, &srvD, hSrv->GetCPUDescriptorHandleForHeapStart());
+
+                        // Upload + draw mip 0 (Cold)
+                        ctx.BeginDirect();
+                        SimBarrier(ctx.directCl, bcTex, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+                        for (UINT m = 0; m < 7; m++) {
+                            D3D12_TEXTURE_COPY_LOCATION dst{ bcTex, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { m } };
+                            D3D12_TEXTURE_COPY_LOCATION src{}; src.pResource = upBuf; src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; src.PlacedFootprint = fps[m];
+                            ctx.directCl->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+                            totalUploads++;
+                        }
+                        SimBarrier(ctx.directCl, bcTex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                        D3D12_VIEWPORT vp{ 0, 0, 64, 64, 0, 1 }; D3D12_RECT sc{ 0, 0, 64, 64 };
+                        ctx.directCl->RSSetViewports(1, &vp); ctx.directCl->RSSetScissorRects(1, &sc);
+                        ctx.directCl->OMSetRenderTargets(1, &rtvH, FALSE, nullptr);
+                        ctx.directCl->SetDescriptorHeaps(1, &hSrv);
+                        ctx.directCl->SetGraphicsRootSignature(rs);
+                        ctx.directCl->SetPipelineState(pso);
+                        const float lod0[4] = { 0.0f, 0, 0, 0 };
+                        ctx.directCl->SetGraphicsRoot32BitConstants(0, 4, lod0, 0);
+                        ctx.directCl->SetGraphicsRootDescriptorTable(1, hSrv->GetGPUDescriptorHandleForHeapStart());
+                        ctx.directCl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                        ctx.directCl->DrawInstanced(3, 1, 0, 0);
+                        SimBarrier(ctx.directCl, rt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        D3D12_TEXTURE_COPY_LOCATION dR0{}; dR0.pResource = rbRt; dR0.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; dR0.PlacedFootprint = fpRt;
+                        D3D12_TEXTURE_COPY_LOCATION sR0{ rt, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { 0 } };
+                        ctx.directCl->CopyTextureRegion(&dR0, 0, 0, 0, &sR0, nullptr);
+                        SimBarrier(ctx.directCl, rt, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                        std::vector<float> fMip0, fMipLast;
+                        bool coldOk = ctx.FlushDirect("phase10_bc_cold").ok && extractReadbackRgba(rbRt, fpRt, 64, 64, &fMip0);
+                        coldMs += (SimNowMs() - tCold);
+
+                        // Warm sampling burst at mip 6
+                        double tWarm = SimNowMs();
+                        ctx.BeginDirect();
+                        ctx.directCl->RSSetViewports(1, &vp); ctx.directCl->RSSetScissorRects(1, &sc);
+                        ctx.directCl->OMSetRenderTargets(1, &rtvH, FALSE, nullptr);
+                        ctx.directCl->SetDescriptorHeaps(1, &hSrv);
+                        ctx.directCl->SetGraphicsRootSignature(rs);
+                        ctx.directCl->SetPipelineState(pso);
+                        const float lod6[4] = { 6.0f, 0, 0, 0 };
+                        ctx.directCl->SetGraphicsRoot32BitConstants(0, 4, lod6, 0);
+                        ctx.directCl->SetGraphicsRootDescriptorTable(1, hSrv->GetGPUDescriptorHandleForHeapStart());
+                        ctx.directCl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                        for (int rep = 0; rep < warmDraws; rep++) ctx.directCl->DrawInstanced(3, 1, 0, 0);
+                        SimBarrier(ctx.directCl, rt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        ctx.directCl->CopyTextureRegion(&dR0, 0, 0, 0, &sR0, nullptr);
+                        SimBarrier(ctx.directCl, rt, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                        bool warmOk = ctx.FlushDirect("phase10_bc_warm").ok && extractReadbackRgba(rbRt, fpRt, 64, 64, &fMipLast);
+                        warmMs += (SimNowMs() - tWarm);
+
+                        upBuf->Release();
+                        bcTex->Release();
+
+                        if (!coldOk || !warmOk) {
+                            worstDelta = 1.0f; r.reason = "readback_failed"; break;
+                        }
+
+                        RefImage ref0;
+                        int bx0 = std::max(1, (64 + 3) / 4);
+                        DecodeReference(c.fmt, encodedMips[0].data(), encodedMips[0].size(),
+                                        64, 64, bx0 * bpb, &ref0);
+                        unsigned chans = (c.fmt == FMT_BC1) ? ChannelsRGB() : ChannelsRGBA();
+                        Delta d0 = ComputeDelta(fMip0.data(), 64, 64, 256, ref0, chans, SNORM_NONE);
+                        float m0Delta = std::max(d0.max_v[0], std::max(d0.max_v[1], d0.max_v[2]));
+                        if (chans & 8u) m0Delta = std::max(m0Delta, d0.max_v[3]);
+                        float m0Lim = CaseThreshold(c.fmt, 64, 64, false);
+
+                        RefImage refLast;
+                        DecodeReference(c.fmt, encodedMips.back().data(), encodedMips.back().size(),
+                                        1, 1, bpb, &refLast);
+                        float mLastDelta = panprobe::SampleDeltaRgb(fMipLast, 64, 64, 32, 32, refLast.rgba.data());
+                        float mLastLim = OddEdgeRingThreshold(c.fmt, 1, 1, false);
+
+                        float caseDelta = (mLastDelta > mLastLim) ? std::max(m0Delta, mLastDelta) : m0Delta;
+                        float caseLim = (mLastDelta > mLastLim) ? mLastLim : m0Lim;
+                        if (caseDelta > worstDelta) {
+                            worstDelta = caseDelta;
+                            worstLimit = caseLim;
+                        }
+                        if (m0Delta > m0Lim && !dumped) {
+                            dumped = true;
+                            maybeDump12(r, fMip0, ref0.rgba, 64, 64);
+                        }
+                    }
+
+                    r.limit = worstLimit;
+                    r.raw_min = 0.0f;
+                    r.raw_max = worstDelta;
+                    r.max_delta = worstDelta;
+                    if (r.max_delta > r.limit && r.reason.empty()) r.reason = "bc_perf_mip_mismatch";
+                    char nb[128];
+                    std::snprintf(nb, sizeof(nb), "cold_ms=%.2f,warm_ms=%.2f,fmts=%u",
+                                  coldMs, warmMs, (unsigned)active.size());
+                    if (!r.note.empty()) r.note += ",";
+                    r.note += nb;
+                }
+                if (hRtv) hRtv->Release(); if (hSrv) hSrv->Release();
+                if (rbRt) rbRt->Release(); if (rt) rt->Release();
+                if (pso) pso->Release(); if (rs) rs->Release();
             }
             r.ms = (int)(SimNowMs() - t0);
             recordRow(r, false);

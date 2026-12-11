@@ -5,6 +5,7 @@
 #include <d3dcompiler.h>
 
 #include "bcn_dxvk_d3d9.hpp"
+#include "bcn_panprobe.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -194,7 +195,8 @@ int RunDx9DxvkSimulationPhases(IDirect3D9* d3d,
                                const Dx9DxvkProbe& probe,
                                const SimPhaseRecordFn& recordRow,
                                bool runPhases1To5,
-                               ShaderDiagLog* diagOut) {
+                               ShaderDiagLog* diagOut,
+                               VerifyProgressTracker* progress) {
     if (!d3d || !dev) return 0;
     int totalUploads = 0;
     PFN_D3DCompileD9 comp = LoadD3DCompileD9();
@@ -718,6 +720,792 @@ PSOut PSMain(VSOut i) {
             dev->SetRenderTarget(0, prevRt);
             if (prevRt) prevRt->Release();
             rt->Release();
+            r.ms = (int)(NowMs9() - t0);
+            recordRow(r, false);
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // D9-6: PanProbe-Adapted D3D9 Suite (5 cases, excluded in --quick)
+    //       (Executed before D9-4 so PresentEx/vendor hacks cannot interfere)
+    // -----------------------------------------------------------------
+    if (IsPanProbePhaseEnabled(opt, API_DX9)) {
+        auto float4ToD3dColor = [](const float c[4]) -> DWORD {
+            int cr = std::max(0, std::min(255, (int)(c[0] * 255.0f + 0.5f)));
+            int cg = std::max(0, std::min(255, (int)(c[1] * 255.0f + 0.5f)));
+            int cb = std::max(0, std::min(255, (int)(c[2] * 255.0f + 0.5f)));
+            int ca = std::max(0, std::min(255, (int)(c[3] * 255.0f + 0.5f)));
+            return D3DCOLOR_ARGB(ca, cr, cg, cb);
+        };
+        auto maybeDump9 = [&](ResultRow& r, const std::vector<float>& gpu, const std::vector<float>& ref, int dw, int dh) {
+            if (!opt.dump_png || gpu.empty() || ref.empty()) return;
+            CreateDirectoryA("BCnBench_Dumps", nullptr);
+            std::string prefix = panprobe::MaybeWritePanProbeFailPng("dx9", VariantArchTag(), r.case_name, gpu, ref, dw, dh);
+            if (!prefix.empty()) {
+                if (!r.note.empty()) r.note += ",";
+                r.note += "dump=" + prefix;
+            }
+        };
+
+        // 6a. draw_params (BaseVertexIndex positive/negative, StartIndex, StreamSourceFreq instancing)
+        {
+            double t0 = NowMs9();
+            ResultRow r = makeRow("sim_d9_panprobe_draw_params", "PP_DRAW_PARAMS", "BaseVertex_StartIdx_Inst", 64, 64, "dxvk", 0.03f);
+            if (progress) progress->BeginCase(r.case_name, -1, "quadrants");
+
+            IDirect3DSurface9* prevRt = nullptr;
+            IDirect3DSurface9* prevDs = nullptr;
+            dev->GetRenderTarget(0, &prevRt);
+            dev->GetDepthStencilSurface(&prevDs);
+            IDirect3DSurface9* rt = nullptr;
+            if (FAILED(dev->CreateRenderTarget(64, 64, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE, &rt, nullptr)) || !rt) {
+                if (prevRt) prevRt->Release();
+                if (prevDs) prevDs->Release();
+                r.reason = "create_rt_failed"; r.max_delta = 1.0f;
+            } else {
+                dev->SetRenderTarget(0, rt);
+                dev->SetDepthStencilSurface(nullptr);
+                D3DVIEWPORT9 vp{ 0, 0, 64, 64, 0.0f, 1.0f };
+                dev->SetViewport(&vp);
+                dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+                dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+                dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+                dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+                dev->Clear(0, nullptr, D3DCLEAR_TARGET, D3DCOLOR_ARGB(255, 0, 0, 0), 1.0f, 0);
+
+                bool canInst = (probe.hasSm3 && probe.maxStreams >= 2 && comp != nullptr);
+                bool drawn = false;
+                if (canInst) {
+                    static const char* kDp9Hlsl = R"(
+float4 dpCtrl : register(c0);
+struct VSIn {
+    float2 pos : POSITION0;
+    float4 col : COLOR0;
+    float4 instCol : COLOR1;
+};
+struct VSOut {
+    float4 pos : POSITION0;
+    float4 col : COLOR0;
+};
+VSOut VSMain(VSIn i) {
+    VSOut o;
+    o.pos = float4(i.pos, 0.5f, 1.0f);
+    o.col = (dpCtrl.x > 0.5f) ? i.instCol : i.col;
+    return o;
+}
+float4 PSMain(VSOut i) : COLOR0 { return i.col; }
+)";
+                    IDirect3DVertexShader9* vs = nullptr;
+                    IDirect3DPixelShader9* ps = nullptr;
+                    std::string serr;
+                    if (CompileD3D9Shader(comp, dev, kDp9Hlsl, "VSMain", "vs_3_0", &vs, nullptr, &serr) &&
+                        CompileD3D9Shader(comp, dev, kDp9Hlsl, "PSMain", "ps_3_0", nullptr, &ps, &serr) && vs && ps) {
+                        struct PVert9 { float x, y; float c[4]; };
+                        auto pushQuadNdc = [](std::vector<PVert9>& v, float x0, float y0, float x1, float y1, const float c[4]) {
+                            v.push_back({ x0, y1, { c[0], c[1], c[2], c[3] } });
+                            v.push_back({ x1, y1, { c[0], c[1], c[2], c[3] } });
+                            v.push_back({ x1, y0, { c[0], c[1], c[2], c[3] } });
+                            v.push_back({ x0, y0, { c[0], c[1], c[2], c[3] } });
+                        };
+                        std::vector<PVert9> verts;
+                        pushQuadNdc(verts, -1.0f,  0.0f, 0.0f,  1.0f, panprobe::kDrawQ0);
+                        pushQuadNdc(verts,  0.0f, -1.0f, 1.0f,  0.0f, panprobe::kDrawQ3);
+                        pushQuadNdc(verts,  0.0f, -1.0f, 1.0f,  0.0f, panprobe::kDrawSentinelMagenta);
+                        pushQuadNdc(verts,  0.0f,  0.0f, 1.0f,  1.0f, panprobe::kDrawQ1);
+                        pushQuadNdc(verts, -1.0f, -1.0f, 0.0f,  0.0f, panprobe::kStripClear);
+
+                        struct PInst9 { float c[4]; };
+                        PInst9 insts[4] = {
+                            { { panprobe::kDrawSentinelMagenta[0], panprobe::kDrawSentinelMagenta[1], panprobe::kDrawSentinelMagenta[2], 1.0f } },
+                            { { panprobe::kDrawSentinelMagenta[0], panprobe::kDrawSentinelMagenta[1], panprobe::kDrawSentinelMagenta[2], 1.0f } },
+                            { { panprobe::kDrawQ2[0], panprobe::kDrawQ2[1], panprobe::kDrawQ2[2], panprobe::kDrawQ2[3] } },
+                            { { panprobe::kDrawSentinelMagenta[0], panprobe::kDrawSentinelMagenta[1], panprobe::kDrawSentinelMagenta[2], 1.0f } },
+                        };
+                        const uint16_t indices[24] = {
+                            0, 1, 2, 0, 2, 3,
+                            0, 1, 2, 0, 2, 3,
+                            0, 1, 2, 0, 2, 3,
+                            8, 9, 10, 8, 10, 11
+                        };
+                        IDirect3DVertexDeclaration9* decl = nullptr;
+                        D3DVERTEXELEMENT9 elems[] = {
+                            { 0, 0, D3DDECLTYPE_FLOAT2, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0 },
+                            { 0, 8, D3DDECLTYPE_FLOAT4, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_COLOR,    0 },
+                            { 1, 0, D3DDECLTYPE_FLOAT4, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_COLOR,    1 },
+                            D3DDECL_END()
+                        };
+                        IDirect3DVertexBuffer9* vb = nullptr;
+                        IDirect3DVertexBuffer9* vbInst = nullptr;
+                        IDirect3DIndexBuffer9* ib = nullptr;
+                        if (SUCCEEDED(dev->CreateVertexDeclaration(elems, &decl)) &&
+                            SUCCEEDED(dev->CreateVertexBuffer((UINT)(verts.size() * sizeof(PVert9)), 0, 0, D3DPOOL_MANAGED, &vb, nullptr)) &&
+                            SUCCEEDED(dev->CreateVertexBuffer(sizeof(insts), 0, 0, D3DPOOL_MANAGED, &vbInst, nullptr)) &&
+                            SUCCEEDED(dev->CreateIndexBuffer(sizeof(indices), 0, D3DFMT_INDEX16, D3DPOOL_MANAGED, &ib, nullptr))) {
+                            void* p = nullptr;
+                            if (SUCCEEDED(vb->Lock(0, (UINT)(verts.size() * sizeof(PVert9)), &p, 0))) {
+                                std::memcpy(p, verts.data(), verts.size() * sizeof(PVert9)); vb->Unlock(); totalUploads++;
+                            }
+                            if (SUCCEEDED(vbInst->Lock(0, sizeof(insts), &p, 0))) {
+                                std::memcpy(p, insts, sizeof(insts)); vbInst->Unlock(); totalUploads++;
+                            }
+                            if (SUCCEEDED(ib->Lock(0, sizeof(indices), &p, 0))) {
+                                std::memcpy(p, indices, sizeof(indices)); ib->Unlock(); totalUploads++;
+                            }
+
+                            dev->SetVertexDeclaration(decl);
+                            dev->SetVertexShader(vs);
+                            dev->SetPixelShader(ps);
+                            dev->SetIndices(ib);
+                            const float offCtrl[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                            const float onCtrl[4]  = { 1.0f, 0.0f, 0.0f, 0.0f };
+
+                            dev->BeginScene();
+                            dev->SetStreamSource(0, vb, 0, sizeof(PVert9));
+                            dev->SetStreamSourceFreq(0, 1);
+                            dev->SetStreamSource(1, vbInst, 0, sizeof(PInst9));
+                            dev->SetStreamSourceFreq(1, 1);
+                            dev->SetVertexShaderConstantF(0, offCtrl, 1);
+                            // Q0: base=0
+                            dev->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 4, 0, 2);
+                            // Q1: StartIndex=6, BaseVertex=+12
+                            dev->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 12, 0, 4, 6, 2);
+                            // Q3: StartIndex=18, BaseVertex=-4
+                            dev->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, -4, 8, 4, 18, 2);
+                            // Q2: StartIndex=12, BaseVertex=+16, StartInstance=2 via StreamSourceFreq + offset
+                            dev->SetVertexShaderConstantF(0, onCtrl, 1);
+                            dev->SetStreamSourceFreq(0, D3DSTREAMSOURCE_INDEXEDDATA | 1u);
+                            dev->SetStreamSource(1, vbInst, 2 * sizeof(PInst9), sizeof(PInst9));
+                            dev->SetStreamSourceFreq(1, D3DSTREAMSOURCE_INSTANCEDATA | 1u);
+                            dev->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 16, 0, 4, 12, 2);
+                            dev->EndScene();
+
+                            dev->SetStreamSourceFreq(0, 1);
+                            dev->SetStreamSourceFreq(1, 1);
+                            dev->SetStreamSource(1, nullptr, 0, 0);
+                            dev->SetIndices(nullptr);
+                            dev->SetVertexShader(nullptr);
+                            dev->SetPixelShader(nullptr);
+                            drawn = true;
+                        }
+                        if (ib) ib->Release();
+                        if (vbInst) vbInst->Release();
+                        if (vb) vb->Release();
+                        if (decl) decl->Release();
+                    } else if (diagOut && !serr.empty()) {
+                        diagOut->Record("dx9", "d9_6_dp", "vs_3_0/ps_3_0", (uint32_t)E_FAIL, "d9_6", serr);
+                    }
+                    if (ps) ps->Release();
+                    if (vs) vs->Release();
+                }
+
+                if (!drawn) {
+                    // Fallback FFP screen-space quad pass for BaseVertex & StartIndex (Q0, Q1, Q3)
+                    canInst = false;
+                    struct FfpVert9 { float x, y, z, rhw; DWORD col; };
+                    auto pushQuadScr = [&](std::vector<FfpVert9>& v, float x0, float y0, float x1, float y1, const float c[4]) {
+                        DWORD dc = float4ToD3dColor(c);
+                        v.push_back({ x0, y0, 0.5f, 1.0f, dc });
+                        v.push_back({ x1, y0, 0.5f, 1.0f, dc });
+                        v.push_back({ x1, y1, 0.5f, 1.0f, dc });
+                        v.push_back({ x0, y1, 0.5f, 1.0f, dc });
+                    };
+                    std::vector<FfpVert9> verts;
+                    pushQuadScr(verts, -0.5f, -0.5f, 31.5f, 31.5f, panprobe::kDrawQ0);
+                    pushQuadScr(verts, 31.5f, 31.5f, 63.5f, 63.5f, panprobe::kDrawQ3);
+                    pushQuadScr(verts, 31.5f, 31.5f, 63.5f, 63.5f, panprobe::kDrawSentinelMagenta);
+                    pushQuadScr(verts, 31.5f, -0.5f, 63.5f, 31.5f, panprobe::kDrawQ1);
+                    const uint16_t indices[18] = {
+                        0, 1, 2, 0, 2, 3,
+                        0, 1, 2, 0, 2, 3,
+                        8, 9, 10, 8, 10, 11
+                    };
+                    IDirect3DVertexBuffer9* vb = nullptr;
+                    IDirect3DIndexBuffer9* ib = nullptr;
+                    if (SUCCEEDED(dev->CreateVertexBuffer((UINT)(verts.size() * sizeof(FfpVert9)), 0,
+                                                          D3DFVF_XYZRHW | D3DFVF_DIFFUSE, D3DPOOL_MANAGED, &vb, nullptr)) &&
+                        SUCCEEDED(dev->CreateIndexBuffer(sizeof(indices), 0, D3DFMT_INDEX16, D3DPOOL_MANAGED, &ib, nullptr))) {
+                        void* p = nullptr;
+                        if (SUCCEEDED(vb->Lock(0, (UINT)(verts.size() * sizeof(FfpVert9)), &p, 0))) {
+                            std::memcpy(p, verts.data(), verts.size() * sizeof(FfpVert9)); vb->Unlock(); totalUploads++;
+                        }
+                        if (SUCCEEDED(ib->Lock(0, sizeof(indices), &p, 0))) {
+                            std::memcpy(p, indices, sizeof(indices)); ib->Unlock(); totalUploads++;
+                        }
+                        dev->SetVertexShader(nullptr);
+                        dev->SetPixelShader(nullptr);
+                        dev->SetTexture(0, nullptr);
+                        dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+                        dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+                        dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+                        dev->SetStreamSource(0, vb, 0, sizeof(FfpVert9));
+                        dev->SetIndices(ib);
+                        dev->BeginScene();
+                        dev->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 4, 0, 2);
+                        dev->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 12, 0, 4, 6, 2);
+                        dev->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, -4, 8, 4, 12, 2);
+                        dev->EndScene();
+                        dev->SetIndices(nullptr);
+                        drawn = true;
+                    }
+                    if (ib) ib->Release();
+                    if (vb) vb->Release();
+                }
+
+                std::vector<uint8_t> bgra;
+                if (!drawn || !ReadbackDx9SurfaceRgba(dev, rt, 64, 64, &bgra)) {
+                    r.reason = !drawn ? "draw_params_setup_failed" : "readback_failed";
+                    r.max_delta = 1.0f;
+                } else {
+                    std::vector<float> fgpu = panprobe::Bgra8ToFloatRgba(bgra.data(), 64, 64);
+                    float d0 = panprobe::SampleDeltaRgb(fgpu, 64, 64, 16, 16, panprobe::kDrawQ0);
+                    float d1 = panprobe::SampleDeltaRgb(fgpu, 64, 64, 48, 16, panprobe::kDrawQ1);
+                    float d2 = canInst ? panprobe::SampleDeltaRgb(fgpu, 64, 64, 16, 48, panprobe::kDrawQ2) : 0.0f;
+                    float d3 = panprobe::SampleDeltaRgb(fgpu, 64, 64, 48, 48, panprobe::kDrawQ3);
+                    r.raw_min = std::min(std::min(d0, d1), std::min(d2, d3));
+                    r.raw_max = std::max(std::max(d0, d1), std::max(d2, d3));
+                    r.max_delta = r.raw_max;
+                    char nb[128];
+                    std::snprintf(nb, sizeof(nb), "q0=%.3f,q1=%.3f,q2=%.3f,q3=%.3f,inst=%d",
+                                  d0, d1, d2, d3, canInst ? 1 : 0);
+                    r.note = nb;
+                    if (r.max_delta > r.limit) {
+                        r.reason = (d3 > r.limit) ? "neg_base_vertex_mismatch" : "draw_params_mismatch";
+                        maybeDump9(r, fgpu, panprobe::BuildQuadrantRefRgba(64, 64, true), 64, 64);
+                    }
+                }
+                dev->SetRenderTarget(0, prevRt);
+                dev->SetDepthStencilSurface(prevDs);
+                if (prevRt) prevRt->Release();
+                if (prevDs) prevDs->Release();
+                rt->Release();
+            }
+            r.ms = (int)(NowMs9() - t0);
+            recordRow(r, false);
+        }
+
+        // 6b. strip_restart (D3D9 Degenerate Triangle Strip Isolation)
+        {
+            double t0 = NowMs9();
+            ResultRow r = makeRow("sim_d9_panprobe_strip_restart", "PP_STRIP_ISOLATION", "DegenerateTriStripIdx", 64, 64, "dxvk", 0.03f);
+            if (progress) progress->BeginCase(r.case_name, -1, "degenerate_strip");
+
+            IDirect3DSurface9* prevRt = nullptr;
+            dev->GetRenderTarget(0, &prevRt);
+            IDirect3DSurface9* rt = nullptr;
+            if (FAILED(dev->CreateRenderTarget(64, 64, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE, &rt, nullptr)) || !rt) {
+                if (prevRt) prevRt->Release();
+                r.reason = "create_rt_failed"; r.max_delta = 1.0f;
+            } else {
+                dev->SetRenderTarget(0, rt);
+                D3DVIEWPORT9 vp{ 0, 0, 64, 64, 0.0f, 1.0f };
+                dev->SetViewport(&vp);
+                dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+                dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+                dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+                dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+                dev->Clear(0, nullptr, D3DCLEAR_TARGET, D3DCOLOR_ARGB(255, 0, 0, 0), 1.0f, 0);
+
+                struct SVert9 { float x, y, z, rhw; DWORD col; };
+                DWORD cL = float4ToD3dColor(panprobe::kStripLeft);
+                DWORD cR = float4ToD3dColor(panprobe::kStripRight);
+                SVert9 verts[8] = {
+                    {  3.5f, 15.5f, 0.5f, 1.0f, cL },
+                    {  3.5f, 47.5f, 0.5f, 1.0f, cL },
+                    { 23.5f, 15.5f, 0.5f, 1.0f, cL },
+                    { 23.5f, 47.5f, 0.5f, 1.0f, cL },
+                    { 39.5f, 15.5f, 0.5f, 1.0f, cR },
+                    { 39.5f, 47.5f, 0.5f, 1.0f, cR },
+                    { 59.5f, 15.5f, 0.5f, 1.0f, cR },
+                    { 59.5f, 47.5f, 0.5f, 1.0f, cR },
+                };
+                const uint16_t indices[10] = { 0, 1, 2, 3,  3, 4,  4, 5, 6, 7 };
+
+                IDirect3DVertexBuffer9* vb = nullptr;
+                IDirect3DIndexBuffer9* ib = nullptr;
+                bool drawn = false;
+                if (SUCCEEDED(dev->CreateVertexBuffer(sizeof(verts), 0, D3DFVF_XYZRHW | D3DFVF_DIFFUSE, D3DPOOL_MANAGED, &vb, nullptr)) &&
+                    SUCCEEDED(dev->CreateIndexBuffer(sizeof(indices), 0, D3DFMT_INDEX16, D3DPOOL_MANAGED, &ib, nullptr))) {
+                    void* p = nullptr;
+                    if (SUCCEEDED(vb->Lock(0, sizeof(verts), &p, 0))) { std::memcpy(p, verts, sizeof(verts)); vb->Unlock(); totalUploads++; }
+                    if (SUCCEEDED(ib->Lock(0, sizeof(indices), &p, 0))) { std::memcpy(p, indices, sizeof(indices)); ib->Unlock(); totalUploads++; }
+
+                    dev->SetVertexShader(nullptr);
+                    dev->SetPixelShader(nullptr);
+                    dev->SetTexture(0, nullptr);
+                    dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+                    dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+                    dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+                    dev->SetStreamSource(0, vb, 0, sizeof(SVert9));
+                    dev->SetIndices(ib);
+                    dev->BeginScene();
+                    drawn = SUCCEEDED(dev->DrawIndexedPrimitive(D3DPT_TRIANGLESTRIP, 0, 0, 8, 0, 8));
+                    dev->EndScene();
+                    dev->SetIndices(nullptr);
+                }
+                if (ib) ib->Release();
+                if (vb) vb->Release();
+
+                std::vector<uint8_t> bgra;
+                if (!drawn || !ReadbackDx9SurfaceRgba(dev, rt, 64, 64, &bgra)) {
+                    r.reason = !drawn ? "strip_setup_failed" : "readback_failed";
+                    r.max_delta = 1.0f;
+                } else {
+                    std::vector<float> fgpu = panprobe::Bgra8ToFloatRgba(bgra.data(), 64, 64);
+                    float dL = panprobe::SampleDeltaRgb(fgpu, 64, 64, 14, 32, panprobe::kStripLeft);
+                    float dR = panprobe::SampleDeltaRgb(fgpu, 64, 64, 50, 32, panprobe::kStripRight);
+                    float dGap = 0.0f;
+                    for (int gy = 20; gy <= 44; gy += 4) {
+                        for (int gx = 27; gx <= 37; gx += 2) {
+                            dGap = std::max(dGap, panprobe::SampleDeltaRgb(fgpu, 64, 64, gx, gy, panprobe::kStripClear));
+                        }
+                    }
+                    r.raw_min = std::min(dL, dR);
+                    r.raw_max = std::max(std::max(dL, dR), dGap);
+                    r.max_delta = r.raw_max;
+                    char nb[96];
+                    std::snprintf(nb, sizeof(nb), "left=%.3f,right=%.3f,gap=%.3f", dL, dR, dGap);
+                    r.note = nb;
+                    if (r.max_delta > r.limit) {
+                        r.reason = (dGap > r.limit) ? "strip_bridge_leak" : "strip_quad_mismatch";
+                        maybeDump9(r, fgpu, panprobe::BuildStripIsolationRefRgba(64, 64), 64, 64);
+                    }
+                }
+                dev->SetRenderTarget(0, prevRt);
+                if (prevRt) prevRt->Release();
+                rt->Release();
+            }
+            r.ms = (int)(NowMs9() - t0);
+            recordRow(r, false);
+        }
+
+        // 6c. border_color (Custom D3DSAMP_BORDERCOLOR vs Standard White Border)
+        {
+            double t0 = NowMs9();
+            ResultRow r = makeRow("sim_d9_panprobe_border_color", "PP_BORDER_COLOR", "CustomBorderRGBA", 64, 64, "dxvk", 0.03f);
+            if (progress) progress->BeginCase(r.case_name, -1, "custom_border");
+
+            IDirect3DSurface9* prevRt = nullptr;
+            dev->GetRenderTarget(0, &prevRt);
+            IDirect3DSurface9* rt = nullptr;
+            IDirect3DTexture9* texSys = nullptr;
+            IDirect3DTexture9* texDef = nullptr;
+            bool texReady = false;
+            if (SUCCEEDED(dev->CreateRenderTarget(64, 64, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE, &rt, nullptr)) && rt &&
+                SUCCEEDED(dev->CreateTexture(4, 4, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &texSys, nullptr)) && texSys &&
+                SUCCEEDED(dev->CreateTexture(4, 4, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &texDef, nullptr)) && texDef) {
+                D3DLOCKED_RECT lr{};
+                if (SUCCEEDED(texSys->LockRect(0, &lr, nullptr, 0)) && lr.pBits) {
+                    const uint8_t b = (uint8_t)(panprobe::kBorderInside[2] * 255.0f + 0.5f);
+                    const uint8_t g = (uint8_t)(panprobe::kBorderInside[1] * 255.0f + 0.5f);
+                    const uint8_t rr = (uint8_t)(panprobe::kBorderInside[0] * 255.0f + 0.5f);
+                    uint8_t* dst = static_cast<uint8_t*>(lr.pBits);
+                    for (int y = 0; y < 4; y++) {
+                        for (int x = 0; x < 4; x++) {
+                            size_t off = (size_t)y * (size_t)lr.Pitch + (size_t)x * 4u;
+                            dst[off + 0] = b; dst[off + 1] = g; dst[off + 2] = rr; dst[off + 3] = 255;
+                        }
+                    }
+                    texSys->UnlockRect(0);
+                    texReady = SUCCEEDED(dev->UpdateTexture(texSys, texDef));
+                    if (texReady) totalUploads++;
+                }
+            }
+
+            if (!rt || !texReady) {
+                r.skipped = true; r.reason = "border_setup_unsupported";
+            } else {
+                auto drawAndReadBorder = [&](DWORD borderColor, std::vector<float>* out) -> bool {
+                    dev->SetRenderTarget(0, rt);
+                    D3DVIEWPORT9 vp{ 0, 0, 64, 64, 0.0f, 1.0f };
+                    dev->SetViewport(&vp);
+                    dev->Clear(0, nullptr, D3DCLEAR_TARGET, D3DCOLOR_ARGB(255, 0, 0, 0), 1.0f, 0);
+                    dev->SetVertexShader(nullptr);
+                    dev->SetPixelShader(nullptr);
+                    dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+                    dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+                    dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+                    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+                    dev->SetTexture(0, texDef);
+                    dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+                    dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+                    dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+                    dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+                    dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+                    dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+                    dev->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+                    dev->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_BORDER);
+                    dev->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_BORDER);
+                    dev->SetSamplerState(0, D3DSAMP_BORDERCOLOR, borderColor);
+
+                    struct BVert9 { float x, y, z, rhw, u, v; };
+                    const BVert9 q[4] = {
+                        { -0.5f, -0.5f, 0.5f, 1.0f, -0.5f, -0.5f },
+                        { 63.5f, -0.5f, 0.5f, 1.0f,  1.5f, -0.5f },
+                        { -0.5f, 63.5f, 0.5f, 1.0f, -0.5f,  1.5f },
+                        { 63.5f, 63.5f, 0.5f, 1.0f,  1.5f,  1.5f },
+                    };
+                    dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
+                    dev->BeginScene();
+                    dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, q, sizeof(BVert9));
+                    dev->EndScene();
+                    dev->SetTexture(0, nullptr);
+                    dev->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_WRAP);
+                    dev->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_WRAP);
+                    dev->SetSamplerState(0, D3DSAMP_BORDERCOLOR, 0);
+
+                    std::vector<uint8_t> bgra;
+                    if (!ReadbackDx9SurfaceRgba(dev, rt, 64, 64, &bgra)) return false;
+                    *out = panprobe::Bgra8ToFloatRgba(bgra.data(), 64, 64);
+                    return true;
+                };
+
+                std::vector<float> fWhite, fCustom;
+                if (!drawAndReadBorder(float4ToD3dColor(panprobe::kBorderWhite), &fWhite) ||
+                    !drawAndReadBorder(float4ToD3dColor(panprobe::kBorderCustom), &fCustom)) {
+                    r.reason = "readback_failed"; r.max_delta = 1.0f;
+                } else {
+                    float dInStd = panprobe::SampleDeltaRgba(fWhite, 64, 64, 32, 32, panprobe::kBorderInside);
+                    float dOutStd = panprobe::SampleDeltaRgba(fWhite, 64, 64, 4, 4, panprobe::kBorderWhite);
+                    float dIn = panprobe::SampleDeltaRgba(fCustom, 64, 64, 32, 32, panprobe::kBorderInside);
+                    float dOut = std::max(
+                        std::max(panprobe::SampleDeltaRgba(fCustom, 64, 64, 4, 4, panprobe::kBorderCustom),
+                                 panprobe::SampleDeltaRgba(fCustom, 64, 64, 60, 4, panprobe::kBorderCustom)),
+                        std::max(panprobe::SampleDeltaRgba(fCustom, 64, 64, 4, 60, panprobe::kBorderCustom),
+                                 panprobe::SampleDeltaRgba(fCustom, 64, 64, 60, 60, panprobe::kBorderCustom)));
+                    bool stdOk = (dInStd <= r.limit && dOutStd <= r.limit);
+                    char nb[96];
+                    std::snprintf(nb, sizeof(nb), "in=%.3f,out=%.3f,std_ok=%d", dIn, dOut, stdOk ? 1 : 0);
+                    r.note = nb;
+                    r.raw_min = dIn; r.raw_max = dOut;
+
+                    if (!stdOk || dIn > r.limit) {
+                        r.max_delta = std::max(dIn, std::max(dInStd, dOutStd));
+                        r.reason = "border_interior_or_std_mismatch";
+                        maybeDump9(r, fCustom, panprobe::BuildBorderTestRefRgba(64, 64), 64, 64);
+                    } else if (dOut <= r.limit) {
+                        r.max_delta = std::max(dIn, dOut);
+                    } else if (panprobe::MatchesBorderFallback(fCustom, 64, 64, 4, 4, panprobe::kBorderInside, 0.06f)) {
+                        r.skipped = true;
+                        r.reason = "custom_border_color_unsupported";
+                    } else {
+                        r.max_delta = dOut;
+                        r.reason = "border_color_mismatch";
+                        maybeDump9(r, fCustom, panprobe::BuildBorderTestRefRgba(64, 64), 64, 64);
+                    }
+                }
+            }
+            if (texDef) texDef->Release();
+            if (texSys) texSys->Release();
+            dev->SetRenderTarget(0, prevRt);
+            if (prevRt) prevRt->Release();
+            if (rt) rt->Release();
+            r.ms = (int)(NowMs9() - t0);
+            recordRow(r, false);
+        }
+
+        // 6d. large_draw (High-Vertex >= 65536 32-bit Index Buffer + Multi-Draw Loop)
+        {
+            double t0 = NowMs9();
+            ResultRow r = makeRow("sim_d9_panprobe_large_draw", "PP_LARGE_DRAW", "Index32_MultiDraw", 64, 64, "dxvk", 0.03f);
+            if (progress) progress->BeginCase(r.case_name, -1, "index32_loop");
+
+            D3DCAPS9 caps{};
+            dev->GetDeviceCaps(&caps);
+            if (caps.MaxVertexIndex < 0x10000u) {
+                r.skipped = true; r.reason = "index32_unsupported";
+            } else {
+                const bool isHeavy = (opt.heavy || opt.dx12_heavy);
+                const int gridN = isHeavy ? 180 : 108;
+                const int drawLoops = isHeavy ? 8 : 4;
+                struct LVert9 { float x, y, z, rhw; DWORD col; };
+                DWORD lc = float4ToD3dColor(panprobe::kLargeDrawColor);
+                std::vector<LVert9> verts((size_t)(gridN + 1) * (size_t)(gridN + 1));
+                for (int y = 0; y <= gridN; y++) {
+                    float py = -0.5f + 64.0f * ((float)y / (float)gridN);
+                    for (int x = 0; x <= gridN; x++) {
+                        float px = -0.5f + 64.0f * ((float)x / (float)gridN);
+                        verts[(size_t)y * (size_t)(gridN + 1) + (size_t)x] = { px, py, 0.5f, 1.0f, lc };
+                    }
+                }
+                std::vector<uint32_t> indices;
+                indices.reserve((size_t)gridN * (size_t)gridN * 6u);
+                for (int y = 0; y < gridN; y++) {
+                    for (int x = 0; x < gridN; x++) {
+                        uint32_t i00 = (uint32_t)(y * (gridN + 1) + x);
+                        uint32_t i10 = i00 + 1u;
+                        uint32_t i01 = i00 + (uint32_t)(gridN + 1);
+                        uint32_t i11 = i01 + 1u;
+                        indices.push_back(i00); indices.push_back(i10); indices.push_back(i11);
+                        indices.push_back(i00); indices.push_back(i11); indices.push_back(i01);
+                    }
+                }
+
+                IDirect3DSurface9* prevRt = nullptr;
+                dev->GetRenderTarget(0, &prevRt);
+                IDirect3DSurface9* rt = nullptr;
+                IDirect3DVertexBuffer9* vb = nullptr;
+                IDirect3DIndexBuffer9* ib = nullptr;
+                bool setupOk =
+                    SUCCEEDED(dev->CreateRenderTarget(64, 64, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE, &rt, nullptr)) && rt &&
+                    SUCCEEDED(dev->CreateVertexBuffer((UINT)(verts.size() * sizeof(LVert9)), 0,
+                                                      D3DFVF_XYZRHW | D3DFVF_DIFFUSE, D3DPOOL_MANAGED, &vb, nullptr)) && vb &&
+                    SUCCEEDED(dev->CreateIndexBuffer((UINT)(indices.size() * sizeof(uint32_t)), 0,
+                                                     D3DFMT_INDEX32, D3DPOOL_MANAGED, &ib, nullptr)) && ib;
+                if (!setupOk) {
+                    r.skipped = true; r.reason = "index32_unsupported";
+                } else {
+                    void* p = nullptr;
+                    if (SUCCEEDED(vb->Lock(0, (UINT)(verts.size() * sizeof(LVert9)), &p, 0))) {
+                        std::memcpy(p, verts.data(), verts.size() * sizeof(LVert9)); vb->Unlock(); totalUploads++;
+                    }
+                    if (SUCCEEDED(ib->Lock(0, (UINT)(indices.size() * sizeof(uint32_t)), &p, 0))) {
+                        std::memcpy(p, indices.data(), indices.size() * sizeof(uint32_t)); ib->Unlock(); totalUploads++;
+                    }
+                    dev->SetRenderTarget(0, rt);
+                    D3DVIEWPORT9 vp{ 0, 0, 64, 64, 0.0f, 1.0f };
+                    dev->SetViewport(&vp);
+                    dev->Clear(0, nullptr, D3DCLEAR_TARGET, D3DCOLOR_ARGB(255, 0, 0, 0), 1.0f, 0);
+                    dev->SetVertexShader(nullptr);
+                    dev->SetPixelShader(nullptr);
+                    dev->SetTexture(0, nullptr);
+                    dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+                    dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+                    dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+                    dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+                    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+                    dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+                    dev->SetStreamSource(0, vb, 0, sizeof(LVert9));
+                    dev->SetIndices(ib);
+                    dev->BeginScene();
+                    for (int d = 0; d < drawLoops; d++) {
+                        if (progress) {
+                            char sb[32]; std::snprintf(sb, sizeof(sb), "draw %d/%d", d + 1, drawLoops);
+                            progress->Heartbeat(sb);
+                        }
+                        dev->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, (UINT)verts.size(), 0, (UINT)(gridN * gridN * 2));
+                        totalUploads++;
+                    }
+                    dev->EndScene();
+                    dev->SetIndices(nullptr);
+
+                    std::vector<uint8_t> bgra;
+                    if (ReadbackDx9SurfaceRgba(dev, rt, 64, 64, &bgra)) {
+                        std::vector<float> fgpu = panprobe::Bgra8ToFloatRgba(bgra.data(), 64, 64);
+                        float dC = panprobe::SampleDeltaRgb(fgpu, 64, 64, 32, 32, panprobe::kLargeDrawColor);
+                        float dA = panprobe::SampleDeltaRgb(fgpu, 64, 64, 8, 8, panprobe::kLargeDrawColor);
+                        float dB = panprobe::SampleDeltaRgb(fgpu, 64, 64, 56, 56, panprobe::kLargeDrawColor);
+                        r.raw_min = std::min(dC, std::min(dA, dB));
+                        r.raw_max = std::max(dC, std::max(dA, dB));
+                        r.max_delta = r.raw_max;
+                        if (r.max_delta > r.limit) {
+                            r.reason = "large_draw_mismatch";
+                            maybeDump9(r, fgpu, panprobe::BuildSolidRefRgba(64, 64, panprobe::kLargeDrawColor), 64, 64);
+                        }
+                    } else {
+                        r.reason = "readback_failed"; r.max_delta = 1.0f;
+                    }
+                    char nb[96];
+                    std::snprintf(nb, sizeof(nb), "draws=%d,idx=%u,ms=%d", drawLoops, (unsigned)indices.size(), (int)(NowMs9() - t0));
+                    r.note = nb;
+                }
+                if (ib) ib->Release();
+                if (vb) vb->Release();
+                dev->SetRenderTarget(0, prevRt);
+                if (prevRt) prevRt->Release();
+                if (rt) rt->Release();
+            }
+            r.ms = (int)(NowMs9() - t0);
+            recordRow(r, false);
+        }
+
+        // 6e. bc_perf (Cold Mipmapped DXT1/DXT5 Upload vs Warm Sampling Burst + CaseThreshold Check)
+        {
+            double t0 = NowMs9();
+            ResultRow r = makeRow("sim_d9_panprobe_bc_perf", "PP_BC_PERF", "MipChain_ColdWarmBC", 64, 64, "dxvk", 0.04f);
+            r.mips = 7;
+            if (progress) progress->BeginCase(r.case_name, -1, "mipchain");
+
+            struct Bc9Cand { Fmt fmt; D3DFORMAT dx9; const char* name; };
+            const Bc9Cand kCands[2] = {
+                { FMT_BC1, D3DFMT_DXT1, "DXT1_BC1" },
+                { FMT_BC3, D3DFMT_DXT5, "DXT5_BC3" },
+            };
+            std::vector<Bc9Cand> active;
+            for (const auto& c : kCands) {
+                if (FormatEnabled(opt, c.name) &&
+                    SUCCEEDED(d3d->CheckDeviceFormat(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, adapterFmt, 0, D3DRTYPE_TEXTURE, c.dx9))) {
+                    active.push_back(c);
+                }
+            }
+            if (active.empty()) {
+                for (const auto& c : kCands) {
+                    if (SUCCEEDED(d3d->CheckDeviceFormat(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, adapterFmt, 0, D3DRTYPE_TEXTURE, c.dx9))) {
+                        active.push_back(c);
+                    }
+                }
+            }
+
+            IDirect3DSurface9* prevRt = nullptr;
+            dev->GetRenderTarget(0, &prevRt);
+            IDirect3DSurface9* rt = nullptr;
+            if (active.empty()) {
+                r.skipped = true; r.reason = "bc_perf_formats_unsupported";
+            } else if (FAILED(dev->CreateRenderTarget(64, 64, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE, &rt, nullptr)) || !rt) {
+                r.reason = "create_rt_failed"; r.max_delta = 1.0f;
+            } else {
+                const auto mipChain = BuildMipChainFromMip0RGBA(64, 64, 7);
+                const int warmDraws = (opt.heavy || opt.dx12_heavy) ? 24 : 12;
+                double coldMs = 0.0, warmMs = 0.0;
+                float worstDelta = 0.0f;
+                float worstLimit = CaseThreshold(FMT_BC1, 64, 64, false);
+                bool dumped = false;
+
+                for (size_t fi = 0; fi < active.size(); fi++) {
+                    const auto& c = active[fi];
+                    if (progress) progress->Heartbeat(c.name);
+                    const int bpb = FmtBlockBytes(c.fmt);
+                    std::vector<std::vector<uint8_t>> encodedMips(mipChain.size());
+                    for (size_t m = 0; m < mipChain.size(); m++) {
+                        encodedMips[m] = panprobe::EncodePanProbeBcLevel(c.fmt, mipChain[m]);
+                    }
+
+                    double tCold = NowMs9();
+                    IDirect3DTexture9* texSys = nullptr;
+                    IDirect3DTexture9* texDef = nullptr;
+                    bool uploaded =
+                        SUCCEEDED(dev->CreateTexture(64, 64, 7, 0, c.dx9, D3DPOOL_SYSTEMMEM, &texSys, nullptr)) && texSys &&
+                        SUCCEEDED(dev->CreateTexture(64, 64, 7, 0, c.dx9, D3DPOOL_DEFAULT, &texDef, nullptr)) && texDef;
+                    if (uploaded) {
+                        for (size_t m = 0; m < mipChain.size(); m++) {
+                            D3DLOCKED_RECT lr{};
+                            if (FAILED(texSys->LockRect((UINT)m, &lr, nullptr, 0)) || !lr.pBits) {
+                                uploaded = false;
+                                break;
+                            }
+                            int bx = std::max(1, (mipChain[m].w + 3) / 4);
+                            int by = std::max(1, (mipChain[m].h + 3) / 4);
+                            int rowBytes = bx * bpb;
+                            uint8_t* dst = static_cast<uint8_t*>(lr.pBits);
+                            for (int row = 0; row < by; row++) {
+                                std::memcpy(dst + (size_t)row * (size_t)lr.Pitch,
+                                            encodedMips[m].data() + (size_t)row * (size_t)rowBytes,
+                                            (size_t)rowBytes);
+                            }
+                            texSys->UnlockRect((UINT)m);
+                            totalUploads++;
+                        }
+                        if (uploaded) {
+                            uploaded = SUCCEEDED(dev->UpdateTexture(texSys, texDef));
+                        }
+                    }
+                    if (!uploaded) {
+                        worstDelta = 1.0f; r.reason = "bc_perf_tex_failed";
+                        if (texDef) texDef->Release();
+                        if (texSys) texSys->Release();
+                        break;
+                    }
+
+                    auto drawMipAndRead = [&](DWORD maxMipLvl, int repeats, std::vector<float>* out) -> bool {
+                        dev->SetRenderTarget(0, rt);
+                        D3DVIEWPORT9 vp{ 0, 0, 64, 64, 0.0f, 1.0f };
+                        dev->SetViewport(&vp);
+                        dev->SetVertexShader(nullptr);
+                        dev->SetPixelShader(nullptr);
+                        dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+                        dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+                        dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+                        dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+                        dev->SetTexture(0, texDef);
+                        dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+                        dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+                        dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+                        dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+                        dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+                        dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+                        dev->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_POINT);
+                        dev->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+                        dev->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+                        dev->SetSamplerState(0, D3DSAMP_MAXMIPLEVEL, maxMipLvl);
+
+                        struct TVert9 { float x, y, z, rhw, u, v; };
+                        const TVert9 q[4] = {
+                            { -0.5f, -0.5f, 0.5f, 1.0f, 0.0f, 0.0f },
+                            { 63.5f, -0.5f, 0.5f, 1.0f, 1.0f, 0.0f },
+                            { -0.5f, 63.5f, 0.5f, 1.0f, 0.0f, 1.0f },
+                            { 63.5f, 63.5f, 0.5f, 1.0f, 1.0f, 1.0f },
+                        };
+                        dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
+                        dev->BeginScene();
+                        for (int rep = 0; rep < repeats; rep++) {
+                            dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, q, sizeof(TVert9));
+                        }
+                        dev->EndScene();
+                        dev->SetSamplerState(0, D3DSAMP_MAXMIPLEVEL, 0);
+                        dev->SetTexture(0, nullptr);
+
+                        std::vector<uint8_t> bgra;
+                        if (!ReadbackDx9SurfaceRgba(dev, rt, 64, 64, &bgra)) return false;
+                        *out = panprobe::Bgra8ToFloatRgba(bgra.data(), 64, 64);
+                        return true;
+                    };
+
+                    std::vector<float> fMip0, fMipLast;
+                    bool coldOk = drawMipAndRead(0, 1, &fMip0);
+                    coldMs += (NowMs9() - tCold);
+
+                    double tWarm = NowMs9();
+                    bool warmOk = drawMipAndRead(6, warmDraws, &fMipLast);
+                    warmMs += (NowMs9() - tWarm);
+
+                    texDef->Release();
+                    texSys->Release();
+
+                    if (!coldOk || !warmOk) {
+                        worstDelta = 1.0f; r.reason = "readback_failed"; break;
+                    }
+
+                    RefImage ref0;
+                    int bx0 = std::max(1, (64 + 3) / 4);
+                    DecodeReference(c.fmt, encodedMips[0].data(), encodedMips[0].size(),
+                                    64, 64, bx0 * bpb, &ref0);
+                    unsigned chans = (c.fmt == FMT_BC1) ? ChannelsRGB() : ChannelsRGBA();
+                    Delta d0 = ComputeDelta(fMip0.data(), 64, 64, 256, ref0, chans, SNORM_NONE);
+                    float m0Delta = std::max(d0.max_v[0], std::max(d0.max_v[1], d0.max_v[2]));
+                    if (chans & 8u) m0Delta = std::max(m0Delta, d0.max_v[3]);
+                    float m0Lim = CaseThreshold(c.fmt, 64, 64, false);
+
+                    RefImage refLast;
+                    DecodeReference(c.fmt, encodedMips.back().data(), encodedMips.back().size(),
+                                    1, 1, bpb, &refLast);
+                    float mLastDelta = panprobe::SampleDeltaRgb(fMipLast, 64, 64, 32, 32, refLast.rgba.data());
+                    float mLastLim = OddEdgeRingThreshold(c.fmt, 1, 1, false);
+
+                    float caseDelta = (mLastDelta > mLastLim) ? std::max(m0Delta, mLastDelta) : m0Delta;
+                    float caseLim = (mLastDelta > mLastLim) ? mLastLim : m0Lim;
+                    if (caseDelta > worstDelta) {
+                        worstDelta = caseDelta;
+                        worstLimit = caseLim;
+                    }
+                    if (m0Delta > m0Lim && !dumped) {
+                        dumped = true;
+                        maybeDump9(r, fMip0, ref0.rgba, 64, 64);
+                    }
+                }
+
+                r.limit = worstLimit;
+                r.raw_min = 0.0f;
+                r.raw_max = worstDelta;
+                r.max_delta = worstDelta;
+                if (r.max_delta > r.limit && r.reason.empty()) r.reason = "bc_perf_mip_mismatch";
+                char nb[128];
+                std::snprintf(nb, sizeof(nb), "cold_ms=%.2f,warm_ms=%.2f,fmts=%u",
+                              coldMs, warmMs, (unsigned)active.size());
+                if (!r.note.empty()) r.note += ",";
+                r.note += nb;
+            }
+            dev->SetRenderTarget(0, prevRt);
+            if (prevRt) prevRt->Release();
+            if (rt) rt->Release();
             r.ms = (int)(NowMs9() - t0);
             recordRow(r, false);
         }

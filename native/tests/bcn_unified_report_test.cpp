@@ -155,8 +155,8 @@ int main() {
             assert(r.skipped && r.reason == "device_unavailable");
             assert(IsPure7BitAscii(bcn::FormatResult(r)));
         });
-        assert(d9Total == 8);
-        assert(d9ReqSkip == 3); // D9-0, D9-1, D9-2 mandatory; D9-3/D9-4/D9-5 optional/info
+        assert(d9Total == 13);
+        assert(d9ReqSkip == 3); // D9-0, D9-1, D9-2 mandatory; D9-3/D9-4/D9-5/D9-6 optional/info
 
         int d11ReqSkip = 0, d11Total = 0;
         bcn::AppendDx11DeviceUnavailableRows(opt, [&](const bcn::ResultRow& r, bool req) {
@@ -165,7 +165,7 @@ int main() {
             assert(r.skipped && r.reason == "device_unavailable");
             assert(IsPure7BitAscii(bcn::FormatResult(r)));
         });
-        assert(d11Total == 10);
+        assert(d11Total == 17);
         assert(d11ReqSkip == 5); // D11-0, D11-1, D11-2, D11-3 indirect, D11-6 dynmap mandatory
     }
     {
@@ -180,6 +180,48 @@ int main() {
             assert(r.case_name.find("phase4") != std::string::npos);
         });
         assert(cnt == 3);
+    }
+    {
+        char arg0[] = "BCnBench";
+        char arg1[] = "--sim=panprobe";
+        char* argv[] = { arg0, arg1 };
+        bcn::Options opt = bcn::ParseOptions(2, argv);
+        int d9Cnt = 0, d11Cnt = 0;
+        bcn::AppendDx9DeviceUnavailableRows(opt, [&](const bcn::ResultRow& r, bool req) {
+            d9Cnt++;
+            assert(!req);
+            assert(r.case_name.rfind("sim_d9_panprobe_", 0) == 0);
+        });
+        bcn::AppendDx11DeviceUnavailableRows(opt, [&](const bcn::ResultRow& r, bool req) {
+            d11Cnt++;
+            assert(!req);
+            assert(r.case_name.rfind("sim_d11_panprobe_", 0) == 0);
+        });
+        assert(d9Cnt == 5 && d11Cnt == 7);
+
+        char qArg1[] = "--quick";
+        char* qArgv[] = { arg0, qArg1 };
+        bcn::Options qOpt = bcn::ParseOptions(2, qArgv);
+        int qPp9 = 0, qPp11 = 0;
+        bcn::AppendDx9DeviceUnavailableRows(qOpt, [&](const bcn::ResultRow& r, bool) {
+            if (r.case_name.find("panprobe") != std::string::npos) qPp9++;
+        });
+        bcn::AppendDx11DeviceUnavailableRows(qOpt, [&](const bcn::ResultRow& r, bool) {
+            if (r.case_name.find("panprobe") != std::string::npos) qPp11++;
+        });
+        assert(qPp9 == 0 && qPp11 == 0);
+
+        const std::string ppResult =
+            "BCn Bench x64 1.0.0 api=dx11 arch=x64 adapter=Mali-G615 mode=full rt=auto\r\n"
+            "RESULT case=sim_d11_panprobe_draw_params fmt=PP_DRAW_PARAMS vke=BaseVertex_StartInst w=64 h=64 mips=1 layers=1 mode=dxvk raw_min=0.0000 raw_max=1.0000 max_delta=0.0000 limit=0.0400 ok=1 ms=2 note=inst_base\r\n"
+            "RESULT case=sim_d11_panprobe_bc_perf fmt=PP_BC_PERF vke=MipChain_ColdWarmBC w=64 h=64 mips=7 layers=1 mode=dxvk raw_min=0.0000 raw_max=1.0000 max_delta=0.0110 limit=0.0400 ok=1 ms=5 note=cold_3ms_warm_1ms\r\n"
+            "SUMMARY pass=2 fail=0 skipped=0 limited=0 uploads=2 exit=0\r\n";
+        bcn::ParsedApiResult p11 = bcn::ParseApiResultText("DX11", ppResult, true, true, 0);
+        assert(p11.panprobeNote.find("draw_params=PASS(2ms)") != std::string::npos);
+        assert(p11.panprobeNote.find("bc_perf=PASS(5ms)") != std::string::npos);
+        std::string unifiedPp = bcn::FormatUnifiedSuiteReport({ p11 }, "x64", false);
+        assert(IsPure7BitAscii(unifiedPp));
+        assert(unifiedPp.find("PanProbe  : draw_params=PASS(2ms) bc_perf=PASS(5ms)\r\n") != std::string::npos);
     }
 
     // 8. Bug 1 regression: multi-word adapter names are preserved intact in RESULT -> Unified Report

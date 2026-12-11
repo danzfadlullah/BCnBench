@@ -1386,14 +1386,15 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
         }
     }
 
-    // DX11 DXVK Real-Game Feature Suite (D11-0..D11-7)
+    // DX11 DXVK Real-Game Feature Suite (D11-0..D11-8)
     if (progress) progress->BeginCase("dxvk_sim", -1, opt.sim.empty() ? "phases" : opt.sim);
     Dx11DxvkProbe dxvkProbe{};
     ProbeDx11DxvkCapabilities(dev, &dxvkProbe);
     totalUploads += RunDx11DxvkSimulationPhases(
         dev, ctx, opt, dxvkProbe, recordRow,
         /*runPhases1To7=*/(!opt.quick || !opt.sim.empty()),
-        &diag);
+        &diag,
+        progress);
 
     char metaBuf[128];
     std::snprintf(metaBuf, sizeof(metaBuf), "# content=fnv1a:%08x uploads=%d", (unsigned)contentHash, totalUploads);

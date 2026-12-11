@@ -128,16 +128,36 @@ int main() {
 
     assert(bcn::ParseIncrementalResultLine("# summary pass=10 fail=0", &cname, &fmtStr, &ok, &failed, &skipped, &notRun) == false);
 
-    // 7. EstimateVerificationTotals sanity across APIs
-    bcn::Options opt{};
-    opt.full = true;
-    int est9 = 0, est11 = 0, est12 = 0;
-    int fmt9[bcn::DIAG_COUNT]{}, fmt11[bcn::DIAG_COUNT]{}, fmt12[bcn::DIAG_COUNT]{};
-    bcn::EstimateVerificationTotals(opt, bcn::API_DX9, &est9, fmt9);
-    bcn::EstimateVerificationTotals(opt, bcn::API_DX11, &est11, fmt11);
-    bcn::EstimateVerificationTotals(opt, bcn::API_DX12, &est12, fmt12);
-    assert(est9 > 20 && est11 > est9 && est12 >= est11);
-    assert(fmt11[bcn::DIAG_BC1] > 0 && fmt11[bcn::DIAG_BC6H] > 0 && fmt11[bcn::DIAG_BC7] > 0);
+    // 7. EstimateVerificationTotals sanity across APIs (incl. PanProbe full, --sim=panprobe, and --quick)
+    {
+        bcn::Options opt{};
+        opt.full = true;
+        int est9 = 0, est11 = 0, est12 = 0;
+        int fmt9[bcn::DIAG_COUNT]{}, fmt11[bcn::DIAG_COUNT]{}, fmt12[bcn::DIAG_COUNT]{};
+        bcn::EstimateVerificationTotals(opt, bcn::API_DX9, &est9, fmt9);
+        bcn::EstimateVerificationTotals(opt, bcn::API_DX11, &est11, fmt11);
+        bcn::EstimateVerificationTotals(opt, bcn::API_DX12, &est12, fmt12);
+        assert(est9 == 45 && est11 == 72 && est12 == 75);
+        assert(fmt11[bcn::DIAG_BC1] > 0 && fmt11[bcn::DIAG_BC6H] > 0 && fmt11[bcn::DIAG_BC7] > 0);
+
+        bcn::Options optPp{};
+        optPp.verify = true;
+        optPp.sim = "panprobe";
+        int pp9 = 0, pp11 = 0, pp12 = 0;
+        bcn::EstimateVerificationTotals(optPp, bcn::API_DX9, &pp9, nullptr);
+        bcn::EstimateVerificationTotals(optPp, bcn::API_DX11, &pp11, nullptr);
+        bcn::EstimateVerificationTotals(optPp, bcn::API_DX12, &pp12, nullptr);
+        assert(pp9 == 5 && pp11 == 7 && pp12 == 7);
+
+        bcn::Options optQuick{};
+        optQuick.quick = true;
+        optQuick.verify = true;
+        int q9 = 0, q11 = 0, q12 = 0;
+        bcn::EstimateVerificationTotals(optQuick, bcn::API_DX9, &q9, nullptr);
+        bcn::EstimateVerificationTotals(optQuick, bcn::API_DX11, &q11, nullptr);
+        bcn::EstimateVerificationTotals(optQuick, bcn::API_DX12, &q12, nullptr);
+        assert(q9 == 5 && q11 == 5 && q12 == 6);
+    }
 
     std::printf("[test:verify_progress] All verification progress & stall detection tests PASSED.\n");
     return 0;

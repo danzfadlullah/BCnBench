@@ -6,6 +6,7 @@
 #include <d3dcompiler.h>
 
 #include "bcn_dxvk_d3d11.hpp"
+#include "bcn_panprobe.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -399,7 +400,7 @@ std::string FormatDx11CapsReportFromDevice(ID3D11Device* dev, const char* appTit
 }
 
 // =========================================================================
-// Simulation Phases D11-0..D11-7
+// Simulation Phases D11-0..D11-8
 // =========================================================================
 int RunDx11DxvkSimulationPhases(ID3D11Device* dev,
                                 ID3D11DeviceContext* ctx,
@@ -407,7 +408,8 @@ int RunDx11DxvkSimulationPhases(ID3D11Device* dev,
                                 const Dx11DxvkProbe& probe,
                                 const SimPhaseRecordFn& recordRow,
                                 bool runPhases1To7,
-                                ShaderDiagLog* diagOut) {
+                                ShaderDiagLog* diagOut,
+                                VerifyProgressTracker* progress) {
     int totalUploads = 0;
     auto makeRow = [](const char* cname, const char* fmt, const char* vke,
                       int w, int h, const char* mode, float lim = 0.02f) {
@@ -1398,6 +1400,1024 @@ float4 PSMainAlt(VOut i) : SV_TARGET { return float4(uColor.bgra * 0.5f + 0.25f)
             if (psAlt) psAlt->Release();
         }
         recordRow(r, false);
+    }
+
+    // -----------------------------------------------------------------
+    // D11-8: PanProbe-Adapted D3D11 Suite (7 cases, excluded in --quick)
+    // -----------------------------------------------------------------
+    if (IsPanProbePhaseEnabled(opt, API_DX11)) {
+        auto maybeDump11 = [&](ResultRow& r, const std::vector<float>& gpu, const std::vector<float>& ref, int dw, int dh) {
+            if (!opt.dump_png || gpu.empty() || ref.empty()) return;
+            CreateDirectoryA("BCnBench_Dumps", nullptr);
+            std::string prefix = panprobe::MaybeWritePanProbeFailPng("dx11", VariantArchTag(), r.case_name, gpu, ref, dw, dh);
+            if (!prefix.empty()) {
+                if (!r.note.empty()) r.note += ",";
+                r.note += "dump=" + prefix;
+            }
+        };
+
+        // 8a. draw_params (StartIndex, BaseVertex, StartInstance, Negative BaseVertex)
+        {
+            double t0 = NowMs11();
+            ResultRow r = makeRow("sim_d11_panprobe_draw_params", "PP_DRAW_PARAMS", "BaseVertex_StartInst", 64, 64, "dxvk", 0.03f);
+            if (progress) progress->BeginCase(r.case_name, -1, "quadrants");
+            if (!comp) {
+                r.skipped = true; r.reason = "d3dcompiler_unavailable";
+            } else {
+                static const char* kDpHlsl = R"(
+cbuffer CB0 : register(b0) { float useInst; float3 _pad; };
+struct VSIn {
+    float2 pos : POSITION;
+    float4 col : COLOR0;
+    float4 instCol : COLOR1;
+};
+struct VSOut {
+    float4 pos : SV_POSITION;
+    float4 col : COLOR0;
+};
+VSOut VSMain(VSIn input) {
+    VSOut o;
+    o.pos = float4(input.pos, 0.5f, 1.0f);
+    o.col = (useInst > 0.5f) ? input.instCol : input.col;
+    return o;
+}
+float4 PSMain(VSOut i) : SV_TARGET { return i.col; }
+)";
+                ID3DBlob* vsB = nullptr; ID3DBlob* psB = nullptr;
+                ID3D11VertexShader* vsDp = nullptr; ID3D11PixelShader* psDp = nullptr;
+                ID3D11InputLayout* ilDp = nullptr;
+                if (CompileShader11(comp, kDpHlsl, "VSMain", "vs_4_0", &vsB) &&
+                    CompileShader11(comp, kDpHlsl, "PSMain", "ps_4_0", &psB)) {
+                    dev->CreateVertexShader(vsB->GetBufferPointer(), vsB->GetBufferSize(), nullptr, &vsDp);
+                    dev->CreatePixelShader(psB->GetBufferPointer(), psB->GetBufferSize(), nullptr, &psDp);
+                    D3D11_INPUT_ELEMENT_DESC elems[3] = {
+                        { "POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+                        { "COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 8, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+                        { "COLOR", 1, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 0, D3D11_INPUT_PER_INSTANCE_DATA, 1 },
+                    };
+                    dev->CreateInputLayout(elems, 3, vsB->GetBufferPointer(), vsB->GetBufferSize(), &ilDp);
+                }
+                if (vsB) vsB->Release(); if (psB) psB->Release();
+
+                struct PVert { float x, y; float c[4]; };
+                auto pushQuad = [](std::vector<PVert>& v, float x0, float y0, float x1, float y1, const float c[4]) {
+                    v.push_back({ x0, y1, { c[0], c[1], c[2], c[3] } });
+                    v.push_back({ x1, y1, { c[0], c[1], c[2], c[3] } });
+                    v.push_back({ x1, y0, { c[0], c[1], c[2], c[3] } });
+                    v.push_back({ x0, y0, { c[0], c[1], c[2], c[3] } });
+                };
+                std::vector<PVert> verts;
+                // 0..3: TL Q0 (Red)
+                pushQuad(verts, -1.0f, 0.0f, 0.0f, 1.0f, panprobe::kDrawQ0);
+                // 4..7: BR Q3 (Yellow) — target of BaseVertexLocation = -4 from indices 8..11
+                pushQuad(verts, 0.0f, -1.0f, 1.0f, 0.0f, panprobe::kDrawQ3);
+                // 8..11: BR Magenta sentinel — hit if BaseVertexLocation = -4 is ignored (0)
+                pushQuad(verts, 0.0f, -1.0f, 1.0f, 0.0f, panprobe::kDrawSentinelMagenta);
+                // 12..15: TR Q1 (Green) — target of StartIndex=6, BaseVertex=+12
+                pushQuad(verts, 0.0f, 0.0f, 1.0f, 1.0f, panprobe::kDrawQ1);
+                // 16..19: BL (Black VB; overridden by instCol at StartInstance=2)
+                pushQuad(verts, -1.0f, -1.0f, 0.0f, 0.0f, panprobe::kStripClear);
+
+                struct PInst { float c[4]; };
+                PInst insts[4] = {
+                    { { panprobe::kDrawSentinelMagenta[0], panprobe::kDrawSentinelMagenta[1], panprobe::kDrawSentinelMagenta[2], 1.0f } },
+                    { { panprobe::kDrawSentinelMagenta[0], panprobe::kDrawSentinelMagenta[1], panprobe::kDrawSentinelMagenta[2], 1.0f } },
+                    { { panprobe::kDrawQ2[0], panprobe::kDrawQ2[1], panprobe::kDrawQ2[2], panprobe::kDrawQ2[3] } },
+                    { { panprobe::kDrawSentinelMagenta[0], panprobe::kDrawSentinelMagenta[1], panprobe::kDrawSentinelMagenta[2], 1.0f } },
+                };
+                const uint16_t indices[24] = {
+                    0, 1, 2, 0, 2, 3,
+                    0, 1, 2, 0, 2, 3,
+                    0, 1, 2, 0, 2, 3,
+                    8, 9, 10, 8, 10, 11
+                };
+
+                ID3D11Buffer* vb = nullptr; ID3D11Buffer* ibInst = nullptr; ID3D11Buffer* ib = nullptr; ID3D11Buffer* cb = nullptr;
+                D3D11_BUFFER_DESC vbd{ (UINT)(verts.size() * sizeof(PVert)), D3D11_USAGE_IMMUTABLE, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0 };
+                D3D11_SUBRESOURCE_DATA vbi{ verts.data(), 0, 0 };
+                dev->CreateBuffer(&vbd, &vbi, &vb);
+                D3D11_BUFFER_DESC ibdInst{ sizeof(insts), D3D11_USAGE_IMMUTABLE, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0 };
+                D3D11_SUBRESOURCE_DATA ibiInst{ insts, 0, 0 };
+                dev->CreateBuffer(&ibdInst, &ibiInst, &ibInst);
+                D3D11_BUFFER_DESC ibd{ sizeof(indices), D3D11_USAGE_IMMUTABLE, D3D11_BIND_INDEX_BUFFER, 0, 0, 0 };
+                D3D11_SUBRESOURCE_DATA ibi{ indices, 0, 0 };
+                dev->CreateBuffer(&ibd, &ibi, &ib);
+                D3D11_BUFFER_DESC cbd{ 16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
+                dev->CreateBuffer(&cbd, nullptr, &cb);
+
+                D3D11_RASTERIZER_DESC rd{};
+                rd.FillMode = D3D11_FILL_SOLID; rd.CullMode = D3D11_CULL_NONE; rd.DepthClipEnable = TRUE;
+                ID3D11RasterizerState* rsNone = nullptr;
+                dev->CreateRasterizerState(&rd, &rsNone);
+
+                ID3D11RenderTargetView* rtv = nullptr;
+                ID3D11Texture2D* rtTex = CreateRtRgba8(dev, 64, 64, &rtv);
+                if (!vsDp || !psDp || !ilDp || !vb || !ibInst || !ib || !cb || !rsNone || !rtTex || !rtv) {
+                    r.reason = "draw_params_setup_failed"; r.max_delta = 1.0f;
+                } else {
+                    float clr[4] = { 0, 0, 0, 1 };
+                    ctx->ClearRenderTargetView(rtv, clr);
+                    ctx->OMSetRenderTargets(1, &rtv, nullptr);
+                    D3D11_VIEWPORT vp{ 0, 0, 64, 64, 0, 1 };
+                    ctx->RSSetViewports(1, &vp);
+                    ctx->RSSetState(rsNone);
+                    ctx->IASetInputLayout(ilDp);
+                    ID3D11Buffer* vbs[2] = { vb, ibInst };
+                    UINT strides[2] = { sizeof(PVert), sizeof(PInst) };
+                    UINT offs[2] = { 0, 0 };
+                    ctx->IASetVertexBuffers(0, 2, vbs, strides, offs);
+                    ctx->IASetIndexBuffer(ib, DXGI_FORMAT_R16_UINT, 0);
+                    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    ctx->VSSetShader(vsDp, nullptr, 0);
+                    ctx->VSSetConstantBuffers(0, 1, &cb);
+                    ctx->PSSetShader(psDp, nullptr, 0);
+
+                    float cbOff[4] = { 0.0f, 0, 0, 0 };
+                    float cbOn[4]  = { 1.0f, 0, 0, 0 };
+                    // Q0: base
+                    ctx->UpdateSubresource(cb, 0, nullptr, cbOff, 0, 0);
+                    ctx->DrawIndexedInstanced(6, 1, 0, 0, 0);
+                    // Q1: StartIndex=6, BaseVertex=+12
+                    ctx->DrawIndexedInstanced(6, 1, 6, 12, 0);
+                    // Q2: StartIndex=12, BaseVertex=+16, StartInstance=2
+                    ctx->UpdateSubresource(cb, 0, nullptr, cbOn, 0, 0);
+                    ctx->DrawIndexedInstanced(6, 1, 12, 16, 2);
+                    // Q3: StartIndex=18, BaseVertex=-4 (capability-gated on SM5 / FL>=11)
+                    if (probe.hasShaderModel5) {
+                        ctx->UpdateSubresource(cb, 0, nullptr, cbOff, 0, 0);
+                        ctx->DrawIndexedInstanced(6, 1, 18, -4, 0);
+                    }
+                    totalUploads += 4;
+
+                    ctx->RSSetState(nullptr);
+                    std::vector<uint8_t> rgba;
+                    if (ReadbackRgba8Tex(dev, ctx, rtTex, 64, 64, &rgba)) {
+                        std::vector<float> fgpu = panprobe::Rgba8ToFloatRgba(rgba.data(), 64, 64);
+                        float d0 = panprobe::SampleDeltaRgb(fgpu, 64, 64, 16, 16, panprobe::kDrawQ0);
+                        float d1 = panprobe::SampleDeltaRgb(fgpu, 64, 64, 48, 16, panprobe::kDrawQ1);
+                        float d2 = panprobe::SampleDeltaRgb(fgpu, 64, 64, 16, 48, panprobe::kDrawQ2);
+                        float d3 = probe.hasShaderModel5 ? panprobe::SampleDeltaRgb(fgpu, 64, 64, 48, 48, panprobe::kDrawQ3) : 0.0f;
+                        float coreMax = std::max(d0, std::max(d1, d2));
+                        r.raw_min = std::min(std::min(d0, d1), std::min(d2, d3));
+                        r.raw_max = std::max(coreMax, d3);
+                        r.max_delta = r.raw_max;
+                        char nb[128];
+                        std::snprintf(nb, sizeof(nb), "q0=%.3f,q1=%.3f,q2=%.3f,q3=%.3f,neg_bv=%d",
+                                      d0, d1, d2, d3, probe.hasShaderModel5 ? 1 : 0);
+                        r.note = nb;
+                        if (coreMax > r.limit) {
+                            r.reason = "draw_params_core_mismatch";
+                            maybeDump11(r, fgpu, panprobe::BuildQuadrantRefRgba(64, 64, probe.hasShaderModel5), 64, 64);
+                        } else if (probe.hasShaderModel5 && d3 > r.limit) {
+                            r.reason = "neg_base_vertex_mismatch";
+                            maybeDump11(r, fgpu, panprobe::BuildQuadrantRefRgba(64, 64, true), 64, 64);
+                        }
+                    } else {
+                        r.reason = "readback_failed"; r.max_delta = 1.0f;
+                    }
+                }
+                if (rtv) rtv->Release(); if (rtTex) rtTex->Release();
+                if (rsNone) rsNone->Release(); if (cb) cb->Release();
+                if (ib) ib->Release(); if (ibInst) ibInst->Release(); if (vb) vb->Release();
+                if (ilDp) ilDp->Release(); if (psDp) psDp->Release(); if (vsDp) vsDp->Release();
+            }
+            r.ms = (int)(NowMs11() - t0);
+            recordRow(r, false);
+        }
+
+        // 8b. strip_restart (D3D11 Degenerate Triangle Strip Isolation)
+        {
+            double t0 = NowMs11();
+            ResultRow r = makeRow("sim_d11_panprobe_strip_restart", "PP_STRIP_ISOLATION", "DegenerateTriStripIdx", 64, 64, "dxvk", 0.03f);
+            if (progress) progress->BeginCase(r.case_name, -1, "degenerate_strip");
+            if (!comp) {
+                r.skipped = true; r.reason = "d3dcompiler_unavailable";
+            } else {
+                static const char* kStripHlsl = R"(
+struct VSIn { float2 pos : POSITION; float4 col : COLOR0; };
+struct VSOut { float4 pos : SV_POSITION; float4 col : COLOR0; };
+VSOut VSMain(VSIn input) { VSOut o; o.pos = float4(input.pos, 0.5f, 1.0f); o.col = input.col; return o; }
+float4 PSMain(VSOut i) : SV_TARGET { return i.col; }
+)";
+                ID3DBlob* vsB = nullptr; ID3DBlob* psB = nullptr;
+                ID3D11VertexShader* vsS = nullptr; ID3D11PixelShader* psS = nullptr;
+                ID3D11InputLayout* ilS = nullptr;
+                if (CompileShader11(comp, kStripHlsl, "VSMain", "vs_4_0", &vsB) &&
+                    CompileShader11(comp, kStripHlsl, "PSMain", "ps_4_0", &psB)) {
+                    dev->CreateVertexShader(vsB->GetBufferPointer(), vsB->GetBufferSize(), nullptr, &vsS);
+                    dev->CreatePixelShader(psB->GetBufferPointer(), psB->GetBufferSize(), nullptr, &psS);
+                    D3D11_INPUT_ELEMENT_DESC elems[2] = {
+                        { "POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+                        { "COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 8, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+                    };
+                    dev->CreateInputLayout(elems, 2, vsB->GetBufferPointer(), vsB->GetBufferSize(), &ilS);
+                }
+                if (vsB) vsB->Release(); if (psB) psB->Release();
+
+                struct SVert { float x, y; float c[4]; };
+                const float* cL = panprobe::kStripLeft;
+                const float* cR = panprobe::kStripRight;
+                // Left [4..24) -> NDC [-0.875, -0.25], Right [40..60) -> NDC [0.25, 0.875], Y [16..48) -> [-0.5, +0.5]
+                SVert verts[8] = {
+                    { -0.875f,  0.5f, { cL[0], cL[1], cL[2], cL[3] } },
+                    { -0.875f, -0.5f, { cL[0], cL[1], cL[2], cL[3] } },
+                    { -0.250f,  0.5f, { cL[0], cL[1], cL[2], cL[3] } },
+                    { -0.250f, -0.5f, { cL[0], cL[1], cL[2], cL[3] } },
+                    {  0.250f,  0.5f, { cR[0], cR[1], cR[2], cR[3] } },
+                    {  0.250f, -0.5f, { cR[0], cR[1], cR[2], cR[3] } },
+                    {  0.875f,  0.5f, { cR[0], cR[1], cR[2], cR[3] } },
+                    {  0.875f, -0.5f, { cR[0], cR[1], cR[2], cR[3] } },
+                };
+                const uint16_t indices[10] = { 0, 1, 2, 3,  3, 4,  4, 5, 6, 7 };
+
+                ID3D11Buffer* vb = nullptr; ID3D11Buffer* ib = nullptr;
+                D3D11_BUFFER_DESC vbd{ sizeof(verts), D3D11_USAGE_IMMUTABLE, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0 };
+                D3D11_SUBRESOURCE_DATA vbi{ verts, 0, 0 };
+                dev->CreateBuffer(&vbd, &vbi, &vb);
+                D3D11_BUFFER_DESC ibd{ sizeof(indices), D3D11_USAGE_IMMUTABLE, D3D11_BIND_INDEX_BUFFER, 0, 0, 0 };
+                D3D11_SUBRESOURCE_DATA ibi{ indices, 0, 0 };
+                dev->CreateBuffer(&ibd, &ibi, &ib);
+                D3D11_RASTERIZER_DESC rd{}; rd.FillMode = D3D11_FILL_SOLID; rd.CullMode = D3D11_CULL_NONE; rd.DepthClipEnable = TRUE;
+                ID3D11RasterizerState* rsNone = nullptr;
+                dev->CreateRasterizerState(&rd, &rsNone);
+                ID3D11RenderTargetView* rtv = nullptr;
+                ID3D11Texture2D* rtTex = CreateRtRgba8(dev, 64, 64, &rtv);
+
+                if (!vsS || !psS || !ilS || !vb || !ib || !rsNone || !rtTex || !rtv) {
+                    r.reason = "strip_setup_failed"; r.max_delta = 1.0f;
+                } else {
+                    float clr[4] = { 0, 0, 0, 1 };
+                    ctx->ClearRenderTargetView(rtv, clr);
+                    ctx->OMSetRenderTargets(1, &rtv, nullptr);
+                    D3D11_VIEWPORT vp{ 0, 0, 64, 64, 0, 1 };
+                    ctx->RSSetViewports(1, &vp);
+                    ctx->RSSetState(rsNone);
+                    ctx->IASetInputLayout(ilS);
+                    UINT stride = sizeof(SVert), off = 0;
+                    ctx->IASetVertexBuffers(0, 1, &vb, &stride, &off);
+                    ctx->IASetIndexBuffer(ib, DXGI_FORMAT_R16_UINT, 0);
+                    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                    ctx->VSSetShader(vsS, nullptr, 0);
+                    ctx->PSSetShader(psS, nullptr, 0);
+                    ctx->DrawIndexed(10, 0, 0);
+                    totalUploads++;
+                    ctx->RSSetState(nullptr);
+
+                    std::vector<uint8_t> rgba;
+                    if (ReadbackRgba8Tex(dev, ctx, rtTex, 64, 64, &rgba)) {
+                        std::vector<float> fgpu = panprobe::Rgba8ToFloatRgba(rgba.data(), 64, 64);
+                        float dL = panprobe::SampleDeltaRgb(fgpu, 64, 64, 14, 32, panprobe::kStripLeft);
+                        float dR = panprobe::SampleDeltaRgb(fgpu, 64, 64, 50, 32, panprobe::kStripRight);
+                        float dGap = 0.0f;
+                        for (int gy = 20; gy <= 44; gy += 4) {
+                            for (int gx = 27; gx <= 37; gx += 2) {
+                                dGap = std::max(dGap, panprobe::SampleDeltaRgb(fgpu, 64, 64, gx, gy, panprobe::kStripClear));
+                            }
+                        }
+                        r.raw_min = std::min(dL, dR);
+                        r.raw_max = std::max(std::max(dL, dR), dGap);
+                        r.max_delta = r.raw_max;
+                        char nb[96];
+                        std::snprintf(nb, sizeof(nb), "left=%.3f,right=%.3f,gap=%.3f", dL, dR, dGap);
+                        r.note = nb;
+                        if (r.max_delta > r.limit) {
+                            r.reason = (dGap > r.limit) ? "strip_bridge_leak" : "strip_quad_mismatch";
+                            maybeDump11(r, fgpu, panprobe::BuildStripIsolationRefRgba(64, 64), 64, 64);
+                        }
+                    } else {
+                        r.reason = "readback_failed"; r.max_delta = 1.0f;
+                    }
+                }
+                if (rtv) rtv->Release(); if (rtTex) rtTex->Release();
+                if (rsNone) rsNone->Release(); if (ib) ib->Release(); if (vb) vb->Release();
+                if (ilS) ilS->Release(); if (psS) psS->Release(); if (vsS) vsS->Release();
+            }
+            r.ms = (int)(NowMs11() - t0);
+            recordRow(r, false);
+        }
+
+        // 8c. border_color (Custom non-black/non-white Border RGBA, capability-gated)
+        {
+            double t0 = NowMs11();
+            ResultRow r = makeRow("sim_d11_panprobe_border_color", "PP_BORDER_COLOR", "CustomBorderRGBA", 64, 64, "dxvk", 0.03f);
+            if (progress) progress->BeginCase(r.case_name, -1, "custom_border");
+            if (!comp) {
+                r.skipped = true; r.reason = "d3dcompiler_unavailable";
+            } else {
+                static const char* kBorderHlsl = R"(
+Texture2D<float4> tex : register(t0);
+SamplerState samp : register(s0);
+struct VSOut { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+VSOut VSMain(uint vid : SV_VertexID) {
+    VSOut o;
+    float2 uv = float2((vid << 1) & 2, vid & 2);
+    o.pos = float4(uv * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f), 0.5f, 1.0f);
+    o.uv = uv * 2.0f - 0.5f;
+    return o;
+}
+float4 PSMain(VSOut i) : SV_TARGET { return tex.SampleLevel(samp, i.uv, 0.0f); }
+)";
+                ID3DBlob* vsB = nullptr; ID3DBlob* psB = nullptr;
+                ID3D11VertexShader* vsBdr = nullptr; ID3D11PixelShader* psBdr = nullptr;
+                if (CompileShader11(comp, kBorderHlsl, "VSMain", "vs_4_0", &vsB) &&
+                    CompileShader11(comp, kBorderHlsl, "PSMain", "ps_4_0", &psB)) {
+                    dev->CreateVertexShader(vsB->GetBufferPointer(), vsB->GetBufferSize(), nullptr, &vsBdr);
+                    dev->CreatePixelShader(psB->GetBufferPointer(), psB->GetBufferSize(), nullptr, &psBdr);
+                }
+                if (vsB) vsB->Release(); if (psB) psB->Release();
+
+                uint8_t texPx[4 * 4 * 4];
+                for (int i = 0; i < 16; i++) {
+                    texPx[i * 4 + 0] = (uint8_t)(panprobe::kBorderInside[0] * 255.0f + 0.5f);
+                    texPx[i * 4 + 1] = (uint8_t)(panprobe::kBorderInside[1] * 255.0f + 0.5f);
+                    texPx[i * 4 + 2] = (uint8_t)(panprobe::kBorderInside[2] * 255.0f + 0.5f);
+                    texPx[i * 4 + 3] = 255;
+                }
+                D3D11_TEXTURE2D_DESC td{};
+                td.Width = 4; td.Height = 4; td.MipLevels = 1; td.ArraySize = 1;
+                td.Format = DXGI_FORMAT_R8G8B8A8_UNORM; td.SampleDesc.Count = 1;
+                td.Usage = D3D11_USAGE_IMMUTABLE; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                D3D11_SUBRESOURCE_DATA init{ texPx, 16, 0 };
+                ID3D11Texture2D* srcTex = nullptr; ID3D11ShaderResourceView* srv = nullptr;
+                if (SUCCEEDED(dev->CreateTexture2D(&td, &init, &srcTex)) && srcTex) {
+                    dev->CreateShaderResourceView(srcTex, nullptr, &srv);
+                }
+
+                D3D11_SAMPLER_DESC sd{};
+                sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+                sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_BORDER;
+                sd.MaxLOD = D3D11_FLOAT32_MAX;
+                for (int c = 0; c < 4; c++) sd.BorderColor[c] = panprobe::kBorderCustom[c];
+                ID3D11SamplerState* sCustom = nullptr;
+                dev->CreateSamplerState(&sd, &sCustom);
+                for (int c = 0; c < 4; c++) sd.BorderColor[c] = panprobe::kBorderWhite[c];
+                ID3D11SamplerState* sWhite = nullptr;
+                dev->CreateSamplerState(&sd, &sWhite);
+
+                ID3D11RenderTargetView* rtv = nullptr;
+                ID3D11Texture2D* rtTex = CreateRtRgba8(dev, 64, 64, &rtv);
+
+                if (!vsBdr || !psBdr || !srv || !sCustom || !sWhite || !rtTex || !rtv) {
+                    r.skipped = true; r.reason = "border_setup_unsupported";
+                } else {
+                    auto drawAndRead = [&](ID3D11SamplerState* samp, std::vector<float>* out) -> bool {
+                        float clr[4] = { 0, 0, 0, 1 };
+                        ctx->ClearRenderTargetView(rtv, clr);
+                        ctx->OMSetRenderTargets(1, &rtv, nullptr);
+                        ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
+                        D3D11_VIEWPORT vp{ 0, 0, 64, 64, 0, 1 };
+                        ctx->RSSetViewports(1, &vp);
+                        ctx->IASetInputLayout(nullptr);
+                        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                        ctx->VSSetShader(vsBdr, nullptr, 0);
+                        ctx->PSSetShader(psBdr, nullptr, 0);
+                        ctx->PSSetShaderResources(0, 1, &srv);
+                        ctx->PSSetSamplers(0, 1, &samp);
+                        ctx->Draw(3, 0);
+                        ID3D11ShaderResourceView* nullSrv = nullptr;
+                        ctx->PSSetShaderResources(0, 1, &nullSrv);
+                        totalUploads++;
+                        std::vector<uint8_t> rgba;
+                        if (!ReadbackRgba8Tex(dev, ctx, rtTex, 64, 64, &rgba)) return false;
+                        *out = panprobe::Rgba8ToFloatRgba(rgba.data(), 64, 64);
+                        return true;
+                    };
+
+                    std::vector<float> fWhite, fCustom;
+                    if (!drawAndRead(sWhite, &fWhite) || !drawAndRead(sCustom, &fCustom)) {
+                        r.reason = "readback_failed"; r.max_delta = 1.0f;
+                    } else {
+                        float dInStd = panprobe::SampleDeltaRgba(fWhite, 64, 64, 32, 32, panprobe::kBorderInside);
+                        float dOutStd = panprobe::SampleDeltaRgba(fWhite, 64, 64, 4, 4, panprobe::kBorderWhite);
+                        float dIn = panprobe::SampleDeltaRgba(fCustom, 64, 64, 32, 32, panprobe::kBorderInside);
+                        float dOut = std::max(
+                            std::max(panprobe::SampleDeltaRgba(fCustom, 64, 64, 4, 4, panprobe::kBorderCustom),
+                                     panprobe::SampleDeltaRgba(fCustom, 64, 64, 60, 4, panprobe::kBorderCustom)),
+                            std::max(panprobe::SampleDeltaRgba(fCustom, 64, 64, 4, 60, panprobe::kBorderCustom),
+                                     panprobe::SampleDeltaRgba(fCustom, 64, 64, 60, 60, panprobe::kBorderCustom)));
+                        bool stdOk = (dInStd <= r.limit && dOutStd <= r.limit);
+                        char nb[96];
+                        std::snprintf(nb, sizeof(nb), "in=%.3f,out=%.3f,std_ok=%d", dIn, dOut, stdOk ? 1 : 0);
+                        r.note = nb;
+                        r.raw_min = dIn; r.raw_max = dOut;
+
+                        if (!stdOk || dIn > r.limit) {
+                            r.max_delta = std::max(dIn, std::max(dInStd, dOutStd));
+                            r.reason = "border_interior_or_std_mismatch";
+                            maybeDump11(r, fCustom, panprobe::BuildBorderTestRefRgba(64, 64), 64, 64);
+                        } else if (dOut <= r.limit) {
+                            r.max_delta = std::max(dIn, dOut);
+                        } else if (panprobe::MatchesBorderFallback(fCustom, 64, 64, 4, 4, panprobe::kBorderInside, 0.06f)) {
+                            r.skipped = true;
+                            r.reason = "custom_border_color_unsupported";
+                        } else {
+                            r.max_delta = dOut;
+                            r.reason = "border_color_mismatch";
+                            maybeDump11(r, fCustom, panprobe::BuildBorderTestRefRgba(64, 64), 64, 64);
+                        }
+                    }
+                }
+                if (rtv) rtv->Release(); if (rtTex) rtTex->Release();
+                if (sWhite) sWhite->Release(); if (sCustom) sCustom->Release();
+                if (srv) srv->Release(); if (srcTex) srcTex->Release();
+                if (psBdr) psBdr->Release(); if (vsBdr) vsBdr->Release();
+            }
+            r.ms = (int)(NowMs11() - t0);
+            recordRow(r, false);
+        }
+
+        // 8d. gs_layers_queries (SV_RenderTargetArrayIndex 4-slice + PIPELINE/SO_STATISTICS)
+        {
+            double t0 = NowMs11();
+            ResultRow r = makeRow("sim_d11_panprobe_gs_layers_queries", "PP_GS_LAYERS_QUERY", "RTArray_PipeSO_Stats", 64, 64, "dxvk", 0.03f);
+            r.layers = 4;
+            if (progress) progress->BeginCase(r.case_name, -1, "rtarray_queries");
+            if (!probe.hasStreamOutput || !probe.hasShaderModel5 || !comp) {
+                r.skipped = true; r.reason = !comp ? "d3dcompiler_unavailable" : "gs_layers_unsupported";
+            } else {
+                static const char* kGsLayersHlsl = R"(
+struct VSOut { float4 pos : SV_POSITION; uint layer : TEXCOORD0; };
+struct GSOut { float4 pos : SV_POSITION; float4 col : COLOR0; uint rtIdx : SV_RenderTargetArrayIndex; };
+VSOut VSMain(uint vid : SV_VertexID) {
+    VSOut o;
+    o.pos = float4(0, 0, 0.5f, 1.0f);
+    o.layer = vid;
+    return o;
+}
+[maxvertexcount(3)]
+void GSMain(point VSOut inp[1], inout TriangleStream<GSOut> stream) {
+    uint l = inp[0].layer;
+    float4 pal[4] = {
+        float4(0.90f, 0.15f, 0.15f, 1.0f),
+        float4(0.15f, 0.85f, 0.20f, 1.0f),
+        float4(0.15f, 0.35f, 0.92f, 1.0f),
+        float4(0.92f, 0.78f, 0.15f, 1.0f)
+    };
+    float2 p[3] = { float2(-1, -1), float2(-1, 3), float2(3, -1) };
+    [unroll] for (uint k = 0; k < 3; k++) {
+        GSOut g;
+        g.pos = float4(p[k], 0.5f, 1.0f);
+        g.col = pal[l & 3u];
+        g.rtIdx = l & 3u;
+        stream.Append(g);
+    }
+    stream.RestartStrip();
+}
+float4 PSMain(GSOut i) : SV_TARGET { return i.col; }
+)";
+                ID3DBlob* vsB = nullptr; ID3DBlob* gsB = nullptr; ID3DBlob* psB = nullptr;
+                ID3D11VertexShader* vsG = nullptr; ID3D11GeometryShader* gsG = nullptr;
+                ID3D11GeometryShader* gsSo = nullptr; ID3D11PixelShader* psG = nullptr;
+                if (CompileShader11(comp, kGsLayersHlsl, "VSMain", "vs_5_0", &vsB) &&
+                    CompileShader11(comp, kGsLayersHlsl, "GSMain", "gs_5_0", &gsB) &&
+                    CompileShader11(comp, kGsLayersHlsl, "PSMain", "ps_5_0", &psB)) {
+                    dev->CreateVertexShader(vsB->GetBufferPointer(), vsB->GetBufferSize(), nullptr, &vsG);
+                    dev->CreateGeometryShader(gsB->GetBufferPointer(), gsB->GetBufferSize(), nullptr, &gsG);
+                    D3D11_SO_DECLARATION_ENTRY soDecl{ 0, "SV_POSITION", 0, 0, 4, 0 };
+                    UINT soStride = 16;
+                    dev->CreateGeometryShaderWithStreamOutput(
+                        gsB->GetBufferPointer(), gsB->GetBufferSize(), &soDecl, 1, &soStride, 1,
+                        D3D11_SO_NO_RASTERIZED_STREAM, nullptr, &gsSo);
+                    dev->CreatePixelShader(psB->GetBufferPointer(), psB->GetBufferSize(), nullptr, &psG);
+                }
+                if (vsB) vsB->Release(); if (gsB) gsB->Release(); if (psB) psB->Release();
+
+                D3D11_QUERY_DESC qPipeD{ D3D11_QUERY_PIPELINE_STATISTICS, 0 };
+                D3D11_QUERY_DESC qSoD{ D3D11_QUERY_SO_STATISTICS, 0 };
+                ID3D11Query* qPipe = nullptr; ID3D11Query* qSo = nullptr;
+                dev->CreateQuery(&qPipeD, &qPipe);
+                dev->CreateQuery(&qSoD, &qSo);
+
+                D3D11_TEXTURE2D_DESC ad{};
+                ad.Width = 64; ad.Height = 64; ad.MipLevels = 1; ad.ArraySize = 4;
+                ad.Format = DXGI_FORMAT_R8G8B8A8_UNORM; ad.SampleDesc.Count = 1;
+                ad.Usage = D3D11_USAGE_DEFAULT; ad.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+                ID3D11Texture2D* arrTex = nullptr; ID3D11RenderTargetView* arrRtv = nullptr;
+                if (SUCCEEDED(dev->CreateTexture2D(&ad, nullptr, &arrTex)) && arrTex) {
+                    D3D11_RENDER_TARGET_VIEW_DESC rtvd{};
+                    rtvd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                    rtvd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DARRAY;
+                    rtvd.Texture2DArray.MipSlice = 0; rtvd.Texture2DArray.FirstArraySlice = 0; rtvd.Texture2DArray.ArraySize = 4;
+                    dev->CreateRenderTargetView(arrTex, &rtvd, &arrRtv);
+                }
+                D3D11_BUFFER_DESC sobd{ 256, D3D11_USAGE_DEFAULT, D3D11_BIND_STREAM_OUTPUT, 0, 0, 0 };
+                ID3D11Buffer* soBuf = nullptr;
+                dev->CreateBuffer(&sobd, nullptr, &soBuf);
+
+                D3D11_TEXTURE2D_DESC sd{};
+                sd.Width = 64; sd.Height = 64; sd.MipLevels = 1; sd.ArraySize = 1;
+                sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM; sd.SampleDesc.Count = 1;
+                sd.Usage = D3D11_USAGE_STAGING; sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                ID3D11Texture2D* stg = nullptr;
+                dev->CreateTexture2D(&sd, nullptr, &stg);
+
+                if (!vsG || !gsG || !psG || !qPipe || !arrTex || !arrRtv || !stg) {
+                    r.skipped = true; r.reason = "gs_layers_setup_unsupported";
+                } else {
+                    float clr[4] = { 0, 0, 0, 1 };
+                    ctx->ClearRenderTargetView(arrRtv, clr);
+                    ctx->OMSetRenderTargets(1, &arrRtv, nullptr);
+                    D3D11_VIEWPORT vp{ 0, 0, 64, 64, 0, 1 };
+                    ctx->RSSetViewports(1, &vp);
+                    ctx->IASetInputLayout(nullptr);
+                    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
+                    ctx->VSSetShader(vsG, nullptr, 0);
+                    ctx->GSSetShader(gsG, nullptr, 0);
+                    ctx->PSSetShader(psG, nullptr, 0);
+                    ctx->Begin(qPipe);
+                    ctx->Draw(4, 0);
+                    ctx->End(qPipe);
+                    totalUploads++;
+
+                    UINT64 soPrims = 0;
+                    if (gsSo && soBuf && qSo) {
+                        UINT zeroOff = 0;
+                        ctx->SOSetTargets(1, &soBuf, &zeroOff);
+                        ctx->GSSetShader(gsSo, nullptr, 0);
+                        ctx->PSSetShader(nullptr, nullptr, 0);
+                        ctx->Begin(qSo);
+                        ctx->Draw(4, 0);
+                        ctx->End(qSo);
+                        ID3D11Buffer* nullSo = nullptr;
+                        ctx->SOSetTargets(1, &nullSo, &zeroOff);
+                        D3D11_QUERY_DATA_SO_STATISTICS soData{};
+                        double w0 = NowMs11();
+                        while (ctx->GetData(qSo, &soData, sizeof(soData), 0) == S_FALSE && (NowMs11() - w0) < 2000.0) Sleep(1);
+                        soPrims = (UINT64)soData.NumPrimitivesWritten;
+                    }
+                    ctx->GSSetShader(nullptr, nullptr, 0);
+
+                    D3D11_QUERY_DATA_PIPELINE_STATISTICS pData{};
+                    double w1 = NowMs11();
+                    while (ctx->GetData(qPipe, &pData, sizeof(pData), 0) == S_FALSE && (NowMs11() - w1) < 2000.0) Sleep(1);
+
+                    auto readSlice = [&](UINT sliceIdx, std::vector<float>* out) -> bool {
+                        ctx->CopySubresourceRegion(stg, 0, 0, 0, 0, arrTex, sliceIdx, nullptr);
+                        D3D11_MAPPED_SUBRESOURCE ms{};
+                        if (FAILED(ctx->Map(stg, 0, D3D11_MAP_READ, 0, &ms)) || !ms.pData) return false;
+                        std::vector<uint8_t> tmp(64u * 64u * 4u);
+                        const uint8_t* src = static_cast<const uint8_t*>(ms.pData);
+                        for (int y = 0; y < 64; y++) std::memcpy(tmp.data() + (size_t)y * 256u, src + (size_t)y * ms.RowPitch, 256u);
+                        ctx->Unmap(stg, 0);
+                        *out = panprobe::Rgba8ToFloatRgba(tmp.data(), 64, 64);
+                        return true;
+                    };
+
+                    std::vector<float> s0, s3;
+                    if (!readSlice(0, &s0) || !readSlice(3, &s3)) {
+                        r.reason = "readback_failed"; r.max_delta = 1.0f;
+                    } else {
+                        float dL0 = panprobe::SampleDeltaRgb(s0, 64, 64, 32, 32, panprobe::kLayerColors[0]);
+                        float dL3 = panprobe::SampleDeltaRgb(s3, 64, 64, 32, 32, panprobe::kLayerColors[3]);
+                        r.raw_min = std::min(dL0, dL3);
+                        r.raw_max = std::max(dL0, dL3);
+                        r.max_delta = r.raw_max;
+                        char nb[128];
+                        std::snprintf(nb, sizeof(nb), "l0=%.3f,l3=%.3f,gs_prims=%llu,so_prims=%llu",
+                                      dL0, dL3, (unsigned long long)pData.GSPrimitives, (unsigned long long)soPrims);
+                        r.note = nb;
+                        if (pData.GSPrimitives < 4) {
+                            r.max_delta = 1.0f; r.reason = "gs_pipe_stats_mismatch";
+                        } else if (r.max_delta > r.limit) {
+                            r.reason = "rt_array_layer_mismatch";
+                            maybeDump11(r, s3, panprobe::BuildSolidRefRgba(64, 64, panprobe::kLayerColors[3]), 64, 64);
+                        }
+                    }
+                }
+                if (stg) stg->Release(); if (soBuf) soBuf->Release();
+                if (arrRtv) arrRtv->Release(); if (arrTex) arrTex->Release();
+                if (qSo) qSo->Release(); if (qPipe) qPipe->Release();
+                if (psG) psG->Release(); if (gsSo) gsSo->Release(); if (gsG) gsG->Release(); if (vsG) vsG->Release();
+            }
+            r.ms = (int)(NowMs11() - t0);
+            recordRow(r, false);
+        }
+
+        // 8e. large_draw (High-Vertex >= 65536 32-bit Index Buffer + Multi-Draw Loop)
+        {
+            double t0 = NowMs11();
+            ResultRow r = makeRow("sim_d11_panprobe_large_draw", "PP_LARGE_DRAW", "Index32_MultiDraw", 64, 64, "dxvk", 0.03f);
+            if (progress) progress->BeginCase(r.case_name, -1, "index32_loop");
+            const bool isHeavy = (opt.heavy || opt.dx12_heavy);
+            const int gridN = isHeavy ? 180 : 108; // 108x108 quads = 11,664 quads = 69,984 indices (>= 65536)
+            const int drawLoops = isHeavy ? 8 : 4;
+            struct LVert { float x, y; };
+            std::vector<LVert> verts((size_t)(gridN + 1) * (size_t)(gridN + 1));
+            for (int y = 0; y <= gridN; y++) {
+                float ny = 1.0f - 2.0f * ((float)y / (float)gridN);
+                for (int x = 0; x <= gridN; x++) {
+                    float nx = -1.0f + 2.0f * ((float)x / (float)gridN);
+                    verts[(size_t)y * (size_t)(gridN + 1) + (size_t)x] = { nx, ny };
+                }
+            }
+            std::vector<uint32_t> indices;
+            indices.reserve((size_t)gridN * (size_t)gridN * 6u);
+            for (int y = 0; y < gridN; y++) {
+                for (int x = 0; x < gridN; x++) {
+                    uint32_t i00 = (uint32_t)(y * (gridN + 1) + x);
+                    uint32_t i10 = i00 + 1u;
+                    uint32_t i01 = i00 + (uint32_t)(gridN + 1);
+                    uint32_t i11 = i01 + 1u;
+                    indices.push_back(i00); indices.push_back(i10); indices.push_back(i11);
+                    indices.push_back(i00); indices.push_back(i11); indices.push_back(i01);
+                }
+            }
+
+            static const char* kLdHlsl = R"(
+cbuffer CB0 : register(b0) { float4 uColor; };
+struct VSIn { float2 pos : POSITION; };
+float4 VSMain(VSIn i) : SV_POSITION { return float4(i.pos, 0.5f, 1.0f); }
+float4 PSMain() : SV_TARGET { return uColor; }
+)";
+            ID3DBlob* vsB = nullptr; ID3DBlob* psB = nullptr;
+            ID3D11VertexShader* vsL = nullptr; ID3D11PixelShader* psL = nullptr; ID3D11InputLayout* ilL = nullptr;
+            if (comp && CompileShader11(comp, kLdHlsl, "VSMain", "vs_4_0", &vsB) &&
+                CompileShader11(comp, kLdHlsl, "PSMain", "ps_4_0", &psB)) {
+                dev->CreateVertexShader(vsB->GetBufferPointer(), vsB->GetBufferSize(), nullptr, &vsL);
+                dev->CreatePixelShader(psB->GetBufferPointer(), psB->GetBufferSize(), nullptr, &psL);
+                D3D11_INPUT_ELEMENT_DESC elem{ "POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0 };
+                dev->CreateInputLayout(&elem, 1, vsB->GetBufferPointer(), vsB->GetBufferSize(), &ilL);
+            }
+            if (vsB) vsB->Release(); if (psB) psB->Release();
+
+            ID3D11Buffer* vb = nullptr; ID3D11Buffer* ib = nullptr; ID3D11Buffer* cb = nullptr;
+            D3D11_BUFFER_DESC vbd{ (UINT)(verts.size() * sizeof(LVert)), D3D11_USAGE_IMMUTABLE, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0 };
+            D3D11_SUBRESOURCE_DATA vbi{ verts.data(), 0, 0 };
+            dev->CreateBuffer(&vbd, &vbi, &vb);
+            D3D11_BUFFER_DESC ibd{ (UINT)(indices.size() * sizeof(uint32_t)), D3D11_USAGE_IMMUTABLE, D3D11_BIND_INDEX_BUFFER, 0, 0, 0 };
+            D3D11_SUBRESOURCE_DATA ibi{ indices.data(), 0, 0 };
+            dev->CreateBuffer(&ibd, &ibi, &ib);
+            D3D11_BUFFER_DESC cbd{ 16, D3D11_USAGE_IMMUTABLE, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
+            float colVal[4] = { panprobe::kLargeDrawColor[0], panprobe::kLargeDrawColor[1], panprobe::kLargeDrawColor[2], panprobe::kLargeDrawColor[3] };
+            D3D11_SUBRESOURCE_DATA cbi{ colVal, 0, 0 };
+            dev->CreateBuffer(&cbd, &cbi, &cb);
+            ID3D11RenderTargetView* rtv = nullptr;
+            ID3D11Texture2D* rtTex = CreateRtRgba8(dev, 64, 64, &rtv);
+
+            if (!vsL || !psL || !ilL || !vb || !ib || !cb || !rtTex || !rtv) {
+                r.reason = "large_draw_setup_failed"; r.max_delta = 1.0f;
+            } else {
+                float clr[4] = { 0, 0, 0, 1 };
+                ctx->ClearRenderTargetView(rtv, clr);
+                ctx->OMSetRenderTargets(1, &rtv, nullptr);
+                D3D11_VIEWPORT vp{ 0, 0, 64, 64, 0, 1 };
+                ctx->RSSetViewports(1, &vp);
+                ctx->IASetInputLayout(ilL);
+                UINT stride = sizeof(LVert), off = 0;
+                ctx->IASetVertexBuffers(0, 1, &vb, &stride, &off);
+                ctx->IASetIndexBuffer(ib, DXGI_FORMAT_R32_UINT, 0);
+                ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                ctx->VSSetShader(vsL, nullptr, 0);
+                ctx->PSSetShader(psL, nullptr, 0);
+                ctx->PSSetConstantBuffers(0, 1, &cb);
+                for (int d = 0; d < drawLoops; d++) {
+                    if (progress) {
+                        char sb[32]; std::snprintf(sb, sizeof(sb), "draw %d/%d", d + 1, drawLoops);
+                        progress->Heartbeat(sb);
+                    }
+                    ctx->DrawIndexed((UINT)indices.size(), 0, 0);
+                    totalUploads++;
+                }
+                std::vector<uint8_t> rgba;
+                if (ReadbackRgba8Tex(dev, ctx, rtTex, 64, 64, &rgba)) {
+                    std::vector<float> fgpu = panprobe::Rgba8ToFloatRgba(rgba.data(), 64, 64);
+                    float dC = panprobe::SampleDeltaRgb(fgpu, 64, 64, 32, 32, panprobe::kLargeDrawColor);
+                    float dA = panprobe::SampleDeltaRgb(fgpu, 64, 64, 8, 8, panprobe::kLargeDrawColor);
+                    float dB = panprobe::SampleDeltaRgb(fgpu, 64, 64, 56, 56, panprobe::kLargeDrawColor);
+                    r.raw_min = std::min(dC, std::min(dA, dB));
+                    r.raw_max = std::max(dC, std::max(dA, dB));
+                    r.max_delta = r.raw_max;
+                    if (r.max_delta > r.limit) {
+                        r.reason = "large_draw_mismatch";
+                        maybeDump11(r, fgpu, panprobe::BuildSolidRefRgba(64, 64, panprobe::kLargeDrawColor), 64, 64);
+                    }
+                } else {
+                    r.reason = "readback_failed"; r.max_delta = 1.0f;
+                }
+            }
+            if (rtv) rtv->Release(); if (rtTex) rtTex->Release();
+            if (cb) cb->Release(); if (ib) ib->Release(); if (vb) vb->Release();
+            if (ilL) ilL->Release(); if (psL) psL->Release(); if (vsL) vsL->Release();
+            r.ms = (int)(NowMs11() - t0);
+            char nb[96];
+            std::snprintf(nb, sizeof(nb), "draws=%d,idx=%u,ms=%d", drawLoops, (unsigned)indices.size(), r.ms);
+            r.note = nb;
+            recordRow(r, false);
+        }
+
+        // 8f. tess_perf (Quad-Domain fractional_even Tessellation Low vs High, capability-gated)
+        {
+            double t0 = NowMs11();
+            ResultRow r = makeRow("sim_d11_panprobe_tess_perf", "PP_TESS_PERF", "QuadFracEven_LowHigh", 64, 64, "dxvk", 0.03f);
+            if (progress) progress->BeginCase(r.case_name, -1, "quad_frac_even");
+            if (!probe.hasTessellation || !comp) {
+                r.skipped = true; r.reason = probe.hasTessellation ? "d3dcompiler_unavailable" : "tessellation_unsupported";
+                recordRow(r, false);
+            } else {
+                static const char* kQuadTessHlsl = R"(
+cbuffer CB0 : register(b0) { float tessFactor; float3 _pad; };
+struct VSOut { float3 pos : POSITION; };
+VSOut VSMain(uint vid : SV_VertexID) {
+    float2 p[4] = { float2(-1, 1), float2(1, 1), float2(-1, -1), float2(1, -1) };
+    VSOut o; o.pos = float3(p[vid & 3u], 0.5f); return o;
+}
+struct HSConst { float edges[4] : SV_TessFactor; float inside[2] : SV_InsideTessFactor; };
+HSConst HSConstFn() {
+    HSConst c;
+    c.edges[0] = tessFactor; c.edges[1] = tessFactor; c.edges[2] = tessFactor; c.edges[3] = tessFactor;
+    c.inside[0] = tessFactor; c.inside[1] = tessFactor;
+    return c;
+}
+[domain("quad")]
+[partitioning("fractional_even")]
+[outputtopology("triangle_cw")]
+[outputcontrolpoints(4)]
+[patchconstantfunc("HSConstFn")]
+VSOut HSMain(InputPatch<VSOut, 4> patch, uint pid : SV_OutputControlPointID) {
+    return patch[pid];
+}
+struct DSOut { float4 pos : SV_POSITION; };
+[domain("quad")]
+DSOut DSMain(HSConst c, float2 uv : SV_DomainLocation, const OutputPatch<VSOut, 4> p) {
+    float3 top = lerp(p[0].pos, p[1].pos, uv.x);
+    float3 bot = lerp(p[2].pos, p[3].pos, uv.x);
+    DSOut o; o.pos = float4(lerp(top, bot, uv.y), 1.0f); return o;
+}
+float4 PSMain(DSOut i) : SV_TARGET { return float4(0.30f, 0.62f, 0.92f, 1.0f); }
+)";
+                ID3DBlob* vsB = nullptr; ID3DBlob* hsB = nullptr; ID3DBlob* dsB = nullptr; ID3DBlob* psB = nullptr;
+                ID3D11VertexShader* vsT = nullptr; ID3D11HullShader* hsT = nullptr;
+                ID3D11DomainShader* dsT = nullptr; ID3D11PixelShader* psT = nullptr;
+                if (CompileShader11(comp, kQuadTessHlsl, "VSMain", "vs_5_0", &vsB) &&
+                    CompileShader11(comp, kQuadTessHlsl, "HSMain", "hs_5_0", &hsB) &&
+                    CompileShader11(comp, kQuadTessHlsl, "DSMain", "ds_5_0", &dsB) &&
+                    CompileShader11(comp, kQuadTessHlsl, "PSMain", "ps_5_0", &psB)) {
+                    dev->CreateVertexShader(vsB->GetBufferPointer(), vsB->GetBufferSize(), nullptr, &vsT);
+                    dev->CreateHullShader(hsB->GetBufferPointer(), hsB->GetBufferSize(), nullptr, &hsT);
+                    dev->CreateDomainShader(dsB->GetBufferPointer(), dsB->GetBufferSize(), nullptr, &dsT);
+                    dev->CreatePixelShader(psB->GetBufferPointer(), psB->GetBufferSize(), nullptr, &psT);
+                }
+                if (vsB) vsB->Release(); if (hsB) hsB->Release(); if (dsB) dsB->Release(); if (psB) psB->Release();
+
+                if (!vsT || !hsT || !dsT || !psT) {
+                    r.skipped = true; r.reason = "quad_tessellation_unsupported";
+                } else {
+                    D3D11_BUFFER_DESC cbd{ 16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
+                    ID3D11Buffer* cb = nullptr;
+                    dev->CreateBuffer(&cbd, nullptr, &cb);
+                    ID3D11RenderTargetView* rtv = nullptr;
+                    ID3D11Texture2D* rtTex = CreateRtRgba8(dev, 64, 64, &rtv);
+                    if (!cb || !rtTex || !rtv) {
+                        r.reason = "tess_perf_setup_failed"; r.max_delta = 1.0f;
+                    } else {
+                        auto runTessPass = [&](float factor, int draws, std::vector<float>* out, double* elapsedMs) -> bool {
+                            double ts = NowMs11();
+                            float clr[4] = { 0, 0, 0, 1 };
+                            ctx->ClearRenderTargetView(rtv, clr);
+                            ctx->OMSetRenderTargets(1, &rtv, nullptr);
+                            D3D11_VIEWPORT vp{ 0, 0, 64, 64, 0, 1 };
+                            ctx->RSSetViewports(1, &vp);
+                            ctx->IASetInputLayout(nullptr);
+                            ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_4_CONTROL_POINT_PATCHLIST);
+                            float cbData[4] = { factor, 0, 0, 0 };
+                            ctx->UpdateSubresource(cb, 0, nullptr, cbData, 0, 0);
+                            ctx->VSSetShader(vsT, nullptr, 0);
+                            ctx->HSSetShader(hsT, nullptr, 0);
+                            ctx->HSSetConstantBuffers(0, 1, &cb);
+                            ctx->DSSetShader(dsT, nullptr, 0);
+                            ctx->PSSetShader(psT, nullptr, 0);
+                            for (int d = 0; d < draws; d++) {
+                                ctx->Draw(4, 0);
+                                totalUploads++;
+                            }
+                            ctx->HSSetShader(nullptr, nullptr, 0);
+                            ctx->DSSetShader(nullptr, nullptr, 0);
+                            std::vector<uint8_t> rgba;
+                            bool ok = ReadbackRgba8Tex(dev, ctx, rtTex, 64, 64, &rgba);
+                            *elapsedMs = NowMs11() - ts;
+                            if (ok) *out = panprobe::Rgba8ToFloatRgba(rgba.data(), 64, 64);
+                            return ok;
+                        };
+                        std::vector<float> fLow, fHigh;
+                        double lowMs = 0.0, highMs = 0.0;
+                        float highFactor = (opt.heavy || opt.dx12_heavy) ? 32.0f : 16.0f;
+                        if (progress) progress->Heartbeat("tess_low");
+                        bool okA = runTessPass(2.0f, 4, &fLow, &lowMs);
+                        if (progress) progress->Heartbeat("tess_high");
+                        bool okB = runTessPass(highFactor, 4, &fHigh, &highMs);
+                        if (!okA || !okB) {
+                            r.reason = "readback_failed"; r.max_delta = 1.0f;
+                        } else {
+                            float dL = panprobe::SampleDeltaRgb(fLow, 64, 64, 32, 32, panprobe::kTessQuadColor);
+                            float dH = panprobe::SampleDeltaRgb(fHigh, 64, 64, 32, 32, panprobe::kTessQuadColor);
+                            r.raw_min = std::min(dL, dH);
+                            r.raw_max = std::max(dL, dH);
+                            r.max_delta = r.raw_max;
+                            char nb[96];
+                            std::snprintf(nb, sizeof(nb), "low_ms=%.2f,high_ms=%.2f,f=%.0f", lowMs, highMs, highFactor);
+                            r.note = nb;
+                            if (r.max_delta > r.limit) {
+                                r.reason = "tess_quad_mismatch";
+                                maybeDump11(r, fHigh, panprobe::BuildSolidRefRgba(64, 64, panprobe::kTessQuadColor), 64, 64);
+                            }
+                        }
+                    }
+                    if (rtv) rtv->Release(); if (rtTex) rtTex->Release(); if (cb) cb->Release();
+                }
+                if (vsT) vsT->Release(); if (hsT) hsT->Release(); if (dsT) dsT->Release(); if (psT) psT->Release();
+                r.ms = (int)(NowMs11() - t0);
+                recordRow(r, false);
+            }
+        }
+
+        // 8g. bc_perf (Cold Mipmapped BC Upload vs Warm Sampling Burst + CaseThreshold Pixel Check)
+        {
+            double t0 = NowMs11();
+            ResultRow r = makeRow("sim_d11_panprobe_bc_perf", "PP_BC_PERF", "MipChain_ColdWarmBC", 64, 64, "dxvk", 0.04f);
+            r.mips = 7;
+            if (progress) progress->BeginCase(r.case_name, -1, "mipchain");
+            if (!comp) {
+                r.skipped = true; r.reason = "d3dcompiler_unavailable";
+                recordRow(r, false);
+            } else {
+                static const char* kBcPerfHlsl = R"(
+cbuffer CB0 : register(b0) { float mipLod; float3 _pad; };
+Texture2D<float4> tex : register(t0);
+SamplerState samp : register(s0);
+struct VSOut { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+VSOut VSMain(uint vid : SV_VertexID) {
+    VSOut o;
+    float2 uv = float2((vid << 1) & 2, vid & 2);
+    o.pos = float4(uv * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f), 0.5f, 1.0f);
+    o.uv = uv;
+    return o;
+}
+float4 PSMain(VSOut i) : SV_TARGET { return tex.SampleLevel(samp, i.uv, mipLod); }
+)";
+                ID3DBlob* vsB = nullptr; ID3DBlob* psB = nullptr;
+                ID3D11VertexShader* vsBc = nullptr; ID3D11PixelShader* psBc = nullptr;
+                if (CompileShader11(comp, kBcPerfHlsl, "VSMain", "vs_4_0", &vsB) &&
+                    CompileShader11(comp, kBcPerfHlsl, "PSMain", "ps_4_0", &psB)) {
+                    dev->CreateVertexShader(vsB->GetBufferPointer(), vsB->GetBufferSize(), nullptr, &vsBc);
+                    dev->CreatePixelShader(psB->GetBufferPointer(), psB->GetBufferSize(), nullptr, &psBc);
+                }
+                if (vsB) vsB->Release(); if (psB) psB->Release();
+
+                struct BcCandidate { Fmt fmt; DXGI_FORMAT dx; const char* name; };
+                const BcCandidate kCands[3] = {
+                    { FMT_BC1, DXGI_FORMAT_BC1_UNORM, "BC1_UNORM" },
+                    { FMT_BC3, DXGI_FORMAT_BC3_UNORM, "BC3_UNORM" },
+                    { FMT_BC7, DXGI_FORMAT_BC7_UNORM, "BC7_UNORM" },
+                };
+                std::vector<BcCandidate> active;
+                for (const auto& c : kCands) {
+                    if (FormatEnabled(opt, c.name) && CheckDxgiSupport11(dev, c.dx)) active.push_back(c);
+                }
+                if (active.empty()) {
+                    for (const auto& c : kCands) {
+                        if (CheckDxgiSupport11(dev, c.dx)) active.push_back(c);
+                    }
+                }
+
+                D3D11_BUFFER_DESC cbd{ 16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
+                ID3D11Buffer* cb = nullptr;
+                dev->CreateBuffer(&cbd, nullptr, &cb);
+                D3D11_SAMPLER_DESC sd{};
+                sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+                sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+                sd.MaxLOD = D3D11_FLOAT32_MAX;
+                ID3D11SamplerState* sampPt = nullptr;
+                dev->CreateSamplerState(&sd, &sampPt);
+                ID3D11RenderTargetView* rtv = nullptr;
+                ID3D11Texture2D* rtTex = CreateRtRgba8(dev, 64, 64, &rtv);
+
+                if (!vsBc || !psBc || !cb || !sampPt || !rtTex || !rtv || active.empty()) {
+                    r.skipped = active.empty();
+                    r.reason = active.empty() ? "bc_perf_formats_unsupported" : "bc_perf_setup_failed";
+                    if (!r.skipped) r.max_delta = 1.0f;
+                } else {
+                    const auto mipChain = BuildMipChainFromMip0RGBA(64, 64, 7);
+                    const int warmDraws = (opt.heavy || opt.dx12_heavy) ? 24 : 12;
+                    double coldMs = 0.0, warmMs = 0.0;
+                    float worstDelta = 0.0f;
+                    float worstLimit = CaseThreshold(FMT_BC1, 64, 64, false);
+                    bool dumped = false;
+
+                    for (size_t fi = 0; fi < active.size(); fi++) {
+                        const auto& c = active[fi];
+                        if (progress) progress->Heartbeat(c.name);
+                        const int bpb = FmtBlockBytes(c.fmt);
+                        std::vector<std::vector<uint8_t>> encodedMips(mipChain.size());
+                        std::vector<D3D11_SUBRESOURCE_DATA> subData(mipChain.size());
+                        for (size_t m = 0; m < mipChain.size(); m++) {
+                            encodedMips[m] = panprobe::EncodePanProbeBcLevel(c.fmt, mipChain[m]);
+                            int bx = std::max(1, (mipChain[m].w + 3) / 4);
+                            subData[m].pSysMem = encodedMips[m].data();
+                            subData[m].SysMemPitch = (UINT)(bx * bpb);
+                            subData[m].SysMemSlicePitch = 0;
+                        }
+
+                        double tCold = NowMs11();
+                        D3D11_TEXTURE2D_DESC td{};
+                        td.Width = 64; td.Height = 64; td.MipLevels = 7; td.ArraySize = 1;
+                        td.Format = c.dx; td.SampleDesc.Count = 1;
+                        td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                        ID3D11Texture2D* bcTex = nullptr;
+                        ID3D11ShaderResourceView* bcSrv = nullptr;
+                        if (SUCCEEDED(dev->CreateTexture2D(&td, subData.data(), &bcTex)) && bcTex) {
+                            dev->CreateShaderResourceView(bcTex, nullptr, &bcSrv);
+                        }
+                        totalUploads += 7;
+                        if (!bcTex || !bcSrv) {
+                            worstDelta = 1.0f; r.reason = "bc_perf_tex_failed";
+                            if (bcTex) bcTex->Release();
+                            break;
+                        }
+
+                        auto drawLodAndRead = [&](float lod, int repeats, std::vector<float>* out) -> bool {
+                            D3D11_VIEWPORT vp{ 0, 0, 64, 64, 0, 1 };
+                            ctx->RSSetViewports(1, &vp);
+                            ctx->OMSetRenderTargets(1, &rtv, nullptr);
+                            ctx->IASetInputLayout(nullptr);
+                            ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                            float lodBuf[4] = { lod, 0, 0, 0 };
+                            ctx->UpdateSubresource(cb, 0, nullptr, lodBuf, 0, 0);
+                            ctx->VSSetShader(vsBc, nullptr, 0);
+                            ctx->PSSetShader(psBc, nullptr, 0);
+                            ctx->PSSetConstantBuffers(0, 1, &cb);
+                            ctx->PSSetShaderResources(0, 1, &bcSrv);
+                            ctx->PSSetSamplers(0, 1, &sampPt);
+                            for (int rep = 0; rep < repeats; rep++) ctx->Draw(3, 0);
+                            ID3D11ShaderResourceView* nullSrv = nullptr;
+                            ctx->PSSetShaderResources(0, 1, &nullSrv);
+                            std::vector<uint8_t> rgba;
+                            if (!ReadbackRgba8Tex(dev, ctx, rtTex, 64, 64, &rgba)) return false;
+                            if (out) *out = panprobe::Rgba8ToFloatRgba(rgba.data(), 64, 64);
+                            return true;
+                        };
+
+                        std::vector<float> fMip0, fMipLast;
+                        bool coldOk = drawLodAndRead(0.0f, 1, &fMip0);
+                        coldMs += (NowMs11() - tCold);
+
+                        double tWarm = NowMs11();
+                        bool warmOk = drawLodAndRead(6.0f, warmDraws, &fMipLast);
+                        warmMs += (NowMs11() - tWarm);
+
+                        bcSrv->Release();
+                        bcTex->Release();
+
+                        if (!coldOk || !warmOk) {
+                            worstDelta = 1.0f; r.reason = "readback_failed"; break;
+                        }
+
+                        RefImage ref0;
+                        int bx0 = std::max(1, (64 + 3) / 4);
+                        DecodeReference(c.fmt, encodedMips[0].data(), encodedMips[0].size(),
+                                        64, 64, bx0 * bpb, &ref0);
+                        unsigned chans = (c.fmt == FMT_BC1) ? ChannelsRGB() : ChannelsRGBA();
+                        Delta d0 = ComputeDelta(fMip0.data(), 64, 64, 256, ref0, chans, SNORM_NONE);
+                        float m0Delta = std::max(d0.max_v[0], std::max(d0.max_v[1], d0.max_v[2]));
+                        if (chans & 8u) m0Delta = std::max(m0Delta, d0.max_v[3]);
+                        float m0Lim = CaseThreshold(c.fmt, 64, 64, false);
+
+                        // Also validate mip-last (1x1) at center pixel vs decoded mip-6
+                        RefImage refLast;
+                        DecodeReference(c.fmt, encodedMips.back().data(), encodedMips.back().size(),
+                                        1, 1, bpb, &refLast);
+                        float mLastDelta = panprobe::SampleDeltaRgb(fMipLast, 64, 64, 32, 32, refLast.rgba.data());
+                        float mLastLim = OddEdgeRingThreshold(c.fmt, 1, 1, false);
+
+                        float caseDelta = (mLastDelta > mLastLim) ? std::max(m0Delta, mLastDelta) : m0Delta;
+                        float caseLim = (mLastDelta > mLastLim) ? mLastLim : m0Lim;
+                        if (caseDelta > worstDelta) {
+                            worstDelta = caseDelta;
+                            worstLimit = caseLim;
+                        }
+                        if (m0Delta > m0Lim && !dumped) {
+                            dumped = true;
+                            maybeDump11(r, fMip0, ref0.rgba, 64, 64);
+                        }
+                    }
+
+                    r.limit = worstLimit;
+                    r.raw_min = 0.0f;
+                    r.raw_max = worstDelta;
+                    r.max_delta = worstDelta;
+                    if (r.max_delta > r.limit && r.reason.empty()) r.reason = "bc_perf_mip_mismatch";
+                    char nb[128];
+                    std::snprintf(nb, sizeof(nb), "cold_ms=%.2f,warm_ms=%.2f,fmts=%u",
+                                  coldMs, warmMs, (unsigned)active.size());
+                    if (!r.note.empty()) r.note += ",";
+                    r.note += nb;
+                }
+                if (rtv) rtv->Release(); if (rtTex) rtTex->Release();
+                if (sampPt) sampPt->Release(); if (cb) cb->Release();
+                if (psBc) psBc->Release(); if (vsBc) vsBc->Release();
+                r.ms = (int)(NowMs11() - t0);
+                recordRow(r, false);
+            }
+        }
     }
 
     if (vsQuad) vsQuad->Release(); if (psQuad) psQuad->Release();

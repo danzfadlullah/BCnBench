@@ -1,4 +1,4 @@
-// bcn_dxvk_d3d11.hpp — Direct3D 11 DXVK Feature Probe & Phase D11-0..D11-7 Simulation Suite
+// bcn_dxvk_d3d11.hpp — Direct3D 11 DXVK Feature Probe & Phase D11-0..D11-8 Simulation Suite
 #pragma once
 
 #define WIN32_LEAN_AND_MEAN
@@ -10,6 +10,7 @@
 #include "bcn_options.hpp"
 #include "bcn_result.hpp"
 #include "bcn_unified_report.hpp"
+#include "bcn_verify_progress.hpp"
 
 #include <string>
 
@@ -49,7 +50,7 @@ std::string FormatDx11DxvkCapsSection(const Dx11DxvkProbe& p);
 void ProbeDx11CapabilitiesFromDevice(ID3D11Device* dev, const char* appTitle, ApiCapabilities* out);
 std::string FormatDx11CapsReportFromDevice(ID3D11Device* dev, const char* appTitle);
 
-// Executes D11-0..D11-7 DXVK simulation phases, streaming each ResultRow
+// Executes D11-0..D11-8 DXVK simulation phases, streaming each ResultRow
 // immediately via recordRow (which flushes incrementally to disk).
 int RunDx11DxvkSimulationPhases(ID3D11Device* dev,
                                 ID3D11DeviceContext* ctx,
@@ -57,6 +58,7 @@ int RunDx11DxvkSimulationPhases(ID3D11Device* dev,
                                 const Dx11DxvkProbe& probe,
                                 const SimPhaseRecordFn& recordRow,
                                 bool runPhases1To7,
-                                ShaderDiagLog* diagOut = nullptr);
+                                ShaderDiagLog* diagOut = nullptr,
+                                VerifyProgressTracker* progress = nullptr);
 
 } // namespace bcn

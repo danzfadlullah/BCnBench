@@ -1522,14 +1522,15 @@ int RunVerificationDx9(const Options& opt, const char* out_path,
         }
     }
 
-    // D3D9 DXVK Feature Suite (D9-0..D9-5; D9-4 runs last)
+    // D3D9 DXVK Feature Suite (D9-0..D9-6; D9-4 runs last)
     if (progress) progress->BeginCase("dxvk_sim", -1, opt.sim.empty() ? "phases" : opt.sim);
     Dx9DxvkProbe dxvkProbe{};
     ProbeDx9DxvkCapabilities(d3d, dm.Format, &dxvkProbe);
     totalUploads += RunDx9DxvkSimulationPhases(
         d3d, dev, dm.Format, opt, dxvkProbe, recordRow,
         /*runPhases1To5=*/(!opt.quick || !opt.sim.empty()),
-        &diag);
+        &diag,
+        progress);
 
     char metaBuf[128];
     std::snprintf(metaBuf, sizeof(metaBuf), "# content=fnv1a:%08x uploads=%d", (unsigned)contentHash, totalUploads);

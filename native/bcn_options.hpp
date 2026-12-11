@@ -107,15 +107,16 @@ inline int ParseSimPhaseToken(const std::string& rawTok) {
     while (!tok.empty() && tok.back() == ' ') tok.pop_back();
     if (tok.empty()) return -1;
     if (EqualsIgnoreCaseAscii(tok.c_str(), "all")) return 99;
-    for (int p = 0; p <= 9; p++) {
+    if (EqualsIgnoreCaseAscii(tok.c_str(), "panprobe")) return 100;
+    for (int p = 0; p <= 10; p++) {
         char pbuf[16];
         std::snprintf(pbuf, sizeof(pbuf), "phase%d", p);
         if (EqualsIgnoreCaseAscii(tok.c_str(), pbuf)) return p;
-        if (p <= 5) {
+        if (p <= 6) {
             std::snprintf(pbuf, sizeof(pbuf), "d9_%d", p);
             if (EqualsIgnoreCaseAscii(tok.c_str(), pbuf)) return p;
         }
-        if (p <= 7) {
+        if (p <= 8) {
             std::snprintf(pbuf, sizeof(pbuf), "d11_%d", p);
             if (EqualsIgnoreCaseAscii(tok.c_str(), pbuf)) return p;
         }
@@ -213,7 +214,7 @@ inline Options ParseOptions(int argc, char** argv) {
                 size_t len = (comma == std::string::npos) ? (s.size() - start) : (comma - start);
                 std::string tok = s.substr(start, len);
                 if (ParseSimPhaseToken(tok) < 0) {
-                    opt.error = "Invalid --sim= value (use phase0..phase9, d9_0..5, d11_0..7, or all)";
+                    opt.error = "Invalid --sim= value (use phase0..phase10, d9_0..6, d11_0..8, panprobe, or all)";
                     return opt;
                 }
                 anyValid = true;
@@ -275,7 +276,7 @@ inline bool FormatEnabled(const Options& opt, const char* name) {
 }
 
 inline bool SimPhaseEnabled(const Options& opt, int phase) {
-    if (phase < 0 || phase > 9) return false;
+    if (phase < 0 || phase > 10) return false;
     if (opt.sim.empty()) return true;
     size_t start = 0;
     while (start <= opt.sim.size()) {
@@ -283,6 +284,31 @@ inline bool SimPhaseEnabled(const Options& opt, int phase) {
         size_t len = (comma == std::string::npos) ? (opt.sim.size() - start) : (comma - start);
         int parsed = ParseSimPhaseToken(opt.sim.substr(start, len));
         if (parsed == 99 || parsed == phase) return true;
+        if (comma == std::string::npos) break;
+        start = comma + 1;
+    }
+    return false;
+}
+
+inline int PanProbePhaseForApi(GraphicsApi api) {
+    switch (api) {
+        case API_DX9:  return 6;
+        case API_DX12: return 10;
+        case API_DX11:
+        default:       return 8;
+    }
+}
+
+inline bool IsPanProbePhaseEnabled(const Options& opt, GraphicsApi api) {
+    if (opt.quick) return false;
+    int targetPhase = PanProbePhaseForApi(api);
+    if (opt.sim.empty()) return true;
+    size_t start = 0;
+    while (start <= opt.sim.size()) {
+        size_t comma = opt.sim.find(',', start);
+        size_t len = (comma == std::string::npos) ? (opt.sim.size() - start) : (comma - start);
+        int parsed = ParseSimPhaseToken(opt.sim.substr(start, len));
+        if (parsed == 99 || parsed == 100 || parsed == targetPhase) return true;
         if (comma == std::string::npos) break;
         start = comma + 1;
     }

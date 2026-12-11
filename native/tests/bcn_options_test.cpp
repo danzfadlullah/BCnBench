@@ -195,14 +195,78 @@ int main() {
         char arg1[] = "--sim=phase10";
         char* argv[] = { arg0, arg1 };
         bcn::Options o = bcn::ParseOptions(2, argv);
-        assert(o.error != nullptr);
+        assert(o.error == nullptr && o.verify);
+        assert(bcn::SimPhaseEnabled(o, 10));
+        assert(bcn::IsPanProbePhaseEnabled(o, bcn::API_DX12));
+        assert(!bcn::IsPanProbePhaseEnabled(o, bcn::API_DX11));
+        assert(!bcn::IsPanProbePhaseEnabled(o, bcn::API_DX9));
+        assert(!bcn::SimPhaseEnabled(o, 9));
     }
     {
         char arg0[] = "BCnBench";
-        char arg1[] = "--sim=";
+        char arg1[] = "--sim=d9_6";
         char* argv[] = { arg0, arg1 };
         bcn::Options o = bcn::ParseOptions(2, argv);
-        assert(o.error != nullptr);
+        assert(o.error == nullptr && o.verify);
+        assert(bcn::IsPanProbePhaseEnabled(o, bcn::API_DX9));
+        assert(!bcn::IsPanProbePhaseEnabled(o, bcn::API_DX11));
+        assert(!bcn::IsPanProbePhaseEnabled(o, bcn::API_DX12));
+    }
+    {
+        char arg0[] = "BCnBench";
+        char arg1[] = "--sim=d11_8";
+        char* argv[] = { arg0, arg1 };
+        bcn::Options o = bcn::ParseOptions(2, argv);
+        assert(o.error == nullptr && o.verify);
+        assert(bcn::IsPanProbePhaseEnabled(o, bcn::API_DX11));
+        assert(!bcn::IsPanProbePhaseEnabled(o, bcn::API_DX9));
+        assert(!bcn::IsPanProbePhaseEnabled(o, bcn::API_DX12));
+    }
+    {
+        char arg0[] = "BCnBench";
+        char arg1[] = "--sim=panprobe";
+        char* argv[] = { arg0, arg1 };
+        bcn::Options o = bcn::ParseOptions(2, argv);
+        assert(o.error == nullptr && o.verify);
+        assert(bcn::PanProbePhaseForApi(bcn::API_DX9) == 6);
+        assert(bcn::PanProbePhaseForApi(bcn::API_DX11) == 8);
+        assert(bcn::PanProbePhaseForApi(bcn::API_DX12) == 10);
+        assert(bcn::IsPanProbePhaseEnabled(o, bcn::API_DX9));
+        assert(bcn::IsPanProbePhaseEnabled(o, bcn::API_DX11));
+        assert(bcn::IsPanProbePhaseEnabled(o, bcn::API_DX12));
+        // --sim=panprobe must not enable unrelated phases
+        assert(!bcn::SimPhaseEnabled(o, 0));
+        assert(!bcn::SimPhaseEnabled(o, 9));
+    }
+    {
+        char arg0[] = "BCnBench";
+        char arg1[] = "--verify";
+        char* argv[] = { arg0, arg1 };
+        bcn::Options o = bcn::ParseOptions(2, argv);
+        assert(o.error == nullptr);
+        assert(bcn::IsPanProbePhaseEnabled(o, bcn::API_DX9));
+        assert(bcn::IsPanProbePhaseEnabled(o, bcn::API_DX11));
+        assert(bcn::IsPanProbePhaseEnabled(o, bcn::API_DX12));
+    }
+    {
+        char arg0[] = "BCnBench";
+        char arg1[] = "--quick";
+        char arg2[] = "--sim=panprobe";
+        char* argv[] = { arg0, arg1, arg2 };
+        bcn::Options o = bcn::ParseOptions(3, argv);
+        assert(o.error == nullptr && o.quick);
+        assert(!bcn::IsPanProbePhaseEnabled(o, bcn::API_DX9));
+        assert(!bcn::IsPanProbePhaseEnabled(o, bcn::API_DX11));
+        assert(!bcn::IsPanProbePhaseEnabled(o, bcn::API_DX12));
+    }
+    {
+        const char* badSims[] = { "--sim=", "--sim=phase11", "--sim=d9_7", "--sim=d11_9" };
+        for (const char* bad : badSims) {
+            char arg0[] = "BCnBench";
+            char* argv[] = { arg0, const_cast<char*>(bad) };
+            bcn::Options o = bcn::ParseOptions(2, argv);
+            assert(o.error != nullptr);
+        }
     }
     {
         char arg0[] = "BCnBench";

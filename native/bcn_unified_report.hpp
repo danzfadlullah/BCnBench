@@ -77,6 +77,7 @@ struct ParsedApiResult {
     std::string pipelineBurstNote;
     std::string vendorHacksNote;
     std::string modernVkd3dNote;
+    std::string panprobeNote;
     std::vector<std::string> failedCases;
     std::vector<std::string> skippedCases;
 };

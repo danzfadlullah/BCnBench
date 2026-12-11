@@ -369,12 +369,24 @@ inline void EstimateVerificationTotals(const Options& opt, GraphicsApi api,
             }
             if (FormatEnabled(opt, "capability")) total++;
         }
-        // Account for DXVK / VKD3D workload simulation rows
-        if (api == API_DX9) total += opt.quick ? 1 : 12;
-        else if (api == API_DX12) total += opt.quick ? 2 : 18;
-        else total += opt.quick ? 1 : 15;
+        // Account for DXVK / VKD3D workload simulation rows (incl. PanProbe phase)
+        if (api == API_DX9) total += opt.quick ? 1 : 17;
+        else if (api == API_DX12) total += opt.quick ? 2 : 25;
+        else total += opt.quick ? 1 : 22;
     } else {
-        total = (api == API_DX12) ? 18 : ((api == API_DX11) ? 15 : 12);
+        auto isOnlyPanProbeToken = [&]() -> bool {
+            if (opt.quick) return false;
+            std::string tok = opt.sim;
+            while (!tok.empty() && tok.front() == ' ') tok.erase(tok.begin());
+            while (!tok.empty() && tok.back() == ' ') tok.pop_back();
+            int p = ParseSimPhaseToken(tok);
+            return (p == 100) || (p == PanProbePhaseForApi(api));
+        };
+        if (isOnlyPanProbeToken()) {
+            total = (api == API_DX9) ? 5 : 7;
+        } else {
+            total = (api == API_DX12) ? 25 : ((api == API_DX11) ? 22 : 17);
+        }
     }
     if (outTotal) *outTotal = total;
 }

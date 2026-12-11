@@ -1,4 +1,4 @@
-// bcn_dxvk_d3d9.hpp — Direct3D 9 / D3D9Ex DXVK Feature Probe & Phase D9-0..D9-5 Simulation Suite
+// bcn_dxvk_d3d9.hpp — Direct3D 9 / D3D9Ex DXVK Feature Probe & Phase D9-0..D9-6 Simulation Suite
 #pragma once
 
 #define WIN32_LEAN_AND_MEAN
@@ -9,6 +9,7 @@
 #include "bcn_options.hpp"
 #include "bcn_result.hpp"
 #include "bcn_unified_report.hpp"
+#include "bcn_verify_progress.hpp"
 
 #include <string>
 
@@ -41,7 +42,7 @@ struct Dx9DxvkProbe {
 void ProbeDx9DxvkCapabilities(IDirect3D9* d3d, D3DFORMAT adapterFmt, Dx9DxvkProbe* out);
 std::string FormatDx9DxvkCapsSection(const Dx9DxvkProbe& p);
 
-// Executes D9-0..D9-5 DXVK simulation phases in safe order (D9-0, D9-1, D9-2, D9-3, D9-5, D9-4 last),
+// Executes D9-0..D9-6 DXVK simulation phases in safe order (D9-0..D9-3, D9-5, D9-6, D9-4 last),
 // streaming each ResultRow immediately via recordRow. Returns upload count.
 int RunDx9DxvkSimulationPhases(IDirect3D9* d3d,
                                IDirect3DDevice9* dev,
@@ -50,6 +51,7 @@ int RunDx9DxvkSimulationPhases(IDirect3D9* d3d,
                                const Dx9DxvkProbe& probe,
                                const SimPhaseRecordFn& recordRow,
                                bool runPhases1To5,
-                               ShaderDiagLog* diagOut = nullptr);
+                               ShaderDiagLog* diagOut = nullptr,
+                               VerifyProgressTracker* progress = nullptr);
 
 } // namespace bcn

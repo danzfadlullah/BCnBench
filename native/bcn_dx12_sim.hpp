@@ -1,8 +1,9 @@
-// bcn_dx12_sim.hpp — DX12 Phase 0-9 real-game workload simulation & vkd3d-proton capability probe
+// bcn_dx12_sim.hpp — DX12 Phase 0-10 real-game workload simulation & vkd3d-proton capability probe
 #pragma once
 
 #include "bcn_options.hpp"
 #include "bcn_result.hpp"
+#include "bcn_verify_progress.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -144,7 +145,7 @@ Dx12ProbeReport ProbeDx12CapabilitiesFull(PFN_D3D12CreateDeviceFn createDeviceFn
                                           ID3D12Device** outDevice = nullptr,
                                           IDXGIFactory4** outFactory = nullptr);
 
-// Runs selected Phases 0-9 (filtered by opt.sim and intersected with opt.formats).
+// Runs selected Phases 0-10 (filtered by opt.sim and intersected with opt.formats).
 // Returns total GPU uploads performed by simulation phases.
 int RunDx12SimulationPhases(ID3D12Device* dev,
                             PFN_D3D12SerializeRootSignatureFn serializeRsFn,
@@ -155,7 +156,8 @@ int RunDx12SimulationPhases(ID3D12Device* dev,
                             const SimRowCallback& recordRow,
                             bool runPhase0Row,
                             bool runPhases1To7,
-                            bool runPhase8Probes);
+                            bool runPhase8Probes,
+                            VerifyProgressTracker* progress = nullptr);
 #endif
 
 } // namespace bcn

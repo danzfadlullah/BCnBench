@@ -159,11 +159,11 @@ int main() {
 
         assert(notRunCount == 1);      // 1M rung emitted as not_run=1 without --dx12-heavy
         assert(reqSkipped > 10);       // Phases 0..7 skipped as required
-        assert(optSkipped == 15);      // Phase 5 typed_uav + Phase 8 (5 probes + 4 active) + Phase 9 (5) = 15 optional
+        assert(optSkipped == 22);      // Phase 5 typed_uav + Phase 8 (9) + Phase 9 (5) + Phase 10 (7) = 22 optional
         assert(bcn::ExitCode(0, reqSkipped) == 2);
 
         bool sawPhase0 = false, saw1MNotRun = false, sawPhase7 = false, sawPhase8 = false, sawPhase8Dgc = false;
-        bool sawPhase8VrsDraw = false, sawPhase9Pso = false;
+        bool sawPhase8VrsDraw = false, sawPhase9Pso = false, sawPhase10Bc = false;
         for (const auto& l : lines) {
             if (l.find("case=sim_phase0_device ") != std::string::npos && l.find("skipped=1 reason=device_unavailable") != std::string::npos) sawPhase0 = true;
             if (l.find("case=sim_phase1_heap_1m ") != std::string::npos && l.find("not_run=1") != std::string::npos) saw1MNotRun = true;
@@ -172,8 +172,9 @@ int main() {
             if (l.find("case=sim_phase8_device_generated_commands ") != std::string::npos && l.find("skipped=1 reason=device_unavailable") != std::string::npos) sawPhase8Dgc = true;
             if (l.find("case=sim_phase8_vrs_draw ") != std::string::npos && l.find("skipped=1 reason=device_unavailable") != std::string::npos) sawPhase8VrsDraw = true;
             if (l.find("case=sim_phase9_pso_cache_burst ") != std::string::npos && l.find("skipped=1 reason=device_unavailable") != std::string::npos) sawPhase9Pso = true;
+            if (l.find("case=sim_phase10_panprobe_bc_perf ") != std::string::npos && l.find("skipped=1 reason=device_unavailable") != std::string::npos) sawPhase10Bc = true;
         }
-        assert(sawPhase0 && saw1MNotRun && sawPhase7 && sawPhase8 && sawPhase8Dgc && sawPhase8VrsDraw && sawPhase9Pso);
+        assert(sawPhase0 && saw1MNotRun && sawPhase7 && sawPhase8 && sawPhase8Dgc && sawPhase8VrsDraw && sawPhase9Pso && sawPhase10Bc);
     }
 
     // 4. Validate --sim= x --formats= intersection filtering
@@ -221,6 +222,37 @@ int main() {
         assert(lines[2].find("sim_phase9_enhanced_barriers") != std::string::npos);
         assert(lines[3].find("sim_phase9_tiled_sparse") != std::string::npos);
         assert(lines[4].find("sim_phase9_pso_cache_burst") != std::string::npos);
+    }
+
+    // 6. Validate --sim=phase10 and --sim=panprobe emit exactly 7 optional Phase 10 rows in pure ASCII
+    {
+        const char* simFlags[2] = { "--sim=phase10", "--sim=panprobe" };
+        for (const char* simFlag : simFlags) {
+            char arg0[] = "BCnBench";
+            char arg1[] = "--api=dx12";
+            char* argv[] = { arg0, arg1, const_cast<char*>(simFlag) };
+            bcn::Options opt = bcn::ParseOptions(3, argv);
+            assert(opt.error == nullptr);
+
+            bcn::Dx12ProbeReport failProbe{};
+            std::vector<std::string> lines;
+            int reqCount = 0;
+            bcn::AppendDeviceUnavailableSimRows(opt, failProbe, [&](const bcn::ResultRow& r, bool req) {
+                std::string line = bcn::FormatResult(r);
+                AssertAsciiOnly(line);
+                lines.push_back(line);
+                if (req) reqCount++;
+            });
+            assert(lines.size() == 7);
+            assert(reqCount == 0);
+            assert(lines[0].find("sim_phase10_panprobe_draw_params") != std::string::npos);
+            assert(lines[1].find("sim_phase10_panprobe_strip_restart") != std::string::npos);
+            assert(lines[2].find("sim_phase10_panprobe_border_color") != std::string::npos);
+            assert(lines[3].find("sim_phase10_panprobe_gs_layers_queries") != std::string::npos);
+            assert(lines[4].find("sim_phase10_panprobe_large_draw") != std::string::npos);
+            assert(lines[5].find("sim_phase10_panprobe_tess_perf") != std::string::npos);
+            assert(lines[6].find("sim_phase10_panprobe_bc_perf") != std::string::npos);
+        }
     }
 
     std::printf("PASS: bcn_dx12_sim_test\n");

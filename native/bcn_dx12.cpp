@@ -1831,7 +1831,7 @@ int RunVerificationDx12(const Options& opt, const char* out_path,
         }
     }
 
-    // DX12 Real-Game Workload Simulation Suite (Phases 0-8)
+    // DX12 Real-Game Workload Simulation Suite (Phases 0-10)
     if (progress) progress->BeginCase("vkd3d_sim", -1, opt.sim.empty() ? "phases" : opt.sim);
     totalUploads += RunDx12SimulationPhases(
         rt.dev,
@@ -1843,7 +1843,8 @@ int RunVerificationDx12(const Options& opt, const char* out_path,
         recordRow,
         /*runPhase0Row=*/true,
         /*runPhases1To7=*/(!opt.quick || !opt.sim.empty()),
-        /*runPhase8Probes=*/true);
+        /*runPhase8Probes=*/true,
+        progress);
 
     char metaBuf[128];
     std::snprintf(metaBuf, sizeof(metaBuf), "# content=fnv1a:%08x uploads=%d", (unsigned)contentHash, totalUploads);

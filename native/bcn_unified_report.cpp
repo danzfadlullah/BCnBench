@@ -366,6 +366,22 @@ ParsedApiResult ParseApiResultText(const std::string& apiTag,
                     res.modernVkd3dNote += cname.substr(11) + "=" + st;
                 }
             }
+            if (cname.rfind("sim_d9_panprobe_", 0) == 0 ||
+                cname.rfind("sim_d11_panprobe_", 0) == 0 ||
+                cname.rfind("sim_phase10_panprobe_", 0) == 0) {
+                std::string st = (nr == "1") ? "NR" : ((sk == "1") ? "SKIP" : ((ok == "1") ? "PASS" : "FAIL"));
+                size_t pp = cname.find("panprobe_");
+                std::string shortName = (pp != std::string::npos) ? cname.substr(pp + 9) : cname;
+                std::string msVal = ExtractKeyVal(trim, "ms=");
+                std::string tok = shortName + "=" + st;
+                if (!msVal.empty() && nr != "1" && sk != "1") {
+                    tok += "(" + msVal + "ms)";
+                }
+                if (res.panprobeNote.size() < 512) {
+                    if (!res.panprobeNote.empty()) res.panprobeNote += " ";
+                    res.panprobeNote += tok;
+                }
+            }
             continue;
         }
 
@@ -504,6 +520,9 @@ std::string FormatUnifiedSuiteReport(const std::vector<ParsedApiResult>& entries
         if (!e.modernVkd3dNote.empty()) {
             out += "VKD3DMod  : " + StripNonAscii(e.modernVkd3dNote) + "\r\n";
         }
+        if (!e.panprobeNote.empty()) {
+            out += "PanProbe  : " + StripNonAscii(e.panprobeNote) + "\r\n";
+        }
         if (!e.failedCases.empty()) {
             out += "Failures  : ";
             for (size_t i = 0; i < e.failedCases.size(); i++) {
@@ -585,6 +604,26 @@ void AppendDx9DeviceUnavailableRows(const Options& opt, const SimPhaseRecordFn& 
     emitSkip(4, "sim_d9_phase4_dx9ex_intz", "DX9EX_INTZ", "FOURCC_INTZ", 64, 64, "dxvk", false, "");
     emitSkip(4, "sim_d9_phase4_dx9ex_null_rt", "DX9EX_NULL", "FOURCC_NULL", 64, 64, "dxvk", false, "");
     emitSkip(4, "sim_d9_phase4_dx9ex_resz_atoc", "DX9EX_RESZ_ATOC", "FOURCC_RESZ_ATOC", 64, 64, "dxvk", false, "");
+
+    // D9-6: PanProbe-adapted DX9 patterns (excluded in --quick)
+    if (IsPanProbePhaseEnabled(opt, API_DX9)) {
+        auto emitPp = [&](const char* cname, const char* fmt, const char* vke) {
+            ResultRow r{};
+            r.case_name = cname;
+            r.fmt = fmt;
+            r.vke = vke;
+            r.w = 64; r.h = 64; r.mips = 1; r.layers = 1;
+            r.mode = "dxvk";
+            r.skipped = true;
+            r.reason = "device_unavailable";
+            recordRow(r, false);
+        };
+        emitPp("sim_d9_panprobe_draw_params", "PP_DRAW_PARAMS", "BaseVertex+StartIndex+Inst");
+        emitPp("sim_d9_panprobe_strip_restart", "PP_STRIP_ISOLATION", "DegenerateTriStripIdx");
+        emitPp("sim_d9_panprobe_border_color", "PP_BORDER_COLOR", "D3DTADDRESS_BORDER");
+        emitPp("sim_d9_panprobe_large_draw", "PP_LARGE_DRAW", "Index32_MultiDraw");
+        emitPp("sim_d9_panprobe_bc_perf", "PP_BC_PERF", "MipChain_ColdWarmBC");
+    }
 }
 
 void AppendDx11DeviceUnavailableRows(const Options& opt, const SimPhaseRecordFn& recordRow) {
@@ -613,6 +652,28 @@ void AppendDx11DeviceUnavailableRows(const Options& opt, const SimPhaseRecordFn&
     emitSkip(5, "sim_d11_phase5_blend_depth_msaa", "BLEND_DEPTH_MSAA", "DualSrc_PCF_Resolve4x", 64, 64, "dxvk", false, "");
     emitSkip(6, "sim_d11_phase6_dynmap_copy", "DYNMAP_SUBRES", "MapDiscardNoOverwrite_Copy", 64, 64, "dxvk", true, "");
     emitSkip(7, "sim_d11_phase7_pipeline_burst", "D3D11_PIPE_BURST", "ColdWarmStatePermutations", 64, 64, "dxvk", false, "");
+
+    // D11-8: PanProbe-adapted DX11 patterns (excluded in --quick)
+    if (IsPanProbePhaseEnabled(opt, API_DX11)) {
+        auto emitPp = [&](const char* cname, const char* fmt, const char* vke) {
+            ResultRow r{};
+            r.case_name = cname;
+            r.fmt = fmt;
+            r.vke = vke;
+            r.w = 64; r.h = 64; r.mips = 1; r.layers = 1;
+            r.mode = "dxvk";
+            r.skipped = true;
+            r.reason = "device_unavailable";
+            recordRow(r, false);
+        };
+        emitPp("sim_d11_panprobe_draw_params", "PP_DRAW_PARAMS", "BaseVertex_StartInst");
+        emitPp("sim_d11_panprobe_strip_restart", "PP_STRIP_ISOLATION", "DegenerateTriStripIdx");
+        emitPp("sim_d11_panprobe_border_color", "PP_BORDER_COLOR", "CustomBorderRGBA");
+        emitPp("sim_d11_panprobe_gs_layers_queries", "PP_GS_LAYERS_QUERY", "RTArray_PipeSO_Stats");
+        emitPp("sim_d11_panprobe_large_draw", "PP_LARGE_DRAW", "Index32_MultiDraw");
+        emitPp("sim_d11_panprobe_tess_perf", "PP_TESS_PERF", "QuadFracEven_LowHigh");
+        emitPp("sim_d11_panprobe_bc_perf", "PP_BC_PERF", "MipChain_ColdWarmBC");
+    }
 }
 
 bool TryClassifyDx9Non4pxBcSkip(int w, int h, ResultRow& row) {
