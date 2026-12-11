@@ -8,9 +8,11 @@
 #include <d3dcompiler.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -27,6 +29,7 @@
 #include "bcn_result.hpp"
 #include "bcn_scene.hpp"
 #include "bcn_unified_report.hpp"
+#include "bcn_verify_progress.hpp"
 #include "bcn_zip_bundle.hpp"
 
 #ifndef D3D_FEATURE_LEVEL_11_1
@@ -1122,12 +1125,21 @@ struct AppState {
     bool benchDone = false;
 
     bool verifyRunning = false;
+    bool verifyIsSuite = false;
+    bool verifyClosing = false;
+    int verifyAnimTick = 0;
+    HANDLE verifyThread = nullptr;
     std::string lastBenchDiagErr;
     std::vector<std::string> lastBenchDiagLines;
     std::string statusText = "Ready - click Run Verification or Run 3D Benchmark.";
 };
 
+static constexpr UINT_PTR ID_TIMER_VERIFY_ANIM = 1001;
+static constexpr UINT WM_APP_VERIFY_DONE = WM_APP + 10;
+static constexpr UINT WM_APP_RUNALL_DONE = WM_APP + 11;
+
 static AppState gApp;
+static bcn::VerifyProgressTracker gVerifyProgress;
 
 static double NowMs() {
     static LARGE_INTEGER freq = []() { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return f; }();
@@ -1504,7 +1516,9 @@ static int EmitDx11DeviceUnavailableResult(const bcn::Options& opt, const char* 
     return ec;
 }
 
-static bool SpawnVerifySubprocess(const bcn::Options& baseOpt, bcn::GraphicsApi api, int* outExitCode, bool* outProcessDied) {
+static bool SpawnVerifySubprocess(const bcn::Options& baseOpt, bcn::GraphicsApi api,
+                                  const char* outFile, bcn::VerifyProgressTracker* progress,
+                                  int* outExitCode, bool* outProcessDied) {
     char exePath[MAX_PATH] = {};
     if (GetModuleFileNameA(nullptr, exePath, MAX_PATH) == 0) {
         if (outExitCode) *outExitCode = 2;
@@ -1529,18 +1543,88 @@ static bool SpawnVerifySubprocess(const bcn::Options& baseOpt, bcn::GraphicsApi 
     std::vector<char> mutableCmd(cmd.begin(), cmd.end());
     mutableCmd.push_back('\0');
 
-    if (!CreateProcessA(exePath, mutableCmd.data(), nullptr, nullptr, FALSE,
-                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+    char prevChildEnv[32] = {};
+    DWORD prevChildLen = GetEnvironmentVariableA("BCNBENCH_CHILD_SUBPROCESS", prevChildEnv, sizeof(prevChildEnv));
+    SetEnvironmentVariableA("BCNBENCH_CHILD_SUBPROCESS", "1");
+
+    BOOL created = CreateProcessA(exePath, mutableCmd.data(), nullptr, nullptr, FALSE,
+                                  CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+
+    SetEnvironmentVariableA("BCNBENCH_CHILD_SUBPROCESS", prevChildLen > 0 ? prevChildEnv : nullptr);
+
+    if (!created) {
         if (outExitCode) *outExitCode = 2;
         if (outProcessDied) *outProcessDied = true;
         return false;
     }
 
-    DWORD waitRes = WaitForSingleObject(pi.hProcess, 180000);
+    std::streamoff fileOffset = 0;
+    std::string partialLine;
+    auto processLine = [&](const std::string& line, bool* parsedResult) {
+        std::string cname, fmtStr;
+        bool ok = false, failed = false, skipped = false, notRun = false;
+        if (bcn::ParseIncrementalResultLine(line, &cname, &fmtStr, &ok, &failed, &skipped, &notRun)) {
+            int df = bcn::MapDiagFamilyFromFmtStr(fmtStr);
+            progress->RecordCaseResult(cname, df, ok, failed, skipped, notRun);
+            if (parsedResult) *parsedResult = true;
+        } else if (line.rfind("CAP ", 0) == 0) {
+            progress->Heartbeat("cap_probe");
+        } else if (!line.empty() && line[0] != '#') {
+            progress->Heartbeat();
+        }
+    };
+    auto pollOutFile = [&](bool flushTail) {
+        if (!progress || !outFile || !outFile[0]) return;
+        std::ifstream ifs(outFile, std::ios::binary);
+        if (ifs.is_open()) {
+            ifs.seekg(0, std::ios::end);
+            std::streamoff endPos = ifs.tellg();
+            if (endPos > fileOffset) {
+                ifs.seekg(fileOffset, std::ios::beg);
+                std::string chunk((size_t)(endPos - fileOffset), '\0');
+                ifs.read(&chunk[0], endPos - fileOffset);
+                std::streamsize got = ifs.gcount();
+                if (got > 0) {
+                    fileOffset += got;
+                    chunk.resize((size_t)got);
+                    partialLine += chunk;
+                    bool parsedResult = false;
+                    size_t nl = 0;
+                    while ((nl = partialLine.find('\n')) != std::string::npos) {
+                        std::string line = partialLine.substr(0, nl);
+                        if (!line.empty() && line.back() == '\r') line.pop_back();
+                        partialLine.erase(0, nl + 1);
+                        processLine(line, &parsedResult);
+                    }
+                    if (!parsedResult) progress->Heartbeat();
+                }
+            }
+        }
+        if (flushTail && !partialLine.empty()) {
+            std::string tail = partialLine;
+            if (!tail.empty() && tail.back() == '\r') tail.pop_back();
+            partialLine.clear();
+            processLine(tail, nullptr);
+        }
+    };
+
+    bool timedOut = false;
+    uint64_t waitStartMs = bcn::MonotonicNowMs();
+    while (true) {
+        DWORD wr = WaitForSingleObject(pi.hProcess, 100);
+        pollOutFile(false);
+        if (wr == WAIT_OBJECT_0) break;
+        if ((bcn::MonotonicNowMs() - waitStartMs) >= 180000ull) {
+            timedOut = true;
+            break;
+        }
+    }
+
     DWORD exitCode = 2;
     bool died = false;
-    if (waitRes == WAIT_TIMEOUT) {
+    if (timedOut) {
         TerminateProcess(pi.hProcess, 0xC0000102u);
+        WaitForSingleObject(pi.hProcess, 1000);
         exitCode = 0xC0000102u;
         died = true;
     } else if (!GetExitCodeProcess(pi.hProcess, &exitCode)) {
@@ -1549,6 +1633,7 @@ static bool SpawnVerifySubprocess(const bcn::Options& baseOpt, bcn::GraphicsApi 
     } else if (exitCode >= 0xC0000000u) {
         died = true;
     }
+    pollOutFile(true);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
 
@@ -1629,8 +1714,9 @@ static void SnapshotAndRemoveApiWrapperLogs(const char* apiTag,
     }
 }
 
-static int RunUnifiedAllApis(const bcn::Options& opt, bool fromGui, bcn::VerifySummary perApiOut[3],
-                             bool* outBundledZip = nullptr) {
+static int RunUnifiedAllApis(const bcn::Options& opt, bool /*fromGui*/, bcn::VerifySummary perApiOut[3],
+                             bool* outBundledZip = nullptr,
+                             bcn::VerifyProgressTracker* progress = nullptr) {
     const bcn::GraphicsApi apis[3] = { bcn::API_DX9, bcn::API_DX11, bcn::API_DX12 };
     const char* tags[3] = { "DX9", "DX11", "DX12" };
     const std::string exePfx = bcn::CurrentExeLogPrefix();
@@ -1663,15 +1749,17 @@ static int RunUnifiedAllApis(const bcn::Options& opt, bool fromGui, bcn::VerifyS
         DeleteFileA(outFile);
         DeleteFileA(capsFile);
 
-        if (fromGui && gApp.hwnd) {
-            gApp.statusText = std::string("Running All Suite [") + tags[i] + "] -> " + outFile + "...";
-            InvalidateRect(gApp.hwnd, nullptr, FALSE);
-            UpdateWindow(gApp.hwnd);
+        if (progress) {
+            int estTotal = 0;
+            int estFmt[bcn::DIAG_COUNT]{};
+            bcn::EstimateVerificationTotals(opt, api, &estTotal, estFmt);
+            progress->BeginApiStep((int)api, tags[i], estTotal, estFmt, i + 1, 3);
+            progress->SetActiveLabel(std::string(tags[i]) + "_init", "starting");
         }
 
         int childExit = 2;
         bool childDied = false;
-        bool spawnedOk = SpawnVerifySubprocess(opt, api, &childExit, &childDied);
+        bool spawnedOk = SpawnVerifySubprocess(opt, api, outFile, progress, &childExit, &childDied);
         bcn::ParsedApiResult pr = bcn::LoadAndParseApiResultFile(
             tags[i], outFile, spawnedOk && !childDied, childExit);
         if (childDied) pr.processDied = true;
@@ -1708,10 +1796,8 @@ static int RunUnifiedAllApis(const bcn::Options& opt, bool fromGui, bcn::VerifyS
         }
     }
 
-    if (fromGui && gApp.hwnd) {
-        gApp.statusText = std::string("Packaging Run All Bundle -> ") + bundleZipName + "...";
-        InvalidateRect(gApp.hwnd, nullptr, FALSE);
-        UpdateWindow(gApp.hwnd);
+    if (progress) {
+        progress->SetActiveLabel("zip_bundle", "packaging");
     }
 
     // Include any PNG/image dumps in BCnBench_Dumps/ if present
@@ -1796,7 +1882,114 @@ static bcn::Options CollectLauncherVerifyOptions(bcn::GraphicsApi api) {
     return opt;
 }
 
+struct VerifyWorkerArgs {
+    HWND hwnd = nullptr;
+    bcn::Options opt{};
+    bcn::GraphicsApi api = bcn::API_DX11;
+};
+
+struct VerifyWorkerResult {
+    bcn::GraphicsApi api = bcn::API_DX11;
+    bcn::VerifySummary summary{};
+    int exitCode = 2;
+};
+
+static DWORD WINAPI VerifyWorkerProc(LPVOID param) {
+    VerifyWorkerArgs* argsPtr = static_cast<VerifyWorkerArgs*>(param);
+    VerifyWorkerArgs args = *argsPtr;
+    delete argsPtr;
+
+    VerifyWorkerResult* res = new VerifyWorkerResult{};
+    res->api = args.api;
+    const char* outPath = bcn::VariantResultFilename(args.api);
+
+    if (args.api == bcn::API_DX9) {
+        res->exitCode = bcn::RunVerificationDx9(args.opt, outPath, &res->summary, &gVerifyProgress);
+    } else if (args.api == bcn::API_DX12) {
+        res->exitCode = bcn::RunVerificationDx12(args.opt, outPath, &res->summary, &gVerifyProgress);
+    } else {
+        bcn::PrepareDxvkVerifyEnvironment(args.opt, bcn::API_DX11);
+        D3D_FEATURE_LEVEL reqLevels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0 };
+        D3D_FEATURE_LEVEL fl{};
+        ID3D11Device* offDev = nullptr;
+        ID3D11DeviceContext* offCtx = nullptr;
+        if (SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
+                                        reqLevels, 3, D3D11_SDK_VERSION, &offDev, &fl, &offCtx))) {
+            res->exitCode = bcn::RunVerification(offDev, offCtx, args.opt, outPath, &res->summary, &gVerifyProgress);
+            offCtx->Release();
+            offDev->Release();
+        } else {
+            res->exitCode = EmitDx11DeviceUnavailableResult(args.opt, outPath, &res->summary);
+        }
+    }
+
+    RefreshUnifiedReportFromDisk(args.opt.heavy || args.opt.dx12_heavy);
+    gVerifyProgress.Finish();
+
+    if (!gApp.verifyClosing && IsWindow(args.hwnd)) {
+        if (!PostMessageW(args.hwnd, WM_APP_VERIFY_DONE, 0, reinterpret_cast<LPARAM>(res))) {
+            delete res;
+        }
+    } else {
+        delete res;
+    }
+    return 0;
+}
+
+struct RunAllWorkerArgs {
+    HWND hwnd = nullptr;
+    bcn::Options opt{};
+};
+
+struct RunAllWorkerResult {
+    bcn::VerifySummary perApi[3]{};
+    bool bundledZip = false;
+    int exitCode = 2;
+};
+
+static DWORD WINAPI RunAllWorkerProc(LPVOID param) {
+    RunAllWorkerArgs* argsPtr = static_cast<RunAllWorkerArgs*>(param);
+    RunAllWorkerArgs args = *argsPtr;
+    delete argsPtr;
+
+    RunAllWorkerResult* res = new RunAllWorkerResult{};
+    res->exitCode = RunUnifiedAllApis(args.opt, true, res->perApi, &res->bundledZip, &gVerifyProgress);
+    gVerifyProgress.Finish();
+
+    if (!gApp.verifyClosing && IsWindow(args.hwnd)) {
+        if (!PostMessageW(args.hwnd, WM_APP_RUNALL_DONE, 0, reinterpret_cast<LPARAM>(res))) {
+            delete res;
+        }
+    } else {
+        delete res;
+    }
+    return 0;
+}
+
+static std::string BuildLiveVerifyStatusText(const bcn::VerifyProgressSnapshot& snap) {
+    const std::string dur = bcn::FormatDurationCompact(snap.elapsed_ms());
+    char buf[256];
+    const char* caseStr = snap.active_case.empty() ? "initializing" : snap.active_case.c_str();
+    if (snap.is_stalled(bcn::kDefaultVerifyStallMs)) {
+        double stallSec = (double)snap.stalled_ms() / 1000.0;
+        std::snprintf(buf, sizeof(buf),
+            "[!] STALL %.1fs (%s %d/%d) on %s | elapsed %s",
+            stallSec, snap.api_tag.c_str(), snap.completed_cases, snap.total_cases, caseStr, dur.c_str());
+    } else if (snap.is_suite) {
+        std::snprintf(buf, sizeof(buf),
+            "Suite [%d/%d %s] %d/%d: %s | elapsed %s",
+            snap.suite_step, snap.suite_total, snap.api_tag.c_str(),
+            snap.completed_cases, snap.total_cases, caseStr, dur.c_str());
+    } else {
+        std::snprintf(buf, sizeof(buf),
+            "Verifying %s %d/%d: %s | elapsed %s",
+            snap.api_tag.c_str(), snap.completed_cases, snap.total_cases, caseStr, dur.c_str());
+    }
+    return std::string(buf);
+}
+
 static void RunVerificationFromLauncher() {
+    if (gApp.verifyRunning) return;
     bcn::GraphicsApi api = gApp.activeApi;
     EnsureApiProbed(api);
     if (!gApp.caps[api].available) {
@@ -1804,83 +1997,64 @@ static void RunVerificationFromLauncher() {
         return;
     }
 
-    gApp.verifyRunning = true;
-    SyncLauncherButtons();
-    gApp.statusText = std::string("Running ") + bcn::ApiDisplayName(api) +
-                      " verification -> " + bcn::VariantResultFilename(api) + "...";
-    InvalidateRect(gApp.hwnd, nullptr, FALSE);
-    UpdateWindow(gApp.hwnd);
-
     bcn::Options opt = CollectLauncherVerifyOptions(api);
-    bcn::VerifySummary summary{};
-    const char* outPath = bcn::VariantResultFilename(api);
-    int code = 2;
+    int estTotal = 0;
+    int estFmt[bcn::DIAG_COUNT]{};
+    bcn::EstimateVerificationTotals(opt, api, &estTotal, estFmt);
+    gVerifyProgress.Start((int)api, bcn::ApiDisplayName(api), estTotal, estFmt, 0, false, 1, 1);
 
-    if (api == bcn::API_DX9) {
-        code = bcn::RunVerificationDx9(opt, outPath, &summary);
-    } else if (api == bcn::API_DX12) {
-        code = bcn::RunVerificationDx12(opt, outPath, &summary);
-    } else {
-        bcn::PrepareDxvkVerifyEnvironment(opt, bcn::API_DX11);
-        D3D_FEATURE_LEVEL reqLevels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0 };
-        D3D_FEATURE_LEVEL fl{};
-        ID3D11Device* offDev = nullptr;
-        ID3D11DeviceContext* offCtx = nullptr;
-        if (SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
-                                        reqLevels, 3, D3D11_SDK_VERSION, &offDev, &fl, &offCtx))) {
-            code = bcn::RunVerification(offDev, offCtx, opt, outPath, &summary);
-            offCtx->Release();
-            offDev->Release();
-        } else {
-            code = EmitDx11DeviceUnavailableResult(opt, outPath, &summary);
-        }
-    }
-
-    RefreshUnifiedReportFromDisk(opt.heavy || opt.dx12_heavy);
-
-    gApp.verifyRunning = false;
-    gApp.hasVerifySummary[api] = true;
-    gApp.lastVerify[api] = summary;
+    gApp.verifyRunning = true;
+    gApp.verifyIsSuite = false;
+    gApp.verifyAnimTick = 0;
+    gApp.statusText = BuildLiveVerifyStatusText(gVerifyProgress.Snapshot());
     SyncLauncherButtons();
 
-    char sbuf[256];
-    std::snprintf(sbuf, sizeof(sbuf),
-        "Verification (%s): %d PASS | %d FAIL | %d SKIP -> %s (exit=%d)",
-        bcn::ApiDisplayName(api), summary.pass, summary.fail, summary.skipped, outPath, code);
-    gApp.statusText = sbuf;
+    VerifyWorkerArgs* wargs = new VerifyWorkerArgs{ gApp.hwnd, opt, api };
+    HANDLE hThread = CreateThread(nullptr, 0, VerifyWorkerProc, wargs, 0, nullptr);
+    if (!hThread) {
+        delete wargs;
+        gVerifyProgress.Finish();
+        gApp.verifyRunning = false;
+        SyncLauncherButtons();
+        gApp.statusText = "Failed to start verification worker thread.";
+        InvalidateRect(gApp.hwnd, nullptr, FALSE);
+        return;
+    }
+    gApp.verifyThread = hThread;
+    SetTimer(gApp.hwnd, ID_TIMER_VERIFY_ANIM, 85, nullptr);
     InvalidateRect(gApp.hwnd, nullptr, FALSE);
 }
 
 static void RunAllSuiteFromLauncher() {
-    gApp.verifyRunning = true;
-    SyncLauncherButtons();
-
+    if (gApp.verifyRunning) return;
     bcn::Options opt = CollectLauncherVerifyOptions(bcn::API_DX11);
     opt.api_all = true;
 
-    bcn::VerifySummary perApi[3]{};
-    bool bundledZip = false;
-    int exitCode = RunUnifiedAllApis(opt, true, perApi, &bundledZip);
-    int totalPass = 0, totalFail = 0, totalSkip = 0;
-    for (int i = 0; i < 3; i++) {
-        gApp.hasVerifySummary[i] = true;
-        gApp.lastVerify[i] = perApi[i];
-        totalPass += perApi[i].pass;
-        totalFail += perApi[i].fail;
-        totalSkip += perApi[i].skipped;
-    }
+    int estTotal = 0;
+    int estFmt[bcn::DIAG_COUNT]{};
+    bcn::EstimateVerificationTotals(opt, bcn::API_DX9, &estTotal, estFmt);
+    gVerifyProgress.Start(0, "DX9", estTotal, estFmt, 0, true, 1, 3);
 
-    gApp.verifyRunning = false;
+    gApp.verifyRunning = true;
+    gApp.verifyIsSuite = true;
+    gApp.verifyAnimTick = 0;
+    gApp.statusText = BuildLiveVerifyStatusText(gVerifyProgress.Snapshot());
     SyncLauncherButtons();
 
-    char sbuf[256];
-    std::snprintf(sbuf, sizeof(sbuf),
-        "All Suite (DXVK+VKD3D): %d PASS | %d FAIL | %d SKIP -> %s (exit=%d)",
-        totalPass, totalFail, totalSkip,
-        bundledZip ? bcn::UnifiedBundleFilename(bcn::VariantArchTag())
-                   : bcn::UnifiedReportFilename(bcn::VariantArchTag()),
-        exitCode);
-    gApp.statusText = sbuf;
+    RunAllWorkerArgs* wargs = new RunAllWorkerArgs{ gApp.hwnd, opt };
+    HANDLE hThread = CreateThread(nullptr, 0, RunAllWorkerProc, wargs, 0, nullptr);
+    if (!hThread) {
+        delete wargs;
+        gVerifyProgress.Finish();
+        gApp.verifyRunning = false;
+        gApp.verifyIsSuite = false;
+        SyncLauncherButtons();
+        gApp.statusText = "Failed to start Run All worker thread.";
+        InvalidateRect(gApp.hwnd, nullptr, FALSE);
+        return;
+    }
+    gApp.verifyThread = hThread;
+    SetTimer(gApp.hwnd, ID_TIMER_VERIFY_ANIM, 85, nullptr);
     InvalidateRect(gApp.hwnd, nullptr, FALSE);
 }
 
@@ -2026,6 +2200,54 @@ static bool RenderBenchmarkFrame(float dt) {
     return isSeam;
 }
 
+static void DrawGdiSpinner(HDC hdc, int cx, int cy, int radius, int tick, COLORREF col, COLORREF bgCol) {
+    constexpr double kPi = 3.14159265358979323846;
+    const int r = (int)GetRValue(col), g = (int)GetGValue(col), b = (int)GetBValue(col);
+    const int bgR = (int)GetRValue(bgCol), bgG = (int)GetGValue(bgCol), bgB = (int)GetBValue(bgCol);
+    for (int s = 0; s < 8; s++) {
+        int age = (tick - s) & 7;
+        double alpha = 1.0 - (double)age * 0.11;
+        if (alpha < 0.18) alpha = 0.18;
+        int cr = (int)(bgR + (double)(r - bgR) * alpha);
+        int cg = (int)(bgG + (double)(g - bgG) * alpha);
+        int cb = (int)(bgB + (double)(b - bgB) * alpha);
+        double ang = ((double)s * 2.0 * kPi) / 8.0;
+        int x1 = cx + (int)std::lround(std::cos(ang) * ((double)radius * 0.42));
+        int y1 = cy + (int)std::lround(std::sin(ang) * ((double)radius * 0.42));
+        int x2 = cx + (int)std::lround(std::cos(ang) * (double)radius);
+        int y2 = cy + (int)std::lround(std::sin(ang) * (double)radius);
+        HPEN spPen = CreatePen(PS_SOLID, 2, RGB(cr, cg, cb));
+        HGDIOBJ op = SelectObject(hdc, spPen);
+        MoveToEx(hdc, x1, y1, nullptr);
+        LineTo(hdc, x2, y2);
+        SelectObject(hdc, op);
+        DeleteObject(spPen);
+    }
+}
+
+static void DrawGdiStallWarningIcon(HDC hdc, int cx, int cy, int radius, int tick) {
+    bool pulseHi = ((tick / 4) & 1) == 0;
+    COLORREF fillC = pulseHi ? RGB(245, 158, 11) : RGB(217, 119, 6);
+    HBRUSH br = CreateSolidBrush(fillC);
+    HPEN pen = CreatePen(PS_SOLID, 1, RGB(180, 83, 9));
+    HGDIOBJ ob = SelectObject(hdc, br);
+    HGDIOBJ op = SelectObject(hdc, pen);
+    Ellipse(hdc, cx - radius, cy - radius, cx + radius, cy + radius);
+    SelectObject(hdc, ob);
+    SelectObject(hdc, op);
+    DeleteObject(br);
+    DeleteObject(pen);
+
+    HPEN exPen = CreatePen(PS_SOLID, 2, RGB(255, 255, 255));
+    op = SelectObject(hdc, exPen);
+    MoveToEx(hdc, cx, cy - radius / 2, nullptr);
+    LineTo(hdc, cx, cy + 1);
+    MoveToEx(hdc, cx, cy + radius / 2 - 1, nullptr);
+    LineTo(hdc, cx, cy + radius / 2);
+    SelectObject(hdc, op);
+    DeleteObject(exPen);
+}
+
 static void DrawSolidBorderRect(HDC hdc, int x, int y, int w, int h, COLORREF fillCol, COLORREF borderCol) {
     HBRUSH fillB = CreateSolidBrush(fillCol);
     RECT r{ x, y, x + w, y + h };
@@ -2061,6 +2283,10 @@ static void PaintSceneOffscreen(HDC hdc, int cw, int ch) {
     const bcn::ApiCapabilities& c = gApp.caps[gApp.activeApi];
     const bool hasVerify = gApp.hasVerifySummary[gApp.activeApi];
     const bcn::VerifySummary& vs = gApp.lastVerify[gApp.activeApi];
+    const bcn::VerifyProgressSnapshot liveSnap = gApp.verifyRunning
+        ? gVerifyProgress.Snapshot()
+        : bcn::VerifyProgressSnapshot{};
+    const bool liveStalled = gApp.verifyRunning && liveSnap.is_stalled(bcn::kDefaultVerifyStallMs);
 
     FillRect(hdc, &full, gApp.bgBrush);
 
@@ -2125,7 +2351,7 @@ static void PaintSceneOffscreen(HDC hdc, int cw, int ch) {
     RECT aTitleR{ cardAx + 16, yCards + 12, cardAx + cardW - 16, yCards + 36 };
     DrawTextW(hdc, cardATitle.c_str(), -1, &aTitleR, txtAlign);
 
-    // Status Banner (Beginner-friendly Pass/Fail status)
+    // Status Banner (Live animated / Stall alert / Pass / Fail)
     int bannerY = yCards + 42;
     int bannerH = 56;
     int bannerX = cardAx + 16;
@@ -2133,7 +2359,41 @@ static void PaintSceneOffscreen(HDC hdc, int cw, int ch) {
 
     COLORREF banBg, banBorder, banText;
     std::wstring banTitle, banSub;
-    if (!c.available) {
+    if (gApp.verifyRunning) {
+        std::string durStr = bcn::FormatDurationCompact(liveSnap.elapsed_ms());
+        std::string activeCase = liveSnap.active_case.empty() ? "initializing" : liveSnap.active_case;
+        if (!liveSnap.active_substep.empty()) {
+            activeCase += " (" + liveSnap.active_substep + ")";
+        }
+        char subBuf[256];
+        if (liveStalled) {
+            banBg = RGB(255, 251, 235);
+            banBorder = ((gApp.verifyAnimTick / 4) & 1) == 0 ? RGB(245, 158, 11) : RGB(217, 119, 6);
+            banText = RGB(180, 83, 9);
+            banTitle = bcn::TrW(bcn::STR_CARD_STALL_TITLE, lang);
+            double stallSec = (double)liveSnap.stalled_ms() / 1000.0;
+            std::snprintf(subBuf, sizeof(subBuf), "%.1fs no progress on %s | %s %d/%d | %s",
+                          stallSec, activeCase.c_str(), liveSnap.api_tag.c_str(),
+                          liveSnap.completed_cases, liveSnap.total_cases, durStr.c_str());
+        } else {
+            banBg = RGB(239, 246, 255);
+            banBorder = RGB(147, 197, 253);
+            banText = RGB(30, 64, 175);
+            banTitle = bcn::TrW(bcn::STR_CARD_RUNNING_TITLE, lang);
+            if (liveSnap.is_suite) {
+                std::snprintf(subBuf, sizeof(subBuf), "[%d/%d %s] %d/%d - %s | %s",
+                              liveSnap.suite_step, liveSnap.suite_total, liveSnap.api_tag.c_str(),
+                              liveSnap.completed_cases, liveSnap.total_cases,
+                              activeCase.c_str(), durStr.c_str());
+            } else {
+                std::snprintf(subBuf, sizeof(subBuf), "%s %d/%d - %s | %s",
+                              liveSnap.api_tag.c_str(),
+                              liveSnap.completed_cases, liveSnap.total_cases,
+                              activeCase.c_str(), durStr.c_str());
+            }
+        }
+        banSub = bcn::Utf8ToWide(subBuf);
+    } else if (!c.available) {
         banBg = RGB(254, 242, 242); banBorder = RGB(254, 202, 202); banText = RGB(153, 27, 27);
         banTitle = bcn::TrW(bcn::STR_CARD_UNAVAIL_TITLE, lang);
         banSub = bcn::Utf8ToWide(c.unavailableReason);
@@ -2153,13 +2413,60 @@ static void PaintSceneOffscreen(HDC hdc, int cw, int ch) {
         banSub = bcn::TrW(bcn::STR_CARD_READY_SUB, lang);
     }
     DrawSolidBorderRect(hdc, bannerX, bannerY, bannerW, bannerH, banBg, banBorder);
+
+    int textLeft = bannerX + 12;
+    int textRight = bannerX + bannerW - 12;
+    if (gApp.verifyRunning) {
+        int iconCx = !rtl ? (bannerX + 24) : (bannerX + bannerW - 24);
+        int iconCy = bannerY + 25;
+        if (liveStalled) {
+            DrawGdiStallWarningIcon(hdc, iconCx, iconCy, 10, gApp.verifyAnimTick);
+        } else {
+            DrawGdiSpinner(hdc, iconCx, iconCy, 10, gApp.verifyAnimTick, RGB(2, 132, 199), banBg);
+        }
+        if (!rtl) textLeft += 28;
+        else textRight -= 28;
+    }
+
     SelectObject(hdc, gApp.uiBoldFont);
     SetTextColor(hdc, banText);
-    RECT btr{ bannerX + 12, bannerY + 6, bannerX + bannerW - 12, bannerY + 28 };
+    RECT btr{ textLeft, bannerY + 5, textRight, bannerY + 26 };
     DrawTextW(hdc, banTitle.c_str(), -1, &btr, txtAlign);
     SelectObject(hdc, gApp.uiFont);
-    RECT bsr{ bannerX + 12, bannerY + 28, bannerX + bannerW - 12, bannerY + 50 };
+    RECT bsr{ textLeft, bannerY + 26, textRight, bannerY + 46 };
     DrawTextW(hdc, banSub.c_str(), -1, &bsr, txtAlign | DT_END_ELLIPSIS);
+
+    if (gApp.verifyRunning) {
+        int barX0 = bannerX + 1;
+        int barX1 = bannerX + bannerW - 1;
+        int barW0 = std::max(10, barX1 - barX0);
+        int barY0 = bannerY + bannerH - 6;
+        int barY1 = bannerY + bannerH - 1;
+        RECT trackR{ barX0, barY0, barX1, barY1 };
+        HBRUSH trBr = CreateSolidBrush(liveStalled ? RGB(253, 230, 138) : RGB(219, 234, 254));
+        FillRect(hdc, &trackR, trBr);
+        DeleteObject(trBr);
+
+        float frac = liveSnap.fraction();
+        int fillW = (int)(barW0 * std::max(0.0f, std::min(1.0f, frac)));
+        if (fillW < 18) fillW = std::min(barW0, 18);
+        RECT fillR{ !rtl ? barX0 : (barX1 - fillW), barY0, !rtl ? (barX0 + fillW) : barX1, barY1 };
+        COLORREF baseFillC = liveStalled
+            ? (((gApp.verifyAnimTick / 4) & 1) == 0 ? RGB(245, 158, 11) : RGB(217, 119, 6))
+            : RGB(2, 132, 199);
+        HBRUSH fBr = CreateSolidBrush(baseFillC);
+        FillRect(hdc, &fillR, fBr);
+        DeleteObject(fBr);
+
+        if (!liveStalled && barW0 > 36) {
+            int sweepSpan = 36;
+            int sweepX = barX0 + ((gApp.verifyAnimTick * 9) % (barW0 - sweepSpan));
+            RECT swR{ sweepX, barY0, std::min(barX1, sweepX + sweepSpan), barY1 };
+            HBRUSH swBr = CreateSolidBrush(RGB(56, 189, 248));
+            FillRect(hdc, &swR, swBr);
+            DeleteObject(swBr);
+        }
+    }
 
     // Beginner Format Badges Row (BC1..BC7)
     int badgeY = bannerY + bannerH + 8;
@@ -2178,6 +2485,7 @@ static void PaintSceneOffscreen(HDC hdc, int cw, int ch) {
         { "BC7",  c.fmtSupported[bcn::DIAG_BC7],  c.fmtApiInapplicable[bcn::DIAG_BC7],  bcn::DIAG_BC7, "0.0235" }
     };
 
+    const bool liveMatchesTab = gApp.verifyRunning && (liveSnap.api == (int)gApp.activeApi);
     for (int i = 0; i < badgeCount; i++) {
         int bi = !rtl ? i : (badgeCount - 1 - i);
         const RowSpec& sp = specs[bi];
@@ -2185,7 +2493,31 @@ static void PaintSceneOffscreen(HDC hdc, int cw, int ch) {
         int bx = bannerX + i * (bW + bGap);
         COLORREF bBg, bBrd, bTxt;
         std::wstring bStat;
-        if (sp.na) {
+        if (gApp.verifyRunning && liveMatchesTab && !sp.na && c.available && sp.hw) {
+            int fTot = liveSnap.fmt_total[sp.fam];
+            int fDone = liveSnap.fmt_done[sp.fam];
+            int fFail = liveSnap.fmt_fail[sp.fam];
+            bool isActiveFmt = (liveSnap.active_fmt == (int)sp.fam);
+            if (isActiveFmt && liveStalled) {
+                bBg = RGB(255, 251, 235); bBrd = RGB(245, 158, 11); bTxt = RGB(180, 83, 9);
+                bStat = L"STALL";
+            } else if (fTot > 0 && fDone >= fTot && !isActiveFmt) {
+                if (fFail > 0) {
+                    bBg = RGB(254, 242, 242); bBrd = RGB(254, 202, 202); bTxt = RGB(220, 38, 38); bStat = L"FAIL";
+                } else {
+                    bBg = RGB(240, 253, 244); bBrd = RGB(187, 247, 208); bTxt = RGB(22, 101, 52); bStat = L"PASS";
+                }
+            } else if (isActiveFmt) {
+                bool pulse = ((gApp.verifyAnimTick / 3) & 1) == 0;
+                bBg = pulse ? RGB(219, 234, 254) : RGB(239, 246, 255);
+                bBrd = RGB(2, 132, 199);
+                bTxt = RGB(3, 105, 161);
+                bStat = L"RUN";
+            } else {
+                bBg = RGB(241, 245, 249); bBrd = RGB(203, 213, 225); bTxt = RGB(100, 116, 139);
+                bStat = L"WAIT";
+            }
+        } else if (sp.na) {
             bBg = RGB(241, 245, 249); bBrd = RGB(226, 232, 240); bTxt = RGB(148, 163, 184); bStat = L"N/A";
         } else if (!c.available || !sp.hw) {
             bBg = RGB(254, 242, 242); bBrd = RGB(254, 202, 202); bTxt = RGB(220, 38, 38); bStat = L"NO";
@@ -2263,6 +2595,7 @@ static void PaintSceneOffscreen(HDC hdc, int cw, int ch) {
             COLORREF statusCol = RGB(2, 132, 199);
             COLORREF barCol = RGB(148, 163, 184);
             float fillFrac = 1.0f;
+            bool rowShimmer = false;
             char deltaStr[32] = "--";
             char limitStr[32];
             std::snprintf(limitStr, sizeof(limitStr), "%s", sp.limit);
@@ -2280,11 +2613,48 @@ static void PaintSceneOffscreen(HDC hdc, int cw, int ch) {
                 fillFrac = 0.2f;
             }
 
-            if (gApp.verifyRunning && !sp.na && c.available) {
-                statusLabel = bcn::TrW(bcn::STR_STAT_TESTING, lang);
-                statusCol = RGB(217, 119, 6);
-                barCol = RGB(245, 158, 11);
-                fillFrac = 0.5f;
+            if (gApp.verifyRunning && !sp.na && c.available && sp.hw) {
+                if (liveMatchesTab) {
+                    int fTot = liveSnap.fmt_total[sp.fam];
+                    int fDone = liveSnap.fmt_done[sp.fam];
+                    int fFail = liveSnap.fmt_fail[sp.fam];
+                    bool isActiveFmt = (liveSnap.active_fmt == (int)sp.fam);
+                    if (isActiveFmt && liveStalled) {
+                        statusLabel = bcn::TrW(bcn::STR_STAT_STALL, lang);
+                        statusCol = RGB(180, 83, 9);
+                        barCol = ((gApp.verifyAnimTick / 4) & 1) == 0 ? RGB(245, 158, 11) : RGB(217, 119, 6);
+                        fillFrac = (fTot > 0) ? std::max(0.15f, (float)fDone / (float)fTot) : 0.5f;
+                    } else if (fTot > 0 && fDone >= fTot && !isActiveFmt) {
+                        if (fFail > 0) {
+                            statusLabel = bcn::TrW(bcn::STR_STAT_FAIL, lang);
+                            statusCol = RGB(220, 38, 38);
+                            barCol = RGB(220, 38, 38);
+                            fillFrac = std::max(0.25f, (float)liveSnap.fmt_pass[sp.fam] / (float)std::max(1, fDone));
+                        } else {
+                            statusLabel = bcn::TrW(bcn::STR_STAT_PASS, lang);
+                            statusCol = RGB(5, 150, 105);
+                            barCol = RGB(16, 185, 129);
+                            fillFrac = 1.0f;
+                        }
+                    } else if (isActiveFmt) {
+                        statusLabel = bcn::TrW(bcn::STR_STAT_TESTING, lang);
+                        statusCol = RGB(2, 132, 199);
+                        barCol = RGB(2, 132, 199);
+                        fillFrac = (fTot > 0) ? std::max(0.15f, (float)fDone / (float)fTot) : 0.45f;
+                        rowShimmer = true;
+                    } else {
+                        statusLabel = bcn::TrW(bcn::STR_STAT_READY, lang);
+                        statusCol = RGB(100, 116, 139);
+                        barCol = RGB(203, 213, 225);
+                        fillFrac = 0.08f;
+                    }
+                } else {
+                    statusLabel = bcn::TrW(bcn::STR_STAT_TESTING, lang);
+                    statusCol = RGB(217, 119, 6);
+                    barCol = RGB(245, 158, 11);
+                    fillFrac = 0.5f;
+                    rowShimmer = true;
+                }
             } else if (hasVerify && st.total > 0 && !sp.na) {
                 if (st.fail > 0) {
                     statusLabel = bcn::TrW(bcn::STR_STAT_FAIL, lang);
@@ -2341,6 +2711,14 @@ static void PaintSceneOffscreen(HDC hdc, int cw, int ch) {
                 HBRUSH fillBr = CreateSolidBrush(barCol);
                 FillRect(hdc, &fillR, fillBr);
                 DeleteObject(fillBr);
+            }
+            if (rowShimmer && trackW > 14) {
+                int shW = std::min(14, trackW / 3);
+                int shOff = (gApp.verifyAnimTick * 5) % std::max(1, trackW - shW);
+                RECT shR{ cBarX + shOff, barTop, cBarX + shOff + shW, barTop + barH };
+                HBRUSH shBr = CreateSolidBrush(RGB(56, 189, 248));
+                FillRect(hdc, &shR, shBr);
+                DeleteObject(shBr);
             }
         }
         DeleteObject(rowPen);
@@ -2428,7 +2806,11 @@ static void PaintSceneOffscreen(HDC hdc, int cw, int ch) {
 
     // --- Bottom Status Bar ---
     SelectObject(hdc, gApp.uiFont);
-    SetTextColor(hdc, (!c.available || (hasVerify && vs.fail > 0)) ? RGB(185, 28, 28) : RGB(30, 41, 59));
+    COLORREF stCol = RGB(30, 41, 59);
+    if (liveStalled) stCol = RGB(180, 83, 9);
+    else if (gApp.verifyRunning) stCol = RGB(2, 132, 199);
+    else if (!c.available || (hasVerify && vs.fail > 0)) stCol = RGB(185, 28, 28);
+    SetTextColor(hdc, stCol);
     RECT stR{ 20, ch - 30, cw - 180, ch - 8 };
     DrawTextW(hdc, bcn::Utf8ToWide(gApp.statusText).c_str(), -1, &stR, txtAlign | DT_END_ELLIPSIS);
 
@@ -2829,12 +3211,129 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
                 InvalidateRect(hWnd, nullptr, FALSE);
             }
             return 0;
+        case WM_TIMER:
+            if (wp == ID_TIMER_VERIFY_ANIM && gApp.verifyRunning) {
+                gApp.verifyAnimTick++;
+                gApp.statusText = BuildLiveVerifyStatusText(gVerifyProgress.Snapshot());
+                InvalidateRect(hWnd, nullptr, FALSE);
+            }
+            return 0;
+        case WM_APP_VERIFY_DONE: {
+            VerifyWorkerResult* res = reinterpret_cast<VerifyWorkerResult*>(lp);
+            KillTimer(hWnd, ID_TIMER_VERIFY_ANIM);
+            if (gApp.verifyThread) {
+                WaitForSingleObject(gApp.verifyThread, 2000);
+                CloseHandle(gApp.verifyThread);
+                gApp.verifyThread = nullptr;
+            }
+            gApp.verifyRunning = false;
+            gApp.verifyIsSuite = false;
+            if (res) {
+                gApp.hasVerifySummary[res->api] = true;
+                gApp.lastVerify[res->api] = res->summary;
+                char sbuf[256];
+                std::snprintf(sbuf, sizeof(sbuf),
+                    "Verification (%s): %d PASS | %d FAIL | %d SKIP -> %s (exit=%d)",
+                    bcn::ApiDisplayName(res->api), res->summary.pass, res->summary.fail,
+                    res->summary.skipped, bcn::VariantResultFilename(res->api), res->exitCode);
+                gApp.statusText = sbuf;
+                delete res;
+            }
+            SyncLauncherButtons();
+            InvalidateRect(hWnd, nullptr, FALSE);
+            return 0;
+        }
+        case WM_APP_RUNALL_DONE: {
+            RunAllWorkerResult* res = reinterpret_cast<RunAllWorkerResult*>(lp);
+            KillTimer(hWnd, ID_TIMER_VERIFY_ANIM);
+            if (gApp.verifyThread) {
+                WaitForSingleObject(gApp.verifyThread, 2000);
+                CloseHandle(gApp.verifyThread);
+                gApp.verifyThread = nullptr;
+            }
+            gApp.verifyRunning = false;
+            gApp.verifyIsSuite = false;
+            if (res) {
+                int totalPass = 0, totalFail = 0, totalSkip = 0;
+                for (int i = 0; i < 3; i++) {
+                    gApp.hasVerifySummary[i] = true;
+                    gApp.lastVerify[i] = res->perApi[i];
+                    totalPass += res->perApi[i].pass;
+                    totalFail += res->perApi[i].fail;
+                    totalSkip += res->perApi[i].skipped;
+                }
+                char sbuf[256];
+                std::snprintf(sbuf, sizeof(sbuf),
+                    "All Suite (DXVK+VKD3D): %d PASS | %d FAIL | %d SKIP -> %s (exit=%d)",
+                    totalPass, totalFail, totalSkip,
+                    res->bundledZip ? bcn::UnifiedBundleFilename(bcn::VariantArchTag())
+                                    : bcn::UnifiedReportFilename(bcn::VariantArchTag()),
+                    res->exitCode);
+                gApp.statusText = sbuf;
+                delete res;
+            }
+            SyncLauncherButtons();
+            InvalidateRect(hWnd, nullptr, FALSE);
+            return 0;
+        }
         case WM_DESTROY:
+            gApp.verifyClosing = true;
+            KillTimer(hWnd, ID_TIMER_VERIFY_ANIM);
+            if (gApp.verifyThread) {
+                WaitForSingleObject(gApp.verifyThread, 500);
+                CloseHandle(gApp.verifyThread);
+                gApp.verifyThread = nullptr;
+            }
             ShutdownActiveBench();
             PostQuitMessage(0);
             return 0;
     }
     return DefWindowProcW(hWnd, msg, wp, lp);
+}
+
+struct CliMonitorCtx {
+    HANDLE stopEvent = nullptr;
+    bcn::VerifyProgressTracker* tracker = nullptr;
+    bool isTty = false;
+};
+
+static DWORD WINAPI CliMonitorProc(LPVOID param) {
+    CliMonitorCtx* ctx = static_cast<CliMonitorCtx*>(param);
+    if (!ctx || !ctx->stopEvent || !ctx->tracker) return 0;
+
+    int frameIdx = 0;
+    bool wasStalled = false;
+    int lastSuiteStep = -1;
+    uint64_t lastPrintMs = 0;
+
+    if (!ctx->isTty) {
+        bcn::VerifyProgressSnapshot snap = ctx->tracker->Snapshot();
+        std::fprintf(stderr, "%s\n", bcn::FormatCliProgressLine(snap, 0).c_str());
+        std::fflush(stderr);
+        lastSuiteStep = snap.suite_step;
+        lastPrintMs = snap.now_ms;
+    }
+
+    while (WaitForSingleObject(ctx->stopEvent, 100) == WAIT_TIMEOUT) {
+        bcn::VerifyProgressSnapshot snap = ctx->tracker->Snapshot();
+        const bool stalled = snap.is_stalled(bcn::kDefaultVerifyStallMs);
+        const std::string line = bcn::FormatCliProgressLine(snap, frameIdx++);
+        if (ctx->isTty) {
+            std::fprintf(stderr, "\r%-78s", line.c_str());
+            std::fflush(stderr);
+        } else {
+            if (stalled != wasStalled ||
+                snap.suite_step != lastSuiteStep ||
+                (snap.now_ms - lastPrintMs) >= 5000ull) {
+                std::fprintf(stderr, "%s\n", line.c_str());
+                std::fflush(stderr);
+                lastPrintMs = snap.now_ms;
+            }
+        }
+        wasStalled = stalled;
+        lastSuiteStep = snap.suite_step;
+    }
+    return 0;
 }
 
 int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
@@ -2845,30 +3344,88 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
     }
 
     if (cliOpt.verify) {
-        if (cliOpt.api_all) {
-            int exitCode = RunUnifiedAllApis(cliOpt, false, nullptr);
-            ExitProcess((UINT)exitCode);
-        }
-        int exitCode = 2;
-        const char* outPath = bcn::VariantResultFilename(cliOpt.api);
-        if (cliOpt.api == bcn::API_DX9) {
-            exitCode = bcn::RunVerificationDx9(cliOpt, outPath);
-        } else if (cliOpt.api == bcn::API_DX12) {
-            exitCode = bcn::RunVerificationDx12(cliOpt, outPath);
-        } else {
-            bcn::PrepareDxvkVerifyEnvironment(cliOpt, bcn::API_DX11);
-            D3D_FEATURE_LEVEL reqLevels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0 };
-            D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
-            ID3D11Device* offDev = nullptr;
-            ID3D11DeviceContext* offCtx = nullptr;
-            if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
-                                         reqLevels, 3, D3D11_SDK_VERSION, &offDev, &fl, &offCtx))) {
-                exitCode = EmitDx11DeviceUnavailableResult(cliOpt, outPath, nullptr);
-                ExitProcess((UINT)exitCode);
+        char childBuf[16] = {};
+        const bool isChildSubprocess =
+            (GetEnvironmentVariableA("BCNBENCH_CHILD_SUBPROCESS", childBuf, sizeof(childBuf)) > 0 &&
+             childBuf[0] == '1');
+
+        HANDLE monThread = nullptr;
+        HANDLE stopEvent = nullptr;
+        CliMonitorCtx monCtx{};
+        bool showCliProgress = !isChildSubprocess;
+        bool cliIsTty = false;
+
+        if (showCliProgress) {
+            HANDLE hErr = GetStdHandle(STD_ERROR_HANDLE);
+            if (!hErr || hErr == INVALID_HANDLE_VALUE || GetFileType(hErr) == FILE_TYPE_UNKNOWN) {
+                if (AttachConsole(ATTACH_PARENT_PROCESS)) {
+                    std::freopen("CONOUT$", "w", stderr);
+                    hErr = GetStdHandle(STD_ERROR_HANDLE);
+                }
             }
-            exitCode = bcn::RunVerification(offDev, offCtx, cliOpt, outPath);
-            offCtx->Release();
-            offDev->Release();
+            DWORD conMode = 0;
+            cliIsTty = (hErr && hErr != INVALID_HANDLE_VALUE && GetConsoleMode(hErr, &conMode));
+
+            if (cliOpt.api_all) {
+                int estTotal = 0;
+                int estFmt[bcn::DIAG_COUNT]{};
+                bcn::EstimateVerificationTotals(cliOpt, bcn::API_DX9, &estTotal, estFmt);
+                gVerifyProgress.Start(0, "DX9", estTotal, estFmt, 0, true, 1, 3);
+            } else {
+                int estTotal = 0;
+                int estFmt[bcn::DIAG_COUNT]{};
+                bcn::EstimateVerificationTotals(cliOpt, cliOpt.api, &estTotal, estFmt);
+                gVerifyProgress.Start((int)cliOpt.api, bcn::ApiDisplayName(cliOpt.api), estTotal, estFmt);
+            }
+
+            stopEvent = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+            if (stopEvent) {
+                monCtx.stopEvent = stopEvent;
+                monCtx.tracker = &gVerifyProgress;
+                monCtx.isTty = cliIsTty;
+                monThread = CreateThread(nullptr, 0, CliMonitorProc, &monCtx, 0, nullptr);
+            }
+        }
+
+        int exitCode = 2;
+        if (cliOpt.api_all) {
+            exitCode = RunUnifiedAllApis(cliOpt, false, nullptr, nullptr, showCliProgress ? &gVerifyProgress : nullptr);
+        } else {
+            const char* outPath = bcn::VariantResultFilename(cliOpt.api);
+            if (cliOpt.api == bcn::API_DX9) {
+                exitCode = bcn::RunVerificationDx9(cliOpt, outPath, nullptr, showCliProgress ? &gVerifyProgress : nullptr);
+            } else if (cliOpt.api == bcn::API_DX12) {
+                exitCode = bcn::RunVerificationDx12(cliOpt, outPath, nullptr, showCliProgress ? &gVerifyProgress : nullptr);
+            } else {
+                bcn::PrepareDxvkVerifyEnvironment(cliOpt, bcn::API_DX11);
+                D3D_FEATURE_LEVEL reqLevels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0 };
+                D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+                ID3D11Device* offDev = nullptr;
+                ID3D11DeviceContext* offCtx = nullptr;
+                if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
+                                             reqLevels, 3, D3D11_SDK_VERSION, &offDev, &fl, &offCtx))) {
+                    exitCode = EmitDx11DeviceUnavailableResult(cliOpt, outPath, nullptr);
+                } else {
+                    exitCode = bcn::RunVerification(offDev, offCtx, cliOpt, outPath, nullptr,
+                                                    showCliProgress ? &gVerifyProgress : nullptr);
+                    offCtx->Release();
+                    offDev->Release();
+                }
+            }
+        }
+
+        if (showCliProgress) {
+            gVerifyProgress.Finish();
+            if (stopEvent) SetEvent(stopEvent);
+            if (monThread) {
+                WaitForSingleObject(monThread, 1000);
+                CloseHandle(monThread);
+            }
+            if (stopEvent) CloseHandle(stopEvent);
+            std::string finLine = bcn::FormatCliProgressLine(gVerifyProgress.Snapshot(), 0);
+            if (cliIsTty) std::fprintf(stderr, "\r%-78s\n", finLine.c_str());
+            else std::fprintf(stderr, "%s\n", finLine.c_str());
+            std::fflush(stderr);
         }
         ExitProcess((UINT)exitCode);
     }

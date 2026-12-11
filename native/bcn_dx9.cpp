@@ -760,7 +760,18 @@ static bool UploadDx9Tex2DMip(IDirect3DTexture9* tex, UINT level, const uint8_t*
     return true;
 }
 
-int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* summary_out) {
+int RunVerificationDx9(const Options& opt, const char* out_path,
+                       VerifySummary* summary_out,
+                       VerifyProgressTracker* progress) {
+    const bool ownsProgress = (progress && progress->Snapshot().state != VERIFY_RUNNING);
+    if (ownsProgress) {
+        int estTotal = 0;
+        int estFmt[DIAG_COUNT]{};
+        EstimateVerificationTotals(opt, API_DX9, &estTotal, estFmt);
+        progress->Start(0, "DX9", estTotal, estFmt);
+    }
+    if (progress) progress->SetActiveLabel("dx9_init", "probe");
+
     // Configure DXVK logs and opt-in DXVK_CONFIG BEFORE first D3D9 device creation (Decision 4 & 6)
     PrepareDxvkVerifyEnvironment(opt, API_DX9);
 
@@ -798,6 +809,7 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
         emitLine(FormatResult(r));
         if (r.not_run) {
             notRunCount++;
+            if (progress) progress->RecordCaseResult(r.case_name, -1, false, false, false, true);
             return;
         }
         int df = mapDiagFamily(r.fmt);
@@ -813,6 +825,7 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
             if (requiredIfSkipped) requiredSkippedCount++;
             else infoSkippedCount++;
             if (df >= 0 && df < DIAG_COUNT) perFmt[df].skipped++;
+            if (progress) progress->RecordCaseResult(r.case_name, df, false, false, true, false);
         } else {
             bool ok = (r.max_delta <= r.limit && r.reason.empty());
             if (ok) {
@@ -822,6 +835,7 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
                 failCount++;
                 if (df >= 0 && df < DIAG_COUNT) perFmt[df].fail++;
             }
+            if (progress) progress->RecordCaseResult(r.case_name, df, ok, !ok, false, false);
         }
         if (r.known_limitation || r.forced) limitedCount++;
     };
@@ -860,6 +874,7 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
         emitLine(FormatSummary(passCount, failCount, skippedCount, limitedCount,
                                totalUploads, effReqSkip));
         writer.Close();
+        if (ownsProgress) progress->Finish();
         int ec = ExitCode(failCount, effReqSkip);
         if (summary_out) {
             *summary_out = VerifySummary{
@@ -950,6 +965,7 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
 
     const auto& cases = opt.sim.empty() ? VerificationCases(opt) : std::vector<VerifyCase>{};
     for (const auto& vc : cases) {
+        if (progress) progress->BeginCase(vc.name, DiagFamilyFromFmt(vc.fmt));
         contentHash = Dx9Fnv1aStr(contentHash, vc.name);
         ResultRow row{};
         row.case_name = vc.name;
@@ -1082,6 +1098,11 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
 
             if (extraReason.empty()) {
                 for (int z = 0; z < vc.depth; z++) {
+                    if (progress) {
+                        char sbuf[32];
+                        std::snprintf(sbuf, sizeof(sbuf), "slice %d/%d", z + 1, vc.depth);
+                        progress->Heartbeat(sbuf);
+                    }
                     float sliceW = ((float)z + 0.5f) / (float)vc.depth;
                     std::vector<float> gpuRgba;
                     if (!Dx9RenderAndReadback(dev, pipe, vtex, true, sliceW, vc.srgb, 0,
@@ -1162,6 +1183,11 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
             };
 
             for (int m = 0; m < vc.mips; m++) {
+                if (progress && vc.mips > 1) {
+                    char sbuf[32];
+                    std::snprintf(sbuf, sizeof(sbuf), "mip %d/%d", m + 1, vc.mips);
+                    progress->Heartbeat(sbuf);
+                }
                 int mw = std::max(1, vc.w >> m);
                 int mh = std::max(1, vc.h >> m);
                 int bx = std::max(1, (mw + 3) / 4);
@@ -1253,6 +1279,7 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
 
     if (!opt.quick && opt.sim.empty()) {
         if (FormatEnabled(opt, "viewformat_dual")) {
+            if (progress) progress->BeginCase("viewformat_dual", DIAG_BC1);
             ResultRow r{};
             r.case_name = "viewformat_dual";
             r.fmt = "BC1_TYPELESS";
@@ -1265,6 +1292,7 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
         }
 
         if (FormatEnabled(opt, "srgb_vs_unorm")) {
+            if (progress) progress->BeginCase("srgb_vs_unorm", DIAG_BC1);
             ResultRow r{};
             r.case_name = "srgb_vs_unorm";
             r.fmt = "BC1_SRGB";
@@ -1322,6 +1350,7 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
         }
 
         if (FormatEnabled(opt, "lifecycle")) {
+            if (progress) progress->BeginCase("lifecycle", DIAG_BC3, "alloc 0/200");
             ResultRow r{};
             r.case_name = "lifecycle";
             r.fmt = "BC3_UNORM";
@@ -1335,6 +1364,11 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
             std::vector<uint8_t> smallRgba = MakeTestImageRGBA(16, 16);
             std::vector<uint8_t> smallBlocks = EncodeImageBCn(MODE_BC1, smallRgba, 16, 16);
             for (int i = 0; i < 200; i++) {
+                if (progress && (i % 25) == 0) {
+                    char sbuf[32];
+                    std::snprintf(sbuf, sizeof(sbuf), "alloc %d/200", i + 1);
+                    progress->Heartbeat(sbuf);
+                }
                 IDirect3DTexture9* st = nullptr;
                 if (SUCCEEDED(dev->CreateTexture(16, 16, 1, 0, D3DFMT_DXT1, D3DPOOL_MANAGED, &st, nullptr))) {
                     created++;
@@ -1381,6 +1415,7 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
         }
 
         if (FormatEnabled(opt, "image_to_image")) {
+            if (progress) progress->BeginCase("image_to_image", DIAG_BC1);
             ResultRow r{};
             r.case_name = "image_to_image";
             r.fmt = "BC1_UNORM";
@@ -1427,6 +1462,7 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
         }
 
         if (FormatEnabled(opt, "capability")) {
+            if (progress) progress->BeginCase("capability", -1);
             struct Cap9 { const char* name; D3DFORMAT fmt; bool required; };
             const Cap9 kCaps[5] = {
                 { "DXT1_BC1",  D3DFMT_DXT1, true },
@@ -1465,6 +1501,7 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
     }
 
     // D3D9 DXVK Feature Suite (D9-0..D9-5; D9-4 runs last)
+    if (progress) progress->BeginCase("dxvk_sim", -1, opt.sim.empty() ? "phases" : opt.sim);
     Dx9DxvkProbe dxvkProbe{};
     ProbeDx9DxvkCapabilities(d3d, dm.Format, &dxvkProbe);
     totalUploads += RunDx9DxvkSimulationPhases(
@@ -1485,6 +1522,7 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
                                         totalUploads, requiredSkippedCount);
     emitLine(sumLine);
     writer.Close();
+    if (ownsProgress) progress->Finish();
 
     int exitCode = ExitCode(failCount, requiredSkippedCount);
     if (summary_out) {

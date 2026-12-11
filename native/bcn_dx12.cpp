@@ -826,7 +826,18 @@ struct Dx12VerifyRuntime {
     }
 };
 
-int RunVerificationDx12(const Options& opt, const char* out_path, VerifySummary* summary_out) {
+int RunVerificationDx12(const Options& opt, const char* out_path,
+                        VerifySummary* summary_out,
+                        VerifyProgressTracker* progress) {
+    const bool ownsProgress = (progress && progress->Snapshot().state != VERIFY_RUNNING);
+    if (ownsProgress) {
+        int estTotal = 0;
+        int estFmt[DIAG_COUNT]{};
+        EstimateVerificationTotals(opt, API_DX12, &estTotal, estFmt);
+        progress->Start(2, "DX12", estTotal, estFmt);
+    }
+    if (progress) progress->SetActiveLabel("dx12_init", "probe");
+
     // Configure VKD3D/DXVK logs and opt-in VKD3D_CONFIG BEFORE device/probe creation (Decision 4 & 6)
     PrepareDxvkVerifyEnvironment(opt, API_DX12);
 
@@ -883,6 +894,7 @@ int RunVerificationDx12(const Options& opt, const char* out_path, VerifySummary*
         emitLine(FormatResult(r));
         if (r.not_run) {
             notRunCount++;
+            if (progress) progress->RecordCaseResult(r.case_name, -1, false, false, false, true);
             return;
         }
         int df = mapDiagFamily(r.fmt);
@@ -898,6 +910,7 @@ int RunVerificationDx12(const Options& opt, const char* out_path, VerifySummary*
             if (requiredIfSkipped) requiredSkippedCount++;
             else infoSkippedCount++;
             if (df >= 0 && df < DIAG_COUNT) perFmt[df].skipped++;
+            if (progress) progress->RecordCaseResult(r.case_name, df, false, false, true, false);
         } else {
             bool ok = (r.max_delta <= r.limit && r.reason.empty());
             if (ok) {
@@ -907,6 +920,7 @@ int RunVerificationDx12(const Options& opt, const char* out_path, VerifySummary*
                 failCount++;
                 if (df >= 0 && df < DIAG_COUNT) perFmt[df].fail++;
             }
+            if (progress) progress->RecordCaseResult(r.case_name, df, ok, !ok, false, false);
         }
         if (r.known_limitation || r.forced) limitedCount++;
     };
@@ -943,6 +957,7 @@ int RunVerificationDx12(const Options& opt, const char* out_path, VerifySummary*
         emitLine(FormatSummary(passCount, failCount, skippedCount, limitedCount,
                                totalUploads, requiredSkippedCount));
         writer.Close();
+        if (ownsProgress) progress->Finish();
         int ec = ExitCode(failCount, requiredSkippedCount);
         if (ec == 0) ec = 2;
         if (summary_out) {
@@ -1017,6 +1032,7 @@ int RunVerificationDx12(const Options& opt, const char* out_path, VerifySummary*
 
     const auto& cases = opt.sim.empty() ? VerificationCases(opt) : std::vector<VerifyCase>{};
     for (const auto& vc : cases) {
+        if (progress) progress->BeginCase(vc.name, DiagFamilyFromFmt(vc.fmt));
         contentHash = Dx12Fnv1aStr(contentHash, vc.name);
         ResultRow row{};
         row.case_name = vc.name;
@@ -1168,6 +1184,11 @@ int RunVerificationDx12(const Options& opt, const char* out_path, VerifySummary*
                 srvd.Texture3D.MipLevels = 1;
 
                 for (int z = 0; z < vc.depth; z++) {
+                    if (progress) {
+                        char sbuf[32];
+                        std::snprintf(sbuf, sizeof(sbuf), "slice %d/%d", z + 1, vc.depth);
+                        progress->Heartbeat(sbuf);
+                    }
                     float sliceW = ((float)z + 0.5f) / (float)vc.depth;
                     std::vector<float> gpuRgba;
                     if (!rt.RenderAndReadback(tex, srvd, 2u, 0u, sliceW, vc.w, vc.h,
@@ -1208,6 +1229,12 @@ int RunVerificationDx12(const Options& opt, const char* out_path, VerifySummary*
             }
             for (int layer = 0; layer < vc.layers; layer++) {
                 for (int m = 0; m < vc.mips; m++) {
+                    if (progress && (vc.mips > 1 || vc.layers > 1)) {
+                        char sbuf[40];
+                        if (vc.layers > 1) std::snprintf(sbuf, sizeof(sbuf), "layer %d/%d", layer + 1, vc.layers);
+                        else std::snprintf(sbuf, sizeof(sbuf), "mip %d/%d", m + 1, vc.mips);
+                        progress->Heartbeat(sbuf);
+                    }
                     int mw = std::max(1, vc.w >> m);
                     int mh = std::max(1, vc.h >> m);
                     int bx = std::max(1, (mw + 3) / 4);
@@ -1369,6 +1396,7 @@ int RunVerificationDx12(const Options& opt, const char* out_path, VerifySummary*
             char cname[64];
             std::snprintf(cname, sizeof(cname), "%s_%.2f", isSigned ? "BC6H_SF16" : "BC6H_UF16", val);
             if (!FormatEnabled(opt, cname) && !FormatEnabled(opt, isSigned ? "BC6H_SF16" : "BC6H_UF16")) return;
+            if (progress) progress->BeginCase(cname, DIAG_BC6H);
 
             ResultRow r{};
             r.case_name = cname;
@@ -1446,6 +1474,7 @@ int RunVerificationDx12(const Options& opt, const char* out_path, VerifySummary*
         for (float v : kBc6Neg)  { runBc6Case(true, v); }
 
         if (FormatEnabled(opt, "viewformat_dual")) {
+            if (progress) progress->BeginCase("viewformat_dual", DIAG_BC1);
             ResultRow r{};
             r.case_name = "viewformat_dual";
             r.fmt = "BC1_TYPELESS";
@@ -1515,6 +1544,7 @@ int RunVerificationDx12(const Options& opt, const char* out_path, VerifySummary*
         }
 
         if (FormatEnabled(opt, "srgb_vs_unorm")) {
+            if (progress) progress->BeginCase("srgb_vs_unorm", DIAG_BC1);
             ResultRow r{};
             r.case_name = "srgb_vs_unorm";
             r.fmt = "BC1_SRGB";
@@ -1584,6 +1614,7 @@ int RunVerificationDx12(const Options& opt, const char* out_path, VerifySummary*
         }
 
         if (FormatEnabled(opt, "lifecycle")) {
+            if (progress) progress->BeginCase("lifecycle", DIAG_BC7, "alloc 0/200");
             ResultRow r{};
             r.case_name = "lifecycle";
             r.fmt = "BC7_UNORM";
@@ -1596,6 +1627,11 @@ int RunVerificationDx12(const Options& opt, const char* out_path, VerifySummary*
             int created = 0, released = 0;
             auto smallBlocks = Dx12EncodeBlocksForCase(FMT_BC1, 16, 16);
             for (int i = 0; i < 200; i++) {
+                if (progress && (i % 25) == 0) {
+                    char sbuf[32];
+                    std::snprintf(sbuf, sizeof(sbuf), "alloc %d/200", i + 1);
+                    progress->Heartbeat(sbuf);
+                }
                 D3D12_RESOURCE_DESC td{};
                 td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
                 td.Width = 16; td.Height = 16; td.DepthOrArraySize = 1; td.MipLevels = 1;
@@ -1663,6 +1699,7 @@ int RunVerificationDx12(const Options& opt, const char* out_path, VerifySummary*
         }
 
         if (FormatEnabled(opt, "image_to_image")) {
+            if (progress) progress->BeginCase("image_to_image", DIAG_BC1);
             ResultRow r{};
             r.case_name = "image_to_image";
             r.fmt = "BC1_UNORM";
@@ -1732,6 +1769,7 @@ int RunVerificationDx12(const Options& opt, const char* out_path, VerifySummary*
         }
 
         if (FormatEnabled(opt, "capability")) {
+            if (progress) progress->BeginCase("capability", -1);
             struct Cap12 { const char* name; DXGI_FORMAT dx; };
             const Cap12 kCaps[14] = {
                 { "BC1_UNORM",     DXGI_FORMAT_BC1_UNORM },
@@ -1779,6 +1817,7 @@ int RunVerificationDx12(const Options& opt, const char* out_path, VerifySummary*
     }
 
     // DX12 Real-Game Workload Simulation Suite (Phases 0-8)
+    if (progress) progress->BeginCase("vkd3d_sim", -1, opt.sim.empty() ? "phases" : opt.sim);
     totalUploads += RunDx12SimulationPhases(
         rt.dev,
         ldr.serializeRootSig,
@@ -1804,6 +1843,7 @@ int RunVerificationDx12(const Options& opt, const char* out_path, VerifySummary*
                                         totalUploads, requiredSkippedCount);
     emitLine(sumLine);
     writer.Close();
+    if (ownsProgress) progress->Finish();
 
     int exitCode = ExitCode(failCount, requiredSkippedCount);
     if (summary_out) {

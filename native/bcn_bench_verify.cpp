@@ -394,7 +394,17 @@ static float MaxDeltaAcrossChannels(const Delta& d, unsigned channels) {
 
 int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
                     const Options& opt, const char* out_path,
-                    VerifySummary* summary_out) {
+                    VerifySummary* summary_out,
+                    VerifyProgressTracker* progress) {
+    const bool ownsProgress = (progress && progress->Snapshot().state != VERIFY_RUNNING);
+    if (ownsProgress) {
+        int estTotal = 0;
+        int estFmt[DIAG_COUNT]{};
+        EstimateVerificationTotals(opt, API_DX11, &estTotal, estFmt);
+        progress->Start(1, "DX11", estTotal, estFmt);
+    }
+    if (progress) progress->SetActiveLabel("dx11_init", "probe");
+
     IncrementalResultWriter writer;
     writer.Open(out_path);
     auto emitLine = [&](const std::string& s) {
@@ -481,6 +491,7 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
         emitLine(FormatResult(r));
         if (r.not_run) {
             notRunCount++;
+            if (progress) progress->RecordCaseResult(r.case_name, -1, false, false, false, true);
             return;
         }
         int df = mapDiagFamily(r.fmt);
@@ -496,6 +507,7 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
             if (requiredIfSkipped) requiredSkippedCount++;
             else infoSkippedCount++;
             if (df >= 0 && df < DIAG_COUNT) perFmt[df].skipped++;
+            if (progress) progress->RecordCaseResult(r.case_name, df, false, false, true, false);
         } else {
             bool ok = (r.max_delta <= r.limit && r.reason.empty());
             if (ok) {
@@ -505,6 +517,7 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
                 failCount++;
                 if (df >= 0 && df < DIAG_COUNT) perFmt[df].fail++;
             }
+            if (progress) progress->RecordCaseResult(r.case_name, df, ok, !ok, false, false);
         }
         if (r.known_limitation || r.forced) limitedCount++;
     };
@@ -517,6 +530,7 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
         emitLine(FormatSummary(passCount, failCount, skippedCount, limitedCount,
                                totalUploads, std::max(1, requiredSkippedCount)));
         writer.Close();
+        if (ownsProgress) progress->Finish();
         int ec = ExitCode(failCount, std::max(1, requiredSkippedCount));
         if (summary_out) {
             *summary_out = VerifySummary{
@@ -574,6 +588,7 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
 
     const auto& cases = opt.sim.empty() ? VerificationCases(opt) : std::vector<VerifyCase>{};
     for (const auto& vc : cases) {
+        if (progress) progress->BeginCase(vc.name, DiagFamilyFromFmt(vc.fmt));
         contentHash = Fnv1aStr(contentHash, vc.name);
         ResultRow row{};
         row.case_name = vc.name;
@@ -708,6 +723,11 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
             ID3D11ShaderResourceView* srv = nullptr;
             if (SUCCEEDED(dev->CreateShaderResourceView(tex3d, &srvd, &srv))) {
                 for (int z = 0; z < vc.depth; z++) {
+                    if (progress) {
+                        char sbuf[32];
+                        std::snprintf(sbuf, sizeof(sbuf), "slice %d/%d", z + 1, vc.depth);
+                        progress->Heartbeat(sbuf);
+                    }
                     float sliceW = ((float)z + 0.5f) / (float)vc.depth;
                     std::vector<float> gpuRgba;
                     if (!RenderAndReadbackFloat(dev, ctx, pipe, srv, 2u, 0u, sliceW,
@@ -749,6 +769,12 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
             }
             for (int layer = 0; layer < vc.layers; layer++) {
                 for (int m = 0; m < vc.mips; m++) {
+                    if (progress && (vc.mips > 1 || vc.layers > 1)) {
+                        char sbuf[40];
+                        if (vc.layers > 1) std::snprintf(sbuf, sizeof(sbuf), "layer %d/%d", layer + 1, vc.layers);
+                        else std::snprintf(sbuf, sizeof(sbuf), "mip %d/%d", m + 1, vc.mips);
+                        progress->Heartbeat(sbuf);
+                    }
                     int mw = std::max(1, vc.w >> m);
                     int mh = std::max(1, vc.h >> m);
                     int bx = std::max(1, (mw + 3) / 4);
@@ -913,6 +939,7 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
             char cname[64];
             std::snprintf(cname, sizeof(cname), "%s_%.2f", isSigned ? "BC6H_SF16" : "BC6H_UF16", val);
             if (!FormatEnabled(opt, cname) && !FormatEnabled(opt, isSigned ? "BC6H_SF16" : "BC6H_UF16")) return;
+            if (progress) progress->BeginCase(cname, DIAG_BC6H);
 
             ResultRow r{};
             r.case_name = cname;
@@ -999,6 +1026,7 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
         // Task 8: Special contract cases
         // 8a. viewformat_dual (BC1_TYPELESS -> UNORM + SRGB SRVs)
         if (FormatEnabled(opt, "viewformat_dual")) {
+            if (progress) progress->BeginCase("viewformat_dual", DIAG_BC1);
             ResultRow r{};
             r.case_name = "viewformat_dual";
             r.fmt = "BC1_TYPELESS";
@@ -1077,6 +1105,7 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
 
         // 8b. srgb_vs_unorm
         if (FormatEnabled(opt, "srgb_vs_unorm")) {
+            if (progress) progress->BeginCase("srgb_vs_unorm", DIAG_BC1);
             ResultRow r{};
             r.case_name = "srgb_vs_unorm";
             r.fmt = "BC1_SRGB";
@@ -1147,6 +1176,7 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
 
         // 8c. lifecycle (200 small BC1 create/release + 1024x1024 BC7 verify)
         if (FormatEnabled(opt, "lifecycle")) {
+            if (progress) progress->BeginCase("lifecycle", DIAG_BC7, "alloc 0/200");
             ResultRow r{};
             r.case_name = "lifecycle";
             r.fmt = "BC7_UNORM";
@@ -1159,6 +1189,11 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
             int created = 0, released = 0;
             auto smallBlocks = EncodeBlocksForCase(FMT_BC1, 16, 16);
             for (int i = 0; i < 200; i++) {
+                if (progress && (i % 25) == 0) {
+                    char sbuf[32];
+                    std::snprintf(sbuf, sizeof(sbuf), "alloc %d/200", i + 1);
+                    progress->Heartbeat(sbuf);
+                }
                 D3D11_TEXTURE2D_DESC td{};
                 td.Width = 16; td.Height = 16; td.MipLevels = 1; td.ArraySize = 1;
                 td.Format = DXGI_FORMAT_BC1_UNORM; td.SampleDesc.Count = 1;
@@ -1225,6 +1260,7 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
 
         // 8d. image_to_image (CopySubresourceRegion texA -> texB)
         if (FormatEnabled(opt, "image_to_image")) {
+            if (progress) progress->BeginCase("image_to_image", DIAG_BC1);
             ResultRow r{};
             r.case_name = "image_to_image";
             r.fmt = "BC1_UNORM";
@@ -1286,6 +1322,7 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
 
         // 8e. capability (14-format CheckFormatSupport contract)
         if (FormatEnabled(opt, "capability")) {
+            if (progress) progress->BeginCase("capability", -1);
             struct CapFmt { const char* name; DXGI_FORMAT dx; };
             const CapFmt kCaps[14] = {
                 { "BC1_UNORM",     DXGI_FORMAT_BC1_UNORM },
@@ -1335,6 +1372,7 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
     }
 
     // DX11 DXVK Real-Game Feature Suite (D11-0..D11-7)
+    if (progress) progress->BeginCase("dxvk_sim", -1, opt.sim.empty() ? "phases" : opt.sim);
     Dx11DxvkProbe dxvkProbe{};
     ProbeDx11DxvkCapabilities(dev, &dxvkProbe);
     totalUploads += RunDx11DxvkSimulationPhases(
@@ -1355,6 +1393,7 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
                                         totalUploads, requiredSkippedCount);
     emitLine(sumLine);
     writer.Close();
+    if (ownsProgress) progress->Finish();
 
     int exitCode = ExitCode(failCount, requiredSkippedCount);
     if (summary_out) {

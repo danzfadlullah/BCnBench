@@ -3,6 +3,7 @@
 
 #include "bcn_options.hpp"
 #include "bcn_verify.hpp"
+#include "bcn_verify_progress.hpp"
 
 #include <cmath>
 #include <vector>
@@ -303,14 +304,91 @@ float4 PSMain(VSOut input) : SV_TARGET {
 )";
 }
 
+inline int DiagFamilyFromFmt(Fmt fmt) {
+    switch (fmt) {
+        case FMT_BC1:   return DIAG_BC1;
+        case FMT_BC2:   return DIAG_BC2;
+        case FMT_BC3:   return DIAG_BC3;
+        case FMT_BC4U:
+        case FMT_BC4S:  return DIAG_BC4;
+        case FMT_BC5U:
+        case FMT_BC5S:  return DIAG_BC5;
+        case FMT_BC6HU:
+        case FMT_BC6HS: return DIAG_BC6H;
+        case FMT_BC7:   return DIAG_BC7;
+        default:        return -1;
+    }
+}
+
+inline void EstimateVerificationTotals(const Options& opt, GraphicsApi api,
+                                       int* outTotal, int perFmt[DIAG_COUNT]) {
+    if (perFmt) {
+        for (int i = 0; i < DIAG_COUNT; i++) perFmt[i] = 0;
+    }
+    int total = 0;
+    if (opt.sim.empty()) {
+        auto cases = VerificationCases(opt);
+        for (const auto& vc : cases) {
+            total++;
+            int df = DiagFamilyFromFmt(vc.fmt);
+            if (perFmt && df >= 0 && df < DIAG_COUNT) perFmt[df]++;
+        }
+        if (!opt.quick) {
+            if (api == API_DX11 || api == API_DX12) {
+                if (FormatEnabled(opt, "BC1_RGB")) {
+                    total++;
+                    if (perFmt) perFmt[DIAG_BC1]++;
+                }
+                const int bc6Pos = 9;
+                const int bc6Neg = 3;
+                if (FormatEnabled(opt, "BC6H_UF16")) {
+                    total += bc6Pos;
+                    if (perFmt) perFmt[DIAG_BC6H] += bc6Pos;
+                }
+                if (FormatEnabled(opt, "BC6H_SF16")) {
+                    total += bc6Pos + bc6Neg;
+                    if (perFmt) perFmt[DIAG_BC6H] += bc6Pos + bc6Neg;
+                }
+            }
+            if (FormatEnabled(opt, "viewformat_dual")) {
+                total++;
+                if (perFmt) perFmt[DIAG_BC1]++;
+            }
+            if (FormatEnabled(opt, "srgb_vs_unorm")) {
+                total++;
+                if (perFmt) perFmt[DIAG_BC1]++;
+            }
+            if (FormatEnabled(opt, "lifecycle")) {
+                total++;
+                if (perFmt) perFmt[api == API_DX9 ? DIAG_BC3 : DIAG_BC7]++;
+            }
+            if (FormatEnabled(opt, "image_to_image")) {
+                total++;
+                if (perFmt) perFmt[DIAG_BC1]++;
+            }
+            if (FormatEnabled(opt, "capability")) total++;
+        }
+        // Account for DXVK / VKD3D workload simulation rows
+        if (api == API_DX9) total += opt.quick ? 1 : 12;
+        else if (api == API_DX12) total += opt.quick ? 2 : 18;
+        else total += opt.quick ? 1 : 15;
+    } else {
+        total = (api == API_DX12) ? 18 : ((api == API_DX11) ? 15 : 12);
+    }
+    if (outTotal) *outTotal = total;
+}
+
 int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
                     const Options& opt, const char* out_path,
-                    VerifySummary* summary_out = nullptr);
+                    VerifySummary* summary_out = nullptr,
+                    VerifyProgressTracker* progress = nullptr);
 
 int RunVerificationDx9(const Options& opt, const char* out_path,
-                       VerifySummary* summary_out = nullptr);
+                       VerifySummary* summary_out = nullptr,
+                       VerifyProgressTracker* progress = nullptr);
 
 int RunVerificationDx12(const Options& opt, const char* out_path,
-                        VerifySummary* summary_out = nullptr);
+                        VerifySummary* summary_out = nullptr,
+                        VerifyProgressTracker* progress = nullptr);
 
 } // namespace bcn
