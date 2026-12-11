@@ -8,6 +8,8 @@
 #include <d3dcompiler.h>
 
 #include <algorithm>
+#include <atomic>
+#include <thread>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -23,6 +25,8 @@
 #include "bcn_dx12.hpp"
 #include "bcn_dxvk_d3d11.hpp"
 #include "bcn_dxvk_env.hpp"
+#include "bcn_gl.hpp"
+#include "bcn_vk.hpp"
 #include "bcn_i18n.hpp"
 #include "bcn_options.hpp"
 #include "bcn_png.hpp"
@@ -1041,7 +1045,11 @@ enum ControlIds {
     ID_CHK_DX12_HEAVY    = 215,
     ID_LAUNCH_COPY_CAPS  = 216,
     ID_LAUNCH_SAVE       = 217,
-    ID_LAUNCH_RUN_ALL    = 218
+    ID_LAUNCH_RUN_ALL    = 218,
+    ID_TAB_OVERVIEW      = 219,
+    ID_TAB_GL            = 220,
+    ID_TAB_VK            = 221,
+    ID_OVERVIEW_COPY     = 222
 };
 
 static constexpr int kTopBarH = 46;
@@ -1067,6 +1075,10 @@ struct AppState {
     HWND btnTabDx9 = nullptr;
     HWND btnTabDx11 = nullptr;
     HWND btnTabDx12 = nullptr;
+    HWND btnTabOverview = nullptr;
+    HWND btnTabGl = nullptr;
+    HWND btnTabVk = nullptr;
+    HWND btnOverviewCopy = nullptr;
     HWND comboLang = nullptr;
     HWND btnLaunchVerify = nullptr;
     HWND btnToggleTech = nullptr;
@@ -1091,13 +1103,18 @@ struct AppState {
     HWND hudLabel = nullptr;
 
     bcn::GraphicsApi activeApi = bcn::API_DX11;
-    bcn::ApiCapabilities caps[3]{};
-    bool hasVerifySummary[3]{};
-    bcn::VerifySummary lastVerify[3]{};
+    bool viewOverview = true;
+    bool glProbePending = false;
+    std::atomic<bool> glProbeAbandoned{false};
+    bcn::ApiCapabilities caps[bcn::API_COUNT]{};
+    bool hasVerifySummary[bcn::API_COUNT]{};
+    bcn::VerifySummary lastVerify[bcn::API_COUNT]{};
 
     Dx11BenchContext dx11Bench;
     bcn::Dx9BenchContext dx9Bench;
     bcn::Dx12BenchContext dx12Bench;
+    bcn::VkBenchContext vkBench;
+    bcn::GlBenchContext glBench;
 
     AppViewState viewState = STATE_LAUNCHER;
     bcn::BenchScene selectedScene = bcn::SCENE_CUBE;
@@ -1136,6 +1153,8 @@ struct AppState {
 
 static constexpr UINT_PTR ID_TIMER_VERIFY_ANIM = 1001;
 static constexpr UINT WM_APP_VERIFY_DONE = WM_APP + 10;
+static constexpr UINT WM_APP_GLPROBE = WM_APP + 12;
+static constexpr UINT_PTR IDT_GL_PROBE = 7702;
 static constexpr UINT WM_APP_RUNALL_DONE = WM_APP + 11;
 
 static AppState gApp;
@@ -1152,6 +1171,8 @@ static void EnsureApiProbed(bcn::GraphicsApi api) {
     if (gApp.caps[api].probed) return;
     if (api == bcn::API_DX9) bcn::ProbeCapabilitiesDx9(&gApp.caps[api]);
     else if (api == bcn::API_DX12) bcn::ProbeCapabilitiesDx12(&gApp.caps[api]);
+    else if (api == bcn::API_GL) bcn::ProbeCapabilitiesGl(&gApp.caps[api]);
+    else if (api == bcn::API_VK) bcn::ProbeCapabilitiesVk(&gApp.caps[api]);
     else ProbeCapabilitiesDx11(&gApp.caps[api]);
 }
 
@@ -1161,6 +1182,10 @@ static void SyncLanguageUI() {
     if (gApp.btnTabDx9)  SetWindowTextW(gApp.btnTabDx9,  bcn::TrW(bcn::STR_TAB_DX9, l).c_str());
     if (gApp.btnTabDx11) SetWindowTextW(gApp.btnTabDx11, bcn::TrW(bcn::STR_TAB_DX11, l).c_str());
     if (gApp.btnTabDx12) SetWindowTextW(gApp.btnTabDx12, bcn::TrW(bcn::STR_TAB_DX12, l).c_str());
+    if (gApp.btnTabOverview) SetWindowTextW(gApp.btnTabOverview, bcn::TrW(bcn::STR_TAB_OVERVIEW, l).c_str());
+    if (gApp.btnTabGl) SetWindowTextW(gApp.btnTabGl, bcn::TrW(bcn::STR_TAB_GL, l).c_str());
+    if (gApp.btnTabVk) SetWindowTextW(gApp.btnTabVk, bcn::TrW(bcn::STR_TAB_VK, l).c_str());
+    if (gApp.btnOverviewCopy) SetWindowTextW(gApp.btnOverviewCopy, bcn::TrW(bcn::STR_OVERVIEW_COPY_INFO, l).c_str());
 
     if (gApp.btnLaunchVerify)   SetWindowTextW(gApp.btnLaunchVerify,   bcn::TrW(bcn::STR_BTN_RUN_VERIFY, l).c_str());
     if (gApp.btnLaunchRunAll)   SetWindowTextW(gApp.btnLaunchRunAll,   bcn::TrW(bcn::STR_BTN_RUN_ALL, l).c_str());
@@ -1211,6 +1236,10 @@ static void SyncLauncherButtons() {
     if (gApp.btnTabDx9)         EnableWindow(gApp.btnTabDx9, gApp.verifyRunning ? FALSE : TRUE);
     if (gApp.btnTabDx11)        EnableWindow(gApp.btnTabDx11, gApp.verifyRunning ? FALSE : TRUE);
     if (gApp.btnTabDx12)        EnableWindow(gApp.btnTabDx12, gApp.verifyRunning ? FALSE : TRUE);
+    if (gApp.btnTabOverview)  EnableWindow(gApp.btnTabOverview, gApp.verifyRunning ? FALSE : TRUE);
+    if (gApp.btnTabGl)        EnableWindow(gApp.btnTabGl, gApp.verifyRunning ? FALSE : TRUE);
+    if (gApp.btnTabVk)        EnableWindow(gApp.btnTabVk, gApp.verifyRunning ? FALSE : TRUE);
+    if (gApp.btnOverviewCopy) EnableWindow(gApp.btnOverviewCopy, gApp.verifyRunning ? FALSE : TRUE);
     if (gApp.comboLang)         EnableWindow(gApp.comboLang, gApp.verifyRunning ? FALSE : TRUE);
     if (gApp.comboScene)        EnableWindow(gApp.comboScene, gApp.verifyRunning ? FALSE : TRUE);
     if (gApp.comboRes)          EnableWindow(gApp.comboRes, gApp.verifyRunning ? FALSE : TRUE);
@@ -1224,48 +1253,64 @@ static void SyncLauncherButtons() {
 static bool BenchHasMode(bcn::TexMode m) {
     if (gApp.activeApi == bcn::API_DX9) return gApp.dx9Bench.HasMode(m);
     if (gApp.activeApi == bcn::API_DX12) return gApp.dx12Bench.HasMode(m);
+    if (gApp.activeApi == bcn::API_GL) return gApp.glBench.HasMode(m);
+    if (gApp.activeApi == bcn::API_VK) return gApp.vkBench.HasMode(m);
     return gApp.dx11Bench.HasMode(m);
 }
 
 static size_t BenchModeDiffVram(bcn::TexMode m) {
     if (gApp.activeApi == bcn::API_DX9) return gApp.dx9Bench.ModeDiffVramBytes(m);
     if (gApp.activeApi == bcn::API_DX12) return gApp.dx12Bench.ModeDiffVramBytes(m);
+    if (gApp.activeApi == bcn::API_GL) return gApp.glBench.ModeDiffVramBytes(m);
+    if (gApp.activeApi == bcn::API_VK) return gApp.vkBench.ModeDiffVramBytes(m);
     return gApp.dx11Bench.ModeDiffVramBytes(m);
 }
 
 static size_t BenchModeNormVram(bcn::TexMode m) {
     if (gApp.activeApi == bcn::API_DX9) return gApp.dx9Bench.ModeNormVramBytes(m);
     if (gApp.activeApi == bcn::API_DX12) return gApp.dx12Bench.ModeNormVramBytes(m);
+    if (gApp.activeApi == bcn::API_GL) return gApp.glBench.ModeNormVramBytes(m);
+    if (gApp.activeApi == bcn::API_VK) return gApp.vkBench.ModeNormVramBytes(m);
     return gApp.dx11Bench.ModeNormVramBytes(m);
 }
 
 static size_t BenchModeVram(bcn::TexMode m) {
     if (gApp.activeApi == bcn::API_DX9) return gApp.dx9Bench.ModeVramBytes(m);
     if (gApp.activeApi == bcn::API_DX12) return gApp.dx12Bench.ModeVramBytes(m);
+    if (gApp.activeApi == bcn::API_GL) return gApp.glBench.ModeVramBytes(m);
+    if (gApp.activeApi == bcn::API_VK) return gApp.vkBench.ModeVramBytes(m);
     return gApp.dx11Bench.ModeVramBytes(m);
 }
 
 static const char* BenchActiveShaderModel() {
     if (gApp.activeApi == bcn::API_DX9) return gApp.dx9Bench.ActiveShaderModel();
     if (gApp.activeApi == bcn::API_DX12) return gApp.dx12Bench.ActiveShaderModel();
+    if (gApp.activeApi == bcn::API_GL) return gApp.glBench.ActiveShaderModel();
+    if (gApp.activeApi == bcn::API_VK) return gApp.vkBench.ActiveShaderModel();
     return gApp.dx11Bench.ActiveShaderModel();
 }
 
 static int BenchDrawCalls() {
     if (gApp.activeApi == bcn::API_DX9) return gApp.dx9Bench.DrawCallsPerFrame();
     if (gApp.activeApi == bcn::API_DX12) return gApp.dx12Bench.DrawCallsPerFrame();
+    if (gApp.activeApi == bcn::API_GL) return gApp.glBench.DrawCallsPerFrame();
+    if (gApp.activeApi == bcn::API_VK) return gApp.vkBench.DrawCallsPerFrame();
     return gApp.dx11Bench.DrawCallsPerFrame();
 }
 
 static int BenchTriangles() {
     if (gApp.activeApi == bcn::API_DX9) return gApp.dx9Bench.TriangleCount();
     if (gApp.activeApi == bcn::API_DX12) return gApp.dx12Bench.TriangleCount();
+    if (gApp.activeApi == bcn::API_GL) return gApp.glBench.TriangleCount();
+    if (gApp.activeApi == bcn::API_VK) return gApp.vkBench.TriangleCount();
     return gApp.dx11Bench.TriangleCount();
 }
 
 static bool BenchCaptureChecksum(float tSec, bcn::TexMode m, std::string* outToken, const char* optionalPngPath) {
     if (gApp.activeApi == bcn::API_DX9) return gApp.dx9Bench.CaptureCameraChecksum(tSec, m, outToken, optionalPngPath);
     if (gApp.activeApi == bcn::API_DX12) return gApp.dx12Bench.CaptureCameraChecksum(tSec, m, outToken, optionalPngPath);
+    if (gApp.activeApi == bcn::API_GL) return gApp.glBench.CaptureCameraChecksum(tSec, m, outToken, optionalPngPath);
+    if (gApp.activeApi == bcn::API_VK) return gApp.vkBench.CaptureCameraChecksum(tSec, m, outToken, optionalPngPath);
     return gApp.dx11Bench.CaptureCameraChecksum(tSec, m, outToken, optionalPngPath);
 }
 
@@ -1300,6 +1345,8 @@ static void ShutdownActiveBench() {
     gApp.dx11Bench.Shutdown();
     gApp.dx9Bench.Shutdown();
     gApp.dx12Bench.Shutdown();
+    gApp.glBench.Shutdown();
+    gApp.vkBench.Shutdown();
     if (gApp.renderHwnd) {
         DestroyWindow(gApp.renderHwnd);
         gApp.renderHwnd = nullptr;
@@ -1426,8 +1473,92 @@ static void CopyCapsToClipboardAndFile() {
     InvalidateRect(gApp.hwnd, nullptr, FALSE);
 }
 
+static void SetApiCardsVisible(bool show) {
+    HWND ctrls[] = { gApp.btnLaunchVerify, gApp.btnToggleTech, gApp.comboScene, gApp.comboRes,
+                     gApp.comboVsync, gApp.comboRt, gApp.chkForceBc, gApp.chkDumpPng,
+                     gApp.btnLaunchRun, gApp.btnToggleAdv, gApp.btnLaunchCopyCaps, gApp.btnLaunchSave };
+    for (HWND h : ctrls) {
+        if (h) ShowWindow(h, show ? SW_SHOW : SW_HIDE);
+    }
+}
+
+static void StartGlProbeAsync() {
+    if (gApp.glProbePending || gApp.caps[bcn::API_GL].probed) return;
+    auto* pending = new bcn::ApiCapabilities();
+    gApp.glProbePending = true;
+    gApp.glProbeAbandoned.store(false);
+    if (gApp.hwnd) SetTimer(gApp.hwnd, IDT_GL_PROBE, 3000, nullptr);
+    std::thread([pending]() {
+        bcn::ProbeCapabilitiesGl(pending);
+        HWND hw = gApp.hwnd;
+        if (hw) PostMessageW(hw, WM_APP_GLPROBE, 0, reinterpret_cast<LPARAM>(pending));
+        else delete pending;
+    }).detach();
+}
+
+static void SwitchToOverview() {
+    gApp.viewOverview = true;
+    EnsureApiProbed(bcn::API_VK);
+    StartGlProbeAsync();
+    SetApiCardsVisible(false);
+    if (gApp.chkDx12Heavy) ShowWindow(gApp.chkDx12Heavy, SW_HIDE);
+    if (gApp.btnOverviewCopy) ShowWindow(gApp.btnOverviewCopy, SW_SHOW);
+    gApp.statusText = bcn::Tr(bcn::STR_OVERVIEW_STATUS_READY);
+    if (gApp.hwnd) InvalidateRect(gApp.hwnd, nullptr, FALSE);
+}
+
+static void CopyOverviewInfoToClipboard() {
+    EnsureApiProbed(bcn::API_VK);
+    const bcn::ApiCapabilities& vk = gApp.caps[bcn::API_VK];
+    const bcn::ApiCapabilities& gl = gApp.caps[bcn::API_GL];
+    std::string text;
+    if (!vk.capsClipboardReport.empty()) {
+        text += vk.capsClipboardReport;
+    } else if (vk.available) {
+        text += "Vulkan Info\r\n" + vk.gpuName + " | Vulkan " + vk.vkApiVersion + " | " +
+                vk.vkDriverName + " " + vk.vkDriverInfo + "\r\n";
+    } else {
+        text += "Vulkan Info\r\n" + vk.unavailableReason + "\r\n";
+    }
+    text += "\r\nOpenGL Info\r\n";
+    if (!gl.capsClipboardReport.empty()) {
+        text += gl.capsClipboardReport;
+    } else if (gl.available) {
+        text += gl.glVendor + " | " + gl.glRenderer + " | " + gl.glVersion +
+                " | GLSL " + gl.glSlVersion + "\r\n";
+    } else {
+        text += (gl.probed ? gl.unavailableReason : std::string("not probed yet")) + "\r\n";
+    }
+
+    bool clipOk = false;
+    if (OpenClipboard(gApp.hwnd)) {
+        EmptyClipboard();
+        HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, text.size() + 1);
+        if (hMem) {
+            void* dst = GlobalLock(hMem);
+            if (dst) {
+                std::memcpy(dst, text.c_str(), text.size() + 1);
+                GlobalUnlock(hMem);
+                if (SetClipboardData(CF_TEXT, hMem) != nullptr) {
+                    clipOk = true;
+                } else {
+                    GlobalFree(hMem);
+                }
+            } else {
+                GlobalFree(hMem);
+            }
+        }
+        CloseClipboard();
+    }
+    gApp.statusText = clipOk ? "Overview info copied to clipboard" : "clipboard unavailable";
+    if (gApp.hwnd) InvalidateRect(gApp.hwnd, nullptr, FALSE);
+}
+
 static void SwitchSelectedApi(bcn::GraphicsApi nextApi) {
     gApp.activeApi = nextApi;
+    gApp.viewOverview = false;
+    SetApiCardsVisible(true);
+    if (gApp.btnOverviewCopy) ShowWindow(gApp.btnOverviewCopy, SW_HIDE);
     EnsureApiProbed(nextApi);
     if (gApp.hwnd) {
         SetWindowTextW(gApp.hwnd, bcn::Utf8ToWide(bcn::VariantWindowTitle(nextApi)).c_str());
@@ -1643,10 +1774,10 @@ static bool SpawnVerifySubprocess(const bcn::Options& baseOpt, bcn::GraphicsApi 
 }
 
 static void RefreshUnifiedReportFromDisk(bool heavyMode) {
-    const bcn::GraphicsApi apis[3] = { bcn::API_DX9, bcn::API_DX11, bcn::API_DX12 };
-    const char* tags[3] = { "DX9", "DX11", "DX12" };
+    const bcn::GraphicsApi apis[bcn::API_COUNT] = { bcn::API_DX9, bcn::API_DX11, bcn::API_DX12, bcn::API_GL, bcn::API_VK };
+    const char* tags[bcn::API_COUNT] = { "DX9", "DX11", "DX12", "GL", "VK" };
     std::vector<bcn::ParsedApiResult> entries;
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < (int)bcn::API_COUNT; i++) {
         const char* rp = bcn::VariantResultFilename(apis[i]);
         bcn::ParsedApiResult pr = bcn::LoadAndParseApiResultFile(tags[i], rp, false, 0);
         if (pr.fileFound) entries.push_back(pr);
@@ -1714,11 +1845,11 @@ static void SnapshotAndRemoveApiWrapperLogs(const char* apiTag,
     }
 }
 
-static int RunUnifiedAllApis(const bcn::Options& opt, bool /*fromGui*/, bcn::VerifySummary perApiOut[3],
+static int RunUnifiedAllApis(const bcn::Options& opt, bool /*fromGui*/, bcn::VerifySummary perApiOut[bcn::API_COUNT],
                              bool* outBundledZip = nullptr,
                              bcn::VerifyProgressTracker* progress = nullptr) {
-    const bcn::GraphicsApi apis[3] = { bcn::API_DX9, bcn::API_DX11, bcn::API_DX12 };
-    const char* tags[3] = { "DX9", "DX11", "DX12" };
+    const bcn::GraphicsApi apis[bcn::API_COUNT] = { bcn::API_DX9, bcn::API_DX11, bcn::API_DX12, bcn::API_GL, bcn::API_VK };
+    const char* tags[bcn::API_COUNT] = { "DX9", "DX11", "DX12", "GL", "VK" };
     const std::string exePfx = bcn::CurrentExeLogPrefix();
     const char* archTag = bcn::VariantArchTag();
     const char* unifiedReportName = bcn::UnifiedReportFilename(archTag);
@@ -1727,13 +1858,13 @@ static int RunUnifiedAllApis(const bcn::Options& opt, bool /*fromGui*/, bcn::Ver
     // Clear stale single-file artifacts before starting Run All so the bundle reflects only this run.
     CleanupWrapperLogsInKnownDirs(exePfx);
     DeleteFileA(unifiedReportName);
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < (int)bcn::API_COUNT; i++) {
         DeleteFileA(bcn::VariantResultFilename(apis[i]));
         DeleteFileA(bcn::VariantCapsFilename(apis[i]));
     }
 
     std::vector<bcn::ParsedApiResult> entries;
-    entries.reserve(3);
+    entries.reserve(bcn::API_COUNT);
     std::vector<bcn::ZipBundleEntry> collectedEntries;
     std::vector<std::string> looseFilesToDelete;
     looseFilesToDelete.push_back(unifiedReportName);
@@ -1742,7 +1873,7 @@ static int RunUnifiedAllApis(const bcn::Options& opt, bool /*fromGui*/, bcn::Ver
     int totalReqSkip = 0;
     bool anyDied = false;
 
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < (int)bcn::API_COUNT; i++) {
         bcn::GraphicsApi api = apis[i];
         const char* outFile = bcn::VariantResultFilename(api);
         const char* capsFile = bcn::VariantCapsFilename(api);
@@ -1753,7 +1884,7 @@ static int RunUnifiedAllApis(const bcn::Options& opt, bool /*fromGui*/, bcn::Ver
             int estTotal = 0;
             int estFmt[bcn::DIAG_COUNT]{};
             bcn::EstimateVerificationTotals(opt, api, &estTotal, estFmt);
-            progress->BeginApiStep((int)api, tags[i], estTotal, estFmt, i + 1, 3);
+            progress->BeginApiStep((int)api, tags[i], estTotal, estFmt, i + 1, (int)bcn::API_COUNT);
             progress->SetActiveLabel(std::string(tags[i]) + "_init", "starting");
         }
 
@@ -1907,6 +2038,10 @@ static DWORD WINAPI VerifyWorkerProc(LPVOID param) {
         res->exitCode = bcn::RunVerificationDx9(args.opt, outPath, &res->summary, &gVerifyProgress);
     } else if (args.api == bcn::API_DX12) {
         res->exitCode = bcn::RunVerificationDx12(args.opt, outPath, &res->summary, &gVerifyProgress);
+    } else if (args.api == bcn::API_GL) {
+        res->exitCode = bcn::RunVerificationGl(args.opt, outPath, &res->summary, &gVerifyProgress, &gApp.caps[bcn::API_GL]);
+    } else if (args.api == bcn::API_VK) {
+        res->exitCode = bcn::RunVerificationVk(args.opt, outPath, &res->summary, &gVerifyProgress, &gApp.caps[bcn::API_VK]);
     } else {
         bcn::PrepareDxvkVerifyEnvironment(args.opt, bcn::API_DX11);
         D3D_FEATURE_LEVEL reqLevels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0 };
@@ -1942,7 +2077,7 @@ struct RunAllWorkerArgs {
 };
 
 struct RunAllWorkerResult {
-    bcn::VerifySummary perApi[3]{};
+    bcn::VerifySummary perApi[bcn::API_COUNT]{};
     bool bundledZip = false;
     int exitCode = 2;
 };
@@ -2110,6 +2245,14 @@ static void StartBenchmarkFromLauncher() {
             initOk = gApp.dx12Bench.Init(gApp.renderHwnd, cw, ch, gApp.selectedScene, gApp.selectedPreset,
                                          gApp.selectedResolution, gApp.presentInterval, gApp.texSeed,
                                          gApp.caps[api], &err, &benchDiag);
+        } else if (api == bcn::API_GL) {
+            initOk = gApp.glBench.Init(gApp.renderHwnd, cw, ch, gApp.selectedScene, gApp.selectedPreset,
+                                       gApp.selectedResolution, gApp.presentInterval, gApp.texSeed,
+                                       gApp.caps[api], &err, &benchDiag);
+        } else if (api == bcn::API_VK) {
+            initOk = gApp.vkBench.Init(gApp.renderHwnd, cw, ch, gApp.selectedScene, gApp.selectedPreset,
+                                       gApp.selectedResolution, gApp.presentInterval, gApp.texSeed,
+                                       gApp.caps[api], &err, &benchDiag);
         } else {
             initOk = gApp.dx11Bench.Init(gApp.renderHwnd, cw, ch, gApp.selectedScene, gApp.selectedPreset,
                                          gApp.selectedResolution, gApp.presentInterval, gApp.texSeed,
@@ -2194,6 +2337,10 @@ static bool RenderBenchmarkFrame(float dt) {
         gApp.dx9Bench.RenderFrame(dt, gApp.angle, gApp.sceneTimeSec, gApp.activeMode);
     } else if (gApp.activeApi == bcn::API_DX12) {
         gApp.dx12Bench.RenderFrame(dt, gApp.angle, gApp.sceneTimeSec, gApp.activeMode);
+    } else if (gApp.activeApi == bcn::API_GL) {
+        gApp.glBench.RenderFrame(dt, gApp.angle, gApp.sceneTimeSec, gApp.activeMode);
+    } else if (gApp.activeApi == bcn::API_VK) {
+        gApp.vkBench.RenderFrame(dt, gApp.angle, gApp.sceneTimeSec, gApp.activeMode);
     } else {
         gApp.dx11Bench.RenderFrame(dt, gApp.angle, gApp.sceneTimeSec, gApp.activeMode);
     }
@@ -2263,6 +2410,105 @@ static void DrawSolidBorderRect(HDC hdc, int x, int y, int w, int h, COLORREF fi
     DeleteObject(pen);
 }
 
+static void DrawOverviewCards(HDC hdc, int cw, int ch, bcn::UiLanguage lang, bool rtl) {
+    int yCards = kTopBarH + 12;
+    int cardPad = 18;
+    int cardGap = 16;
+    int cardW = std::max(380, (cw - 2 * cardPad - cardGap) / 2);
+    int cardH = ch - yCards - 38;
+    int cardAx = !rtl ? cardPad : (cardPad + cardW + cardGap);
+    int cardBx = !rtl ? (cardPad + cardW + cardGap) : cardPad;
+    UINT txtAlign = (rtl ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT);
+    auto yn = [](bool b) { return b ? L"YES" : L"NO"; };
+    auto fmtBadges = [](const bcn::ApiCapabilities& c) {
+        const char* labels[7] = { "BC1", "BC2", "BC3", "BC4", "BC5", "BC6H", "BC7" };
+        std::wstring s;
+        for (int i = 0; i < bcn::DIAG_COUNT; i++) {
+            if (i) s += L"  ";
+            s += bcn::Utf8ToWide(labels[i]);
+            s += c.fmtSupported[i] ? L" OK" : L" --";
+        }
+        return s;
+    };
+
+    // Vulkan Info card
+    DrawSolidBorderRect(hdc, cardAx, yCards, cardW, cardH, RGB(255, 255, 255), RGB(203, 213, 225));
+    SelectObject(hdc, gApp.titleFont);
+    SetTextColor(hdc, RGB(15, 23, 42));
+    RECT vtR{ cardAx + 16, yCards + 12, cardAx + cardW - 16, yCards + 36 };
+    DrawTextW(hdc, bcn::TrW(bcn::STR_OVERVIEW_VK_CARD, lang).c_str(), -1, &vtR, txtAlign | DT_SINGLELINE);
+    const bcn::ApiCapabilities& vk = gApp.caps[bcn::API_VK];
+    std::wstring body;
+    if (!vk.probed) {
+        body = L"Probing...";
+    } else if (!vk.available) {
+        body = bcn::Utf8ToWide(vk.unavailableReason);
+    } else {
+        char ids[64];
+        std::snprintf(ids, sizeof(ids), "0x%04X:0x%04X", vk.vendorId, vk.deviceId);
+        body += bcn::Utf8ToWide(vk.gpuName) + L"\r\n";
+        body += L"Vulkan: " + bcn::Utf8ToWide(vk.vkApiVersion) + L"\r\n";
+        body += L"Driver: " + bcn::Utf8ToWide(vk.vkDriverName) + L" " +
+                bcn::Utf8ToWide(vk.vkDriverInfo.empty() ? vk.driverVersion : vk.vkDriverInfo) + L"\r\n";
+        body += L"Device: " + bcn::Utf8ToWide(ids) + L"\r\n";
+        if (vk.vramMB) {
+            char vb[64];
+            std::snprintf(vb, sizeof(vb), "VRAM: %llu MB\r\n", vk.vramMB);
+            body += bcn::Utf8ToWide(vb);
+        }
+        body += L"CustomBorder: " + std::wstring(yn(vk.vkCustomBorderColor)) + L"\r\n";
+        body += L"MirrorClamp: " + std::wstring(yn(vk.vkSamplerMirrorClamp)) + L"\r\n";
+        body += L"DrawParams: " + std::wstring(yn(vk.vkDrawParams)) + L"\r\n";
+        body += L"GeomShader: " + std::wstring(yn(vk.vkGeomShader)) + L"\r\n";
+        body += L"TessShader: " + std::wstring(yn(vk.vkTessShader)) + L"\r\n";
+        body += L"Anisotropy: " + std::wstring(yn(vk.vkSamplerAniso)) + L"\r\n";
+        body += L"PipelineStats: " + std::wstring(yn(vk.vkPipelineStats)) + L"\r\n";
+        body += L"TexCompBC: " + std::wstring(yn(vk.vkTexCompBC)) + L"\r\n";
+        body += fmtBadges(vk);
+    }
+    SelectObject(hdc, gApp.uiFont);
+    SetTextColor(hdc, RGB(30, 41, 59));
+    RECT vbR{ cardAx + 16, yCards + 48, cardAx + cardW - 16, yCards + cardH - 56 };
+    DrawTextW(hdc, body.c_str(), -1, &vbR, txtAlign | DT_WORDBREAK | DT_EXPANDTABS);
+
+    // OpenGL Info card
+    DrawSolidBorderRect(hdc, cardBx, yCards, cardW, cardH, RGB(255, 255, 255), RGB(203, 213, 225));
+    SelectObject(hdc, gApp.titleFont);
+    SetTextColor(hdc, RGB(15, 23, 42));
+    RECT gtR{ cardBx + 16, yCards + 12, cardBx + cardW - 16, yCards + 36 };
+    DrawTextW(hdc, bcn::TrW(bcn::STR_OVERVIEW_GL_CARD, lang).c_str(), -1, &gtR, txtAlign | DT_SINGLELINE);
+    const bcn::ApiCapabilities& gl = gApp.caps[bcn::API_GL];
+    body.clear();
+    if (gApp.glProbePending) {
+        body = L"Probing...";
+    } else if (!gl.probed) {
+        body = L"Not probed yet";
+    } else if (!gl.available) {
+        body = bcn::Utf8ToWide(gl.unavailableReason);
+    } else {
+        char aniso[64];
+        std::snprintf(aniso, sizeof(aniso), "%.1f", (double)gl.glMaxAniso);
+        body += bcn::Utf8ToWide(gl.glRenderer) + L"\r\n";
+        body += L"Vendor: " + bcn::Utf8ToWide(gl.glVendor) + L"\r\n";
+        body += L"OpenGL: " + bcn::Utf8ToWide(gl.glVersion) + L"\r\n";
+        body += L"GLSL: " + bcn::Utf8ToWide(gl.glSlVersion) + L"\r\n";
+        body += L"MaxAniso: " + bcn::Utf8ToWide(aniso) + L"\r\n";
+        body += L"S3TC: " + std::wstring(yn(gl.glS3tc)) + L"\r\n";
+        body += L"RGTC: " + std::wstring(yn(gl.glRgtc)) + L"\r\n";
+        body += L"BPTC: " + std::wstring(yn(gl.glBptc)) + L"\r\n";
+        body += L"BaseVertex: " + std::wstring(yn(gl.glBaseVertex)) + L"\r\n";
+        body += L"BaseInstance: " + std::wstring(yn(gl.glBaseInstance)) + L"\r\n";
+        body += L"Tessellation: " + std::wstring(yn(gl.glTessShader)) + L"\r\n";
+        body += L"GeometryShader: " + std::wstring(yn(gl.glGeomShader)) + L"\r\n";
+        body += L"PrimitiveRestart: " + std::wstring(yn(gl.glPrimRestart)) + L"\r\n";
+        body += fmtBadges(gl);
+    }
+    SelectObject(hdc, gApp.uiFont);
+    SetTextColor(hdc, RGB(30, 41, 59));
+    RECT gbR{ cardBx + 16, yCards + 48, cardBx + cardW - 16, yCards + cardH - 56 };
+    DrawTextW(hdc, body.c_str(), -1, &gbR, txtAlign | DT_WORDBREAK | DT_EXPANDTABS);
+}
+
 static void PaintSceneOffscreen(HDC hdc, int cw, int ch) {
     RECT full{ 0, 0, cw, ch };
     if (gApp.viewState != STATE_LAUNCHER) {
@@ -2301,9 +2547,9 @@ static void PaintSceneOffscreen(HDC hdc, int cw, int ch) {
     DeleteObject(topDivPen);
 
     // Active Tab accent underline (3px)
-    int tabW = 110;
+    int tabW = std::min(110, std::max(72, (cw - 36 - 200 - 14 - 178 - 6 * 5) / 6));
     int tabGap = 6;
-    int activeTabIdx = (gApp.activeApi == bcn::API_DX9) ? 0 : ((gApp.activeApi == bcn::API_DX11) ? 1 : 2);
+    int activeTabIdx = gApp.viewOverview ? 0 : (1 + (int)gApp.activeApi);
     int actX = 0;
     if (!rtl) {
         actX = 18 + activeTabIdx * (tabW + tabGap);
@@ -2339,6 +2585,9 @@ static void PaintSceneOffscreen(HDC hdc, int cw, int ch) {
 
     UINT txtAlign = (rtl ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT) | DT_SINGLELINE;
 
+    if (gApp.viewOverview) {
+        DrawOverviewCards(hdc, cw, ch, lang, rtl);
+    } else {
     // ==========================================
     // CARD A: Direct3D Compatibility & Verification
     // ==========================================
@@ -2804,6 +3053,8 @@ static void PaintSceneOffscreen(HDC hdc, int cw, int ch) {
         DrawTextW(hdc, bcn::TrW(bcn::STR_LBL_RT, lang).c_str(), -1, &rtLblR, txtAlign);
     }
 
+    } // else API cards
+
     // --- Bottom Status Bar ---
     SelectObject(hdc, gApp.uiFont);
     COLORREF stCol = RGB(30, 41, 59);
@@ -2853,17 +3104,24 @@ static void LayoutLauncherControls(int cw, int ch) {
     int tabGap = 6;
     int runAllW = 200;
     int runAllGap = 14;
+    tabW = std::min(110, std::max(72, (cw - 36 - runAllW - runAllGap - 178 - tabGap * 5) / 6));
     if (!rtl) {
-        if (gApp.btnTabDx9)       MoveWindow(gApp.btnTabDx9,  18, 8, tabW, tabH, TRUE);
-        if (gApp.btnTabDx11)      MoveWindow(gApp.btnTabDx11, 18 + tabW + tabGap, 8, tabW, tabH, TRUE);
-        if (gApp.btnTabDx12)      MoveWindow(gApp.btnTabDx12, 18 + (tabW + tabGap) * 2, 8, tabW, tabH, TRUE);
-        if (gApp.btnLaunchRunAll) MoveWindow(gApp.btnLaunchRunAll, 18 + tabW * 3 + tabGap * 2 + runAllGap, 8, runAllW, tabH, TRUE);
+        if (gApp.btnTabOverview)  MoveWindow(gApp.btnTabOverview, 18, 8, tabW, tabH, TRUE);
+        if (gApp.btnTabDx9)       MoveWindow(gApp.btnTabDx9,  18 + (tabW + tabGap) * 1, 8, tabW, tabH, TRUE);
+        if (gApp.btnTabDx11)      MoveWindow(gApp.btnTabDx11, 18 + (tabW + tabGap) * 2, 8, tabW, tabH, TRUE);
+        if (gApp.btnTabDx12)      MoveWindow(gApp.btnTabDx12, 18 + (tabW + tabGap) * 3, 8, tabW, tabH, TRUE);
+        if (gApp.btnTabGl)        MoveWindow(gApp.btnTabGl, 18 + (tabW + tabGap) * 4, 8, tabW, tabH, TRUE);
+        if (gApp.btnTabVk)        MoveWindow(gApp.btnTabVk, 18 + (tabW + tabGap) * 5, 8, tabW, tabH, TRUE);
+        if (gApp.btnLaunchRunAll) MoveWindow(gApp.btnLaunchRunAll, 18 + tabW * 6 + tabGap * 5 + runAllGap, 8, runAllW, tabH, TRUE);
         if (gApp.comboLang)       MoveWindow(gApp.comboLang,  cw - 178, 8, 160, 160, TRUE);
     } else {
-        if (gApp.btnTabDx9)       MoveWindow(gApp.btnTabDx9,  cw - 18 - tabW, 8, tabW, tabH, TRUE);
-        if (gApp.btnTabDx11)      MoveWindow(gApp.btnTabDx11, cw - 18 - tabW * 2 - tabGap, 8, tabW, tabH, TRUE);
-        if (gApp.btnTabDx12)      MoveWindow(gApp.btnTabDx12, cw - 18 - tabW * 3 - tabGap * 2, 8, tabW, tabH, TRUE);
-        if (gApp.btnLaunchRunAll) MoveWindow(gApp.btnLaunchRunAll, cw - 18 - tabW * 3 - tabGap * 2 - runAllGap - runAllW, 8, runAllW, tabH, TRUE);
+        if (gApp.btnTabOverview)  MoveWindow(gApp.btnTabOverview, cw - 18 - tabW, 8, tabW, tabH, TRUE);
+        if (gApp.btnTabDx9)       MoveWindow(gApp.btnTabDx9,  cw - 18 - tabW * 2 - tabGap, 8, tabW, tabH, TRUE);
+        if (gApp.btnTabDx11)      MoveWindow(gApp.btnTabDx11, cw - 18 - tabW * 3 - tabGap * 2, 8, tabW, tabH, TRUE);
+        if (gApp.btnTabDx12)      MoveWindow(gApp.btnTabDx12, cw - 18 - tabW * 4 - tabGap * 3, 8, tabW, tabH, TRUE);
+        if (gApp.btnTabGl)        MoveWindow(gApp.btnTabGl, cw - 18 - tabW * 5 - tabGap * 4, 8, tabW, tabH, TRUE);
+        if (gApp.btnTabVk)        MoveWindow(gApp.btnTabVk, cw - 18 - tabW * 6 - tabGap * 5, 8, tabW, tabH, TRUE);
+        if (gApp.btnLaunchRunAll) MoveWindow(gApp.btnLaunchRunAll, cw - 18 - tabW * 6 - tabGap * 5 - runAllGap - runAllW, 8, runAllW, tabH, TRUE);
         if (gApp.comboLang)       MoveWindow(gApp.comboLang,  18, 8, 160, 160, TRUE);
     }
 
@@ -2880,6 +3138,7 @@ static void LayoutLauncherControls(int cw, int ch) {
     int btnH = 32;
     int yBtnA = yCards + 152;
     if (gApp.btnLaunchVerify)   MoveWindow(gApp.btnLaunchVerify,   cardAx + 16, yBtnA, btnW, btnH, TRUE);
+    if (gApp.btnOverviewCopy)  MoveWindow(gApp.btnOverviewCopy,  cardAx + 16, yCards + cardH - 42, 230, 30, TRUE);
     if (gApp.btnToggleTech)     MoveWindow(gApp.btnToggleTech,     cardAx + 16 + btnW + 8, yBtnA, btnW, btnH, TRUE);
     int yBotA = yCards + cardH - 38;
     if (gApp.btnLaunchCopyCaps) MoveWindow(gApp.btnLaunchCopyCaps, cardAx + 16, yBotA, btnW, 28, TRUE);
@@ -2960,6 +3219,22 @@ static void CreateUIControls(HWND hWnd, HINSTANCE hInst) {
     gApp.btnTabDx12 = CreateWindowW(L"BUTTON", bcn::TrW(bcn::STR_TAB_DX12).c_str(),
         WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, 0, 0, 0, 0, hWnd, (HMENU)(intptr_t)ID_TAB_DX12, hInst, nullptr);
     SendMessageW(gApp.btnTabDx12, WM_SETFONT, (WPARAM)gApp.uiBoldFont, TRUE);
+
+    gApp.btnTabOverview = CreateWindowW(L"BUTTON", bcn::TrW(bcn::STR_TAB_OVERVIEW).c_str(),
+        WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, 0, 0, 0, 0, hWnd, (HMENU)(intptr_t)ID_TAB_OVERVIEW, hInst, nullptr);
+    SendMessageW(gApp.btnTabOverview, WM_SETFONT, (WPARAM)gApp.uiBoldFont, TRUE);
+
+    gApp.btnTabGl = CreateWindowW(L"BUTTON", bcn::TrW(bcn::STR_TAB_GL).c_str(),
+        WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, 0, 0, 0, 0, hWnd, (HMENU)(intptr_t)ID_TAB_GL, hInst, nullptr);
+    SendMessageW(gApp.btnTabGl, WM_SETFONT, (WPARAM)gApp.uiBoldFont, TRUE);
+
+    gApp.btnTabVk = CreateWindowW(L"BUTTON", bcn::TrW(bcn::STR_TAB_VK).c_str(),
+        WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, 0, 0, 0, 0, hWnd, (HMENU)(intptr_t)ID_TAB_VK, hInst, nullptr);
+    SendMessageW(gApp.btnTabVk, WM_SETFONT, (WPARAM)gApp.uiBoldFont, TRUE);
+
+    gApp.btnOverviewCopy = CreateWindowW(L"BUTTON", bcn::TrW(bcn::STR_OVERVIEW_COPY_INFO).c_str(),
+        WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, 0, 0, 0, 0, hWnd, (HMENU)(intptr_t)ID_OVERVIEW_COPY, hInst, nullptr);
+    SendMessageW(gApp.btnOverviewCopy, WM_SETFONT, (WPARAM)gApp.uiFont, TRUE);
 
     gApp.btnLaunchRunAll = CreateWindowW(L"BUTTON", bcn::TrW(bcn::STR_BTN_RUN_ALL).c_str(),
         WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, 0, 0, 0, 0, hWnd, (HMENU)(intptr_t)ID_LAUNCH_RUN_ALL, hInst, nullptr);
@@ -3046,7 +3321,7 @@ static void CreateUIControls(HWND hWnd, HINSTANCE hInst) {
     SendMessageW(gApp.chkDx12Heavy, WM_SETFONT, (WPARAM)gApp.uiFont, TRUE);
 
     gApp.launcherCtrls = {
-        gApp.btnTabDx9, gApp.btnTabDx11, gApp.btnTabDx12, gApp.btnLaunchRunAll, gApp.comboLang,
+        gApp.btnTabDx9, gApp.btnTabDx11, gApp.btnTabDx12, gApp.btnTabOverview, gApp.btnTabGl, gApp.btnTabVk, gApp.btnLaunchRunAll, gApp.comboLang,
         gApp.btnLaunchVerify, gApp.btnToggleTech, gApp.btnLaunchCopyCaps, gApp.btnLaunchSave,
         gApp.comboScene, gApp.comboRes, gApp.comboVsync,
         gApp.btnLaunchRun, gApp.btnToggleAdv,
@@ -3115,6 +3390,14 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
                 SwitchSelectedApi(bcn::API_DX11);
             } else if (id == ID_TAB_DX12) {
                 SwitchSelectedApi(bcn::API_DX12);
+            } else if (id == ID_TAB_OVERVIEW) {
+                SwitchToOverview();
+            } else if (id == ID_TAB_GL) {
+                SwitchSelectedApi(bcn::API_GL);
+            } else if (id == ID_TAB_VK) {
+                SwitchSelectedApi(bcn::API_VK);
+            } else if (id == ID_OVERVIEW_COPY) {
+                CopyOverviewInfoToClipboard();
             } else if (id == ID_COMBO_LANG && code == CBN_SELCHANGE) {
                 int idx = (int)SendMessageW(gApp.comboLang, CB_GETCURSEL, 0, 0);
                 if (idx >= 0 && idx < bcn::LANG_COUNT) {
@@ -3206,18 +3489,46 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
                     MoveWindow(gApp.renderHwnd, 0, kToolbarH, cw, vh, TRUE);
                     if (gApp.activeApi == bcn::API_DX9) gApp.dx9Bench.Resize(cw, vh);
                     else if (gApp.activeApi == bcn::API_DX12) gApp.dx12Bench.Resize(cw, vh);
+                    else if (gApp.activeApi == bcn::API_GL) gApp.glBench.Resize(cw, vh);
+                    else if (gApp.activeApi == bcn::API_VK) gApp.vkBench.Resize(cw, vh);
                     else gApp.dx11Bench.Resize(cw, vh);
                 }
                 InvalidateRect(hWnd, nullptr, FALSE);
             }
             return 0;
         case WM_TIMER:
+            if (wp == IDT_GL_PROBE) {
+                KillTimer(hWnd, IDT_GL_PROBE);
+                if (gApp.glProbePending) {
+                    gApp.glProbeAbandoned.store(true);
+                    gApp.glProbePending = false;
+                    bcn::ApiCapabilities& c = gApp.caps[bcn::API_GL];
+                    c.probed = true;
+                    c.available = false;
+                    c.unavailableReason = "OpenGL probe timed out";
+                    InvalidateRect(hWnd, nullptr, FALSE);
+                }
+                return 0;
+            }
             if (wp == ID_TIMER_VERIFY_ANIM && gApp.verifyRunning) {
                 gApp.verifyAnimTick++;
                 gApp.statusText = BuildLiveVerifyStatusText(gVerifyProgress.Snapshot());
                 InvalidateRect(hWnd, nullptr, FALSE);
             }
             return 0;
+        case WM_APP_GLPROBE: {
+            auto* pending = reinterpret_cast<bcn::ApiCapabilities*>(lp);
+            KillTimer(hWnd, IDT_GL_PROBE);
+            if (pending) {
+                if (!gApp.glProbeAbandoned.load()) {
+                    gApp.caps[bcn::API_GL] = *pending;
+                }
+                delete pending;
+            }
+            gApp.glProbePending = false;
+            InvalidateRect(hWnd, nullptr, FALSE);
+            return 0;
+        }
         case WM_APP_VERIFY_DONE: {
             VerifyWorkerResult* res = reinterpret_cast<VerifyWorkerResult*>(lp);
             KillTimer(hWnd, ID_TIMER_VERIFY_ANIM);
@@ -3255,7 +3566,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
             gApp.verifyIsSuite = false;
             if (res) {
                 int totalPass = 0, totalFail = 0, totalSkip = 0;
-                for (int i = 0; i < 3; i++) {
+                for (int i = 0; i < (int)bcn::API_COUNT; i++) {
                     gApp.hasVerifySummary[i] = true;
                     gApp.lastVerify[i] = res->perApi[i];
                     totalPass += res->perApi[i].pass;
@@ -3396,6 +3707,10 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
                 exitCode = bcn::RunVerificationDx9(cliOpt, outPath, nullptr, showCliProgress ? &gVerifyProgress : nullptr);
             } else if (cliOpt.api == bcn::API_DX12) {
                 exitCode = bcn::RunVerificationDx12(cliOpt, outPath, nullptr, showCliProgress ? &gVerifyProgress : nullptr);
+            } else if (cliOpt.api == bcn::API_GL) {
+                exitCode = bcn::RunVerificationGl(cliOpt, outPath, nullptr, showCliProgress ? &gVerifyProgress : nullptr);
+            } else if (cliOpt.api == bcn::API_VK) {
+                exitCode = bcn::RunVerificationVk(cliOpt, outPath, nullptr, showCliProgress ? &gVerifyProgress : nullptr);
             } else {
                 bcn::PrepareDxvkVerifyEnvironment(cliOpt, bcn::API_DX11);
                 D3D_FEATURE_LEVEL reqLevels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0 };
@@ -3467,7 +3782,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
         bool initChecked = (cliOpt.dump_png_explicit != 0);
         SendMessageW(gApp.chkDumpPng, BM_SETCHECK, initChecked ? BST_CHECKED : BST_UNCHECKED, 0);
     }
-    SwitchSelectedApi(gApp.activeApi);
+    SwitchToOverview();
     ShowWindow(gApp.hwnd, nCmdShow);
 
     MSG msg{};
