@@ -429,6 +429,58 @@ inline std::vector<uint8_t> MakeTestImageRGBA(int w, int h) {
     return rgba;
 }
 
+struct RgbaMipLevel {
+    int w = 0;
+    int h = 0;
+    std::vector<uint8_t> rgba;
+};
+
+inline std::vector<uint8_t> DownsampleRgba2x2(const std::vector<uint8_t>& src, int sw, int sh,
+                                              int* outW = nullptr, int* outH = nullptr) {
+    int dw = std::max(1, sw >> 1);
+    int dh = std::max(1, sh >> 1);
+    if (outW) *outW = dw;
+    if (outH) *outH = dh;
+    std::vector<uint8_t> dst((size_t)dw * (size_t)dh * 4u, 0u);
+    if (sw <= 0 || sh <= 0 || src.size() < (size_t)sw * (size_t)sh * 4u) return dst;
+    for (int y = 0; y < dh; y++) {
+        int y0 = std::min(sh - 1, y * 2);
+        int y1 = std::min(sh - 1, y * 2 + 1);
+        for (int x = 0; x < dw; x++) {
+            int x0 = std::min(sw - 1, x * 2);
+            int x1 = std::min(sw - 1, x * 2 + 1);
+            const size_t i00 = ((size_t)y0 * (size_t)sw + (size_t)x0) * 4u;
+            const size_t i10 = ((size_t)y0 * (size_t)sw + (size_t)x1) * 4u;
+            const size_t i01 = ((size_t)y1 * (size_t)sw + (size_t)x0) * 4u;
+            const size_t i11 = ((size_t)y1 * (size_t)sw + (size_t)x1) * 4u;
+            const size_t o = ((size_t)y * (size_t)dw + (size_t)x) * 4u;
+            for (int c = 0; c < 4; c++) {
+                int sum = (int)src[i00 + c] + (int)src[i10 + c] + (int)src[i01 + c] + (int)src[i11 + c];
+                dst[o + c] = (uint8_t)((sum + 2) / 4);
+            }
+        }
+    }
+    return dst;
+}
+
+inline std::vector<RgbaMipLevel> BuildMipChainFromMip0RGBA(int w, int h, int mips) {
+    std::vector<RgbaMipLevel> chain;
+    if (w <= 0 || h <= 0 || mips <= 0) return chain;
+    chain.reserve((size_t)mips);
+    RgbaMipLevel lvl0;
+    lvl0.w = w;
+    lvl0.h = h;
+    lvl0.rgba = MakeTestImageRGBA(w, h);
+    chain.push_back(std::move(lvl0));
+    for (int m = 1; m < mips; m++) {
+        const RgbaMipLevel& prev = chain.back();
+        RgbaMipLevel next;
+        next.rgba = DownsampleRgba2x2(prev.rgba, prev.w, prev.h, &next.w, &next.h);
+        chain.push_back(std::move(next));
+    }
+    return chain;
+}
+
 inline std::vector<int8_t> MakeTestImageSNORM(int w, int h) {
     static const int8_t kBands[9] = { -127, -96, -64, -32, 0, 32, 64, 96, 127 };
     std::vector<int8_t> ch((size_t)w * h, 0);

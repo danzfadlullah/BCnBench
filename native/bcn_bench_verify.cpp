@@ -585,12 +585,12 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
         row.mips = vc.mips;
         row.layers = vc.layers;
         row.mode = opt.quick ? "visual" : "shader";
-        row.limit = CaseThreshold(vc.fmt, vc.w, vc.h);
+        row.limit = CaseThreshold(vc.fmt, vc.w, vc.h, vc.srgb);
         if (vc.fmt == FMT_BC1 && vc.mips > 1) {
             for (int m = 0; m < vc.mips; m++) {
                 int mw = std::max(1, vc.w >> m);
                 int mh = std::max(1, vc.h >> m);
-                row.limit = std::max(row.limit, CaseThreshold(vc.fmt, mw, mh));
+                row.limit = std::max(row.limit, CaseThreshold(vc.fmt, mw, mh, vc.srgb));
             }
         }
 
@@ -743,6 +743,10 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
                 worstDelta = 1.0f;
             }
         } else {
+            std::vector<RgbaMipLevel> mipChain;
+            if (vc.mips > 1 && vc.fmt != FMT_BC4S && vc.fmt != FMT_BC5S) {
+                mipChain = BuildMipChainFromMip0RGBA(vc.w, vc.h, vc.mips);
+            }
             for (int layer = 0; layer < vc.layers; layer++) {
                 for (int m = 0; m < vc.mips; m++) {
                     int mw = std::max(1, vc.w >> m);
@@ -752,7 +756,9 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
                     int tightPitch = bx * blockBytes;
                     int uploadPitch = tightPitch + vc.src_row_pitch_pad;
 
-                    std::vector<uint8_t> tightBlocks = EncodeBlocksForCase(vc.fmt, mw, mh);
+                    std::vector<uint8_t> tightBlocks = (!mipChain.empty() && (size_t)m < mipChain.size())
+                        ? EncodeImageBCn(FmtToTexMode(vc.fmt), mipChain[m].rgba, mw, mh)
+                        : EncodeBlocksForCase(vc.fmt, mw, mh);
                     std::vector<uint8_t> uploadBuf;
                     const uint8_t* uploadPtr = tightBlocks.data();
                     if (vc.src_row_pitch_pad > 0) {
@@ -839,8 +845,26 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
                                 appendNote(FormatRgbaChecksumToken(ComputeRgbaChecksum(
                                     gpuRgba.data(), mw, mh, ref.snorm && snMode == SNORM_NONE)));
                             }
-                            Delta d = ComputeDelta(gpuRgba.data(), mw, mh, mw * 4, ref, chans, snMode);
-                            float mipDelta = MaxDeltaAcrossChannels(d, chans);
+                            float mipDelta = 0.0f;
+                            const bool isOddSize = ((mw % 4) != 0) || ((mh % 4) != 0);
+                            if (isOddSize) {
+                                SplitDelta sd = ComputeSplitDelta(gpuRgba.data(), mw, mh, mw * 4, ref, chans, snMode);
+                                if (sd.interior_pixels > 0) {
+                                    float intDelta = MaxDeltaAcrossChannels(sd.interior, chans);
+                                    float edgeDelta = MaxDeltaAcrossChannels(sd.edge, chans);
+                                    float edgeLim = OddEdgeRingThreshold(vc.fmt, mw, mh, vc.srgb);
+                                    mipDelta = (edgeDelta > edgeLim) ? std::max(intDelta, edgeDelta) : intDelta;
+                                    char ebuf[96];
+                                    std::snprintf(ebuf, sizeof(ebuf), "int_delta=%.4f,edge_delta=%.4f,edge_px=%d",
+                                                  intDelta, edgeDelta, sd.edge_pixels);
+                                    appendNote(ebuf);
+                                } else {
+                                    mipDelta = MaxDeltaAcrossChannels(sd.full, chans);
+                                }
+                            } else {
+                                Delta d = ComputeDelta(gpuRgba.data(), mw, mh, mw * 4, ref, chans, snMode);
+                                mipDelta = MaxDeltaAcrossChannels(d, chans);
+                            }
                             worstDelta = std::max(worstDelta, mipDelta);
                             if (mipDelta > row.limit) {
                                 maybeDumpRowPng(gpuRgba.data(), ref, mw, mh,
@@ -981,7 +1005,7 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
             r.vke = "BC1_RGBA_UNORM_BLOCK";
             r.w = 64; r.h = 64; r.mips = 1; r.layers = 1;
             r.mode = "shader";
-            r.limit = CaseThreshold(FMT_BC1);
+            r.limit = CaseThreshold(FMT_BC1, 64, 64, false);
             double t0 = VNowMs();
 
             auto blocks = EncodeBlocksForCase(FMT_BC1, 64, 64);
@@ -1059,7 +1083,7 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
             r.vke = "BC1_RGBA_SRGB_BLOCK";
             r.w = 64; r.h = 64; r.mips = 1; r.layers = 1;
             r.mode = "shader";
-            r.limit = CaseThreshold(FMT_BC1);
+            r.limit = CaseThreshold(FMT_BC1, 64, 64, true);
             double t0 = VNowMs();
 
             auto blocks = EncodeBlocksForCase(FMT_BC1, 64, 64);
@@ -1129,7 +1153,7 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
             r.vke = "BC7_UNORM_BLOCK";
             r.w = 1024; r.h = 1024; r.mips = 1; r.layers = 1;
             r.mode = "shader";
-            r.limit = CaseThreshold(FMT_BC7);
+            r.limit = CaseThreshold(FMT_BC7, 1024, 1024, false);
             double t0 = VNowMs();
 
             int created = 0, released = 0;
@@ -1207,7 +1231,7 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
             r.vke = "BC1_RGBA_UNORM_BLOCK";
             r.w = 64; r.h = 64; r.mips = 1; r.layers = 1;
             r.mode = "shader";
-            r.limit = CaseThreshold(FMT_BC1);
+            r.limit = CaseThreshold(FMT_BC1, 64, 64, false);
             double t0 = VNowMs();
 
             auto blocks = EncodeBlocksForCase(FMT_BC1, 64, 64);

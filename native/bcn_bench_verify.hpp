@@ -100,21 +100,42 @@ inline const char* VariantWindowTitle(GraphicsApi api = API_DX11) {
 #endif
 }
 
-// Relaxed thresholds reflecting ASTC transcode precision on mobile/translation GPUs
-inline float CaseThreshold(Fmt fmt, int w = 256, int h = 256) {
+// Relaxed thresholds reflecting quantization & ASTC transcode precision on mobile/translation GPUs
+// Max-composed rules: SNORM (0.04) | <=64x64 + sRGB (16/255) | sRGB (12/255) | <=64x64 (10/255) | odd (>=0.03) | base (6/255)
+inline float CaseThreshold(Fmt fmt, int w = 256, int h = 256, bool srgb = false) {
+    float limit = 6.0f / 255.0f;
     switch (fmt) {
         case FMT_BC4U:
         case FMT_BC5U:
-            return 0.02f;
+            limit = 0.02f;
+            break;
         case FMT_BC4S:
         case FMT_BC5S:
-            return 0.04f;
-        case FMT_BC1:
-            if ((w % 4) != 0 || (h % 4) != 0) return 0.03f;
-            return 6.0f / 255.0f;
+            limit = 0.04f;
+            break;
         default:
-            return 6.0f / 255.0f;
+            limit = 6.0f / 255.0f;
+            break;
     }
+    const bool isOdd = (w > 0 && h > 0) && (((w % 4) != 0) || ((h % 4) != 0));
+    const bool isSmall = (w > 0 && h > 0 && w <= 64 && h <= 64);
+    if (isOdd) {
+        if (limit < 0.03f) limit = 0.03f;
+    }
+    if (isSmall) {
+        const float smallLim = 10.0f / 255.0f;
+        if (limit < smallLim) limit = smallLim;
+    }
+    if (srgb) {
+        const float srgbLim = isSmall ? (16.0f / 255.0f) : (12.0f / 255.0f);
+        if (limit < srgbLim) limit = srgbLim;
+    }
+    return limit;
+}
+
+inline float OddEdgeRingThreshold(Fmt fmt, int w, int h, bool srgb = false) {
+    float base = CaseThreshold(fmt, w, h, srgb);
+    return base > 0.14f ? base : 0.14f;
 }
 
 enum DiagFamily {

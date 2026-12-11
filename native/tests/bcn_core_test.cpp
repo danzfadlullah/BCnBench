@@ -137,5 +137,49 @@ int main() {
         std::printf("PASS: WriteBenchmarkReport\n");
     }
 
+    // 6. DownsampleRgba2x2 and BuildMipChainFromMip0RGBA
+    {
+        std::vector<uint8_t> solid4x4(4 * 4 * 4);
+        for (int i = 0; i < 16; i++) {
+            solid4x4[i * 4 + 0] = 40;
+            solid4x4[i * 4 + 1] = 120;
+            solid4x4[i * 4 + 2] = 200;
+            solid4x4[i * 4 + 3] = 250;
+        }
+        int dw = 0, dh = 0;
+        std::vector<uint8_t> ds = bcn::DownsampleRgba2x2(solid4x4, 4, 4, &dw, &dh);
+        assert(dw == 2 && dh == 2 && ds.size() == 2 * 2 * 4);
+        for (int i = 0; i < 4; i++) {
+            assert(ds[i * 4 + 0] == 40 && ds[i * 4 + 1] == 120 &&
+                   ds[i * 4 + 2] == 200 && ds[i * 4 + 3] == 250);
+        }
+
+        // Box average rounding check on 2x2 -> 1x1: (1 + 2 + 3 + 4 + 2) / 4 = 3
+        std::vector<uint8_t> box2x2 = {
+            1, 0, 0, 255,   2, 0, 0, 255,
+            3, 0, 0, 255,   4, 0, 0, 255
+        };
+        std::vector<uint8_t> ds1 = bcn::DownsampleRgba2x2(box2x2, 2, 2, &dw, &dh);
+        assert(dw == 1 && dh == 1 && ds1[0] == 3 && ds1[3] == 255);
+
+        auto chain = bcn::BuildMipChainFromMip0RGBA(256, 256, 9);
+        assert(chain.size() == 9);
+        std::vector<uint8_t> raw0 = bcn::MakeTestImageRGBA(256, 256);
+        assert(chain[0].w == 256 && chain[0].h == 256 && chain[0].rgba == raw0);
+        for (int m = 1; m < 9; m++) {
+            assert(chain[m].w == (256 >> m) && chain[m].h == (256 >> m));
+            assert(chain[m].rgba.size() == (size_t)chain[m].w * (size_t)chain[m].h * 4u);
+        }
+        // Mip 1 derives from mip 0 (differs from MakeTestImageRGBA(128, 128) whose bands match full-res spacing)
+        assert(chain[1].rgba != bcn::MakeTestImageRGBA(128, 128));
+
+        auto oddChain = bcn::BuildMipChainFromMip0RGBA(7, 3, 3);
+        assert(oddChain.size() == 3);
+        assert(oddChain[0].w == 7 && oddChain[0].h == 3);
+        assert(oddChain[1].w == 3 && oddChain[1].h == 1);
+        assert(oddChain[2].w == 1 && oddChain[2].h == 1);
+        std::printf("PASS: DownsampleRgba2x2 & BuildMipChainFromMip0RGBA\n");
+    }
+
     return 0;
 }

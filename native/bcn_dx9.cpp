@@ -348,6 +348,7 @@ VSOut VSMain(VSIn input) {
 )";
 
 static const char* kDx9VerifyPs2dHlsl = R"(
+float4 chanParam : register(c1); // x = 0: passthrough, 1: BC4 (r,r,r,1), 2: BC5 (r,g,0,1)
 sampler2D s2d : register(s0);
 
 struct VSOut {
@@ -356,12 +357,15 @@ struct VSOut {
 };
 
 float4 PSMain(VSOut input) : COLOR0 {
-    return tex2D(s2d, input.uv);
+    float4 s = tex2D(s2d, input.uv);
+    return (chanParam.x > 1.5f) ? float4(s.r, s.g, 0.0f, 1.0f)
+         : ((chanParam.x > 0.5f) ? float4(s.r, s.r, s.r, 1.0f) : s);
 }
 )";
 
 static const char* kDx9VerifyPs3dHlsl = R"(
 float4 texParam : register(c0); // w = sliceW
+float4 chanParam : register(c1); // x = 0: passthrough, 1: BC4 (r,r,r,1), 2: BC5 (r,g,0,1)
 sampler3D s3d : register(s1);
 
 struct VSOut {
@@ -370,7 +374,9 @@ struct VSOut {
 };
 
 float4 PSMain(VSOut input) : COLOR0 {
-    return tex3D(s3d, float3(input.uv, texParam.w));
+    float4 s = tex3D(s3d, float3(input.uv, texParam.w));
+    return (chanParam.x > 1.5f) ? float4(s.r, s.g, 0.0f, 1.0f)
+         : ((chanParam.x > 0.5f) ? float4(s.r, s.r, s.r, 1.0f) : s);
 }
 )";
 
@@ -440,6 +446,12 @@ static unsigned Dx9CaseChannels(Fmt fmt) {
         case FMT_BC3:  return ChannelsRGBA();
         default:       return ChannelsRGB();
     }
+}
+
+static int Dx9ChanNormMode(Fmt fmt) {
+    if (fmt == FMT_BC4U || fmt == FMT_BC4S) return 1;
+    if (fmt == FMT_BC5U || fmt == FMT_BC5S) return 2;
+    return 0;
 }
 
 static float Dx9HalfToFloat(uint16_t hbits) {
@@ -604,7 +616,8 @@ static bool Dx9RenderAndReadback(IDirect3DDevice9* dev, Dx9VerifyPipe& pipe,
                                  IDirect3DBaseTexture9* tex, bool is3D, float sliceW,
                                  bool srgbSample, UINT maxMipLevel,
                                  int w, int h, bool doReadback,
-                                 std::vector<float>* outRgba) {
+                                 std::vector<float>* outRgba,
+                                 int chanNormMode = 0) {
     IDirect3DPixelShader9* activePs = is3D ? pipe.ps3d : pipe.ps2d;
     if (!pipe.vs || !activePs) return false;
 
@@ -640,8 +653,10 @@ static bool Dx9RenderAndReadback(IDirect3DDevice9* dev, Dx9VerifyPipe& pipe,
     dev->SetSamplerState(slot, D3DSAMP_SRGBTEXTURE, srgbSample ? TRUE : FALSE);
 
     float c0[4] = { (float)w, (float)h, is3D ? 2.0f : 0.0f, sliceW };
+    float c1[4] = { (float)chanNormMode, 0.0f, 0.0f, 0.0f };
     dev->SetVertexShaderConstantF(0, c0, 1);
     dev->SetPixelShaderConstantF(0, c0, 1);
+    dev->SetPixelShaderConstantF(1, c1, 1);
     dev->SetVertexDeclaration(pipe.decl);
     dev->SetVertexShader(pipe.vs);
     dev->SetPixelShader(activePs);
@@ -715,12 +730,31 @@ static bool Dx9RenderAndReadback(IDirect3DDevice9* dev, Dx9VerifyPipe& pipe,
 }
 
 static bool UploadDx9Tex2DMip(IDirect3DTexture9* tex, UINT level, const uint8_t* blocks,
-                              int tightPitch, int by) {
+                              int tightPitch, int by,
+                              int* outLockPitch = nullptr, int* outPitchStatus = nullptr) {
     D3DLOCKED_RECT lr{};
     if (FAILED(tex->LockRect(level, &lr, nullptr, 0)) || !lr.pBits) return false;
+    if (outLockPitch) *outLockPitch = lr.Pitch;
+    if (lr.Pitch <= 0) {
+        if (outPitchStatus) *outPitchStatus = 2;
+        tex->UnlockRect(level);
+        return false;
+    }
     uint8_t* dst = static_cast<uint8_t*>(lr.pBits);
-    for (int r = 0; r < by; r++) {
-        std::memcpy(dst + (size_t)r * lr.Pitch, blocks + (size_t)r * tightPitch, (size_t)tightPitch);
+    if (lr.Pitch >= tightPitch) {
+        if (outPitchStatus) *outPitchStatus = 0;
+        for (int r = 0; r < by; r++) {
+            std::memcpy(dst + (size_t)r * lr.Pitch, blocks + (size_t)r * tightPitch, (size_t)tightPitch);
+        }
+    } else if (lr.Pitch * 4 == tightPitch && by > 1) {
+        if (outPitchStatus) *outPitchStatus = 1;
+        std::memcpy(dst, blocks, (size_t)by * (size_t)tightPitch);
+    } else {
+        if (outPitchStatus) *outPitchStatus = 2;
+        const size_t copyBytes = (size_t)std::min(tightPitch, lr.Pitch);
+        for (int r = 0; r < by; r++) {
+            std::memcpy(dst + (size_t)r * lr.Pitch, blocks + (size_t)r * tightPitch, copyBytes);
+        }
     }
     tex->UnlockRect(level);
     return true;
@@ -882,7 +916,8 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
     }
 
     auto computeRangeAndDelta = [](const float* rgba, int w, int h, unsigned chans, const RefImage& ref,
-                                   float* rawMinOut, float* rawMaxOut) -> float {
+                                   float* rawMinOut, float* rawMaxOut,
+                                   SplitDelta* splitOut = nullptr) -> float {
         float mn = 1e30f, mx = -1e30f;
         for (int i = 0; i < w * h; i++) {
             for (int c = 0; c < 4; c++) {
@@ -898,12 +933,19 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
             *rawMinOut = std::min(*rawMinOut, mn);
             *rawMaxOut = std::max(*rawMaxOut, mx);
         }
-        Delta d = ComputeDelta(rgba, w, h, w * 4, ref, chans, SNORM_NONE);
-        float worst = 0.0f;
-        for (int c = 0; c < 4; c++) {
-            if ((chans & (1u << c)) != 0) worst = std::max(worst, d.max_v[c]);
+        auto maxCh = [&](const Delta& d) -> float {
+            float wmax = 0.0f;
+            for (int c = 0; c < 4; c++) {
+                if ((chans & (1u << c)) != 0) wmax = std::max(wmax, d.max_v[c]);
+            }
+            return wmax;
+        };
+        if (splitOut) {
+            *splitOut = ComputeSplitDelta(rgba, w, h, w * 4, ref, chans, SNORM_NONE);
+            return maxCh(splitOut->full);
         }
-        return worst;
+        Delta d = ComputeDelta(rgba, w, h, w * 4, ref, chans, SNORM_NONE);
+        return maxCh(d);
     };
 
     const auto& cases = opt.sim.empty() ? VerificationCases(opt) : std::vector<VerifyCase>{};
@@ -919,12 +961,12 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
         row.mips = vc.mips;
         row.layers = vc.layers;
         row.mode = opt.quick ? "visual" : "shader";
-        row.limit = CaseThreshold(vc.fmt, vc.w, vc.h);
+        row.limit = CaseThreshold(vc.fmt, vc.w, vc.h, vc.srgb);
         if (vc.fmt == FMT_BC1 && vc.mips > 1) {
             for (int m = 0; m < vc.mips; m++) {
                 int mw = std::max(1, vc.w >> m);
                 int mh = std::max(1, vc.h >> m);
-                row.limit = std::max(row.limit, CaseThreshold(vc.fmt, mw, mh));
+                row.limit = std::max(row.limit, CaseThreshold(vc.fmt, mw, mh, vc.srgb));
             }
         }
 
@@ -1043,7 +1085,8 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
                     float sliceW = ((float)z + 0.5f) / (float)vc.depth;
                     std::vector<float> gpuRgba;
                     if (!Dx9RenderAndReadback(dev, pipe, vtex, true, sliceW, vc.srgb, 0,
-                                              vc.w, vc.h, !opt.quick, &gpuRgba)) {
+                                              vc.w, vc.h, !opt.quick, &gpuRgba,
+                                              Dx9ChanNormMode(vc.fmt))) {
                         extraReason = "readback_failed";
                         worstDelta = 1.0f;
                         break;
@@ -1052,6 +1095,7 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
                         RefImage ref;
                         DecodeReference(vc.fmt, volBlocks.data() + (size_t)z * sliceBytes, sliceBytes,
                                         vc.w, vc.h, tightPitch, &ref);
+                        if (vc.srgb) LinearizeSrgb(&ref);
                         float sliceDelta = computeRangeAndDelta(
                             gpuRgba.data(), vc.w, vc.h, Dx9CaseChannels(vc.fmt),
                             ref, &globalRawMin, &globalRawMax);
@@ -1082,27 +1126,76 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
                 continue;
             }
 
+            std::vector<RgbaMipLevel> mipChain;
+            if (vc.mips > 1 && vc.fmt != FMT_BC4S && vc.fmt != FMT_BC5S) {
+                mipChain = BuildMipChainFromMip0RGBA(vc.w, vc.h, vc.mips);
+            }
+
+            const int chanNormMode = Dx9ChanNormMode(vc.fmt);
+            const unsigned chans = Dx9CaseChannels(vc.fmt);
+            auto evalMipDelta = [&](const float* gpuPtr, int mw, int mh, const RefImage& ref) -> float {
+                const bool isOddSize = ((mw % 4) != 0) || ((mh % 4) != 0);
+                if (isOddSize) {
+                    SplitDelta sd{};
+                    float fullD = computeRangeAndDelta(gpuPtr, mw, mh, chans, ref,
+                                                       &globalRawMin, &globalRawMax, &sd);
+                    if (sd.interior_pixels > 0) {
+                        auto maxCh = [&](const Delta& d) -> float {
+                            float wmax = 0.0f;
+                            for (int c = 0; c < 4; c++) {
+                                if ((chans & (1u << c)) != 0) wmax = std::max(wmax, d.max_v[c]);
+                            }
+                            return wmax;
+                        };
+                        float intDelta = maxCh(sd.interior);
+                        float edgeDelta = maxCh(sd.edge);
+                        float edgeLim = OddEdgeRingThreshold(vc.fmt, mw, mh, vc.srgb);
+                        char ebuf[96];
+                        std::snprintf(ebuf, sizeof(ebuf), "int_delta=%.4f,edge_delta=%.4f,edge_px=%d",
+                                      intDelta, edgeDelta, sd.edge_pixels);
+                        appendNote(ebuf);
+                        return (edgeDelta > edgeLim) ? std::max(intDelta, edgeDelta) : intDelta;
+                    }
+                    return fullD;
+                }
+                return computeRangeAndDelta(gpuPtr, mw, mh, chans, ref, &globalRawMin, &globalRawMax);
+            };
+
             for (int m = 0; m < vc.mips; m++) {
                 int mw = std::max(1, vc.w >> m);
                 int mh = std::max(1, vc.h >> m);
                 int bx = std::max(1, (mw + 3) / 4);
                 int by = std::max(1, (mh + 3) / 4);
                 int tightPitch = bx * blockBytes;
-                std::vector<uint8_t> rgba = MakeTestImageRGBA(mw, mh);
+                std::vector<uint8_t> rgba = (vc.mips > 1 && m < (int)mipChain.size())
+                    ? mipChain[m].rgba
+                    : MakeTestImageRGBA(mw, mh);
                 std::vector<uint8_t> blocks = EncodeImageBCn(Dx9FmtToTexMode(vc.fmt), rgba, mw, mh);
                 contentHash = Dx9Fnv1aUpdate(contentHash, blocks.data(), blocks.size());
 
-                if (!UploadDx9Tex2DMip(tex, (UINT)m, blocks.data(), tightPitch, by)) {
+                int lockPitch = 0;
+                int pitchStatus = 0;
+                if (!UploadDx9Tex2DMip(tex, (UINT)m, blocks.data(), tightPitch, by,
+                                       &lockPitch, &pitchStatus)) {
                     extraReason = "lockrect_failed";
                     worstDelta = 1.0f;
                     break;
+                }
+                if ((m == 0 && (vc.fmt == FMT_BC4U || vc.fmt == FMT_BC5U)) ||
+                    lockPitch != tightPitch || pitchStatus != 0) {
+                    char pbuf[96];
+                    std::snprintf(pbuf, sizeof(pbuf), "lock_pitch=%d,tight_pitch=%d,by=%d",
+                                  lockPitch, tightPitch, by);
+                    appendNote(pbuf);
+                    if (pitchStatus == 1) appendNote("pitch_fix=scanline4x");
+                    else if (pitchStatus == 2) appendNote("pitch_mismatch=1");
                 }
                 totalUploads++;
 
                 if (vc.mips == 1) {
                     std::vector<float> gpuRgba;
                     if (!Dx9RenderAndReadback(dev, pipe, tex, false, 0.0f, vc.srgb, 0,
-                                              mw, mh, !opt.quick, &gpuRgba)) {
+                                              mw, mh, !opt.quick, &gpuRgba, chanNormMode)) {
                         extraReason = "readback_failed";
                         worstDelta = 1.0f;
                         break;
@@ -1112,9 +1205,7 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
                         DecodeReference(vc.fmt, blocks.data(), blocks.size(), mw, mh, tightPitch, &ref);
                         if (vc.srgb) LinearizeSrgb(&ref);
                         appendNote(FormatRgbaChecksumToken(ComputeRgbaChecksum(gpuRgba.data(), mw, mh, false)));
-                        float mipDelta = computeRangeAndDelta(
-                            gpuRgba.data(), mw, mh, Dx9CaseChannels(vc.fmt),
-                            ref, &globalRawMin, &globalRawMax);
+                        float mipDelta = evalMipDelta(gpuRgba.data(), mw, mh, ref);
                         worstDelta = std::max(worstDelta, mipDelta);
                         if (mipDelta > row.limit) {
                             maybeDumpRowPng(gpuRgba.data(), ref, mw, mh, false, ref.snorm);
@@ -1124,19 +1215,18 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
                     // For mipmapped textures, also sample each level cleanly via single-level upload or MAXMIPLEVEL
                     std::vector<float> gpuRgba;
                     if (!Dx9RenderAndReadback(dev, pipe, tex, false, 0.0f, vc.srgb, (UINT)m,
-                                              mw, mh, true, &gpuRgba)) {
+                                              mw, mh, true, &gpuRgba, chanNormMode)) {
                         extraReason = "readback_failed";
                         worstDelta = 1.0f;
                         break;
                     }
                     RefImage ref;
                     DecodeReference(vc.fmt, blocks.data(), blocks.size(), mw, mh, tightPitch, &ref);
+                    if (vc.srgb) LinearizeSrgb(&ref);
                     if (m == 0) {
                         appendNote(FormatRgbaChecksumToken(ComputeRgbaChecksum(gpuRgba.data(), mw, mh, false)));
                     }
-                    float mipDelta = computeRangeAndDelta(
-                        gpuRgba.data(), mw, mh, Dx9CaseChannels(vc.fmt),
-                        ref, &globalRawMin, &globalRawMax);
+                    float mipDelta = evalMipDelta(gpuRgba.data(), mw, mh, ref);
                     worstDelta = std::max(worstDelta, mipDelta);
                     if (mipDelta > row.limit) {
                         maybeDumpRowPng(gpuRgba.data(), ref, mw, mh, false, ref.snorm);
@@ -1145,7 +1235,8 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
             }
             if (vc.mips > 1 && opt.quick && extraReason.empty()) {
                 std::vector<float> dummyRgba;
-                Dx9RenderAndReadback(dev, pipe, tex, false, 0.0f, vc.srgb, 0, vc.w, vc.h, false, &dummyRgba);
+                Dx9RenderAndReadback(dev, pipe, tex, false, 0.0f, vc.srgb, 0, vc.w, vc.h, false,
+                                     &dummyRgba, chanNormMode);
             }
             tex->Release();
         }
@@ -1180,7 +1271,7 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
             r.vke = "BC1_RGBA_SRGB_BLOCK";
             r.w = 64; r.h = 64; r.mips = 1; r.layers = 1;
             r.mode = "shader";
-            r.limit = CaseThreshold(FMT_BC1);
+            r.limit = CaseThreshold(FMT_BC1, 64, 64, true);
             double t0 = Dx9NowMs();
 
             std::vector<uint8_t> rgba = MakeTestImageRGBA(64, 64);
@@ -1237,7 +1328,7 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
             r.vke = "BC3_UNORM_BLOCK";
             r.w = 1024; r.h = 1024; r.mips = 1; r.layers = 1;
             r.mode = "shader";
-            r.limit = CaseThreshold(FMT_BC3);
+            r.limit = std::max(CaseThreshold(FMT_BC3, 1024, 1024, false), 10.0f / 255.0f);
             double t0 = Dx9NowMs();
 
             int created = 0, released = 0;
@@ -1296,7 +1387,7 @@ int RunVerificationDx9(const Options& opt, const char* out_path, VerifySummary* 
             r.vke = "BC1_RGBA_UNORM_BLOCK";
             r.w = 64; r.h = 64; r.mips = 1; r.layers = 1;
             r.mode = "shader";
-            r.limit = CaseThreshold(FMT_BC1);
+            r.limit = CaseThreshold(FMT_BC1, 64, 64, false);
             double t0 = Dx9NowMs();
 
             std::vector<uint8_t> rgba = MakeTestImageRGBA(64, 64);

@@ -229,4 +229,62 @@ Delta ComputeDelta(const float* gpu, int w, int h, int row_floats,
     return d;
 }
 
+SplitDelta ComputeSplitDelta(const float* gpu, int w, int h, int row_floats,
+                             const RefImage& ref, unsigned channels, SnormMode mode) {
+    SplitDelta sd{};
+    if (!gpu || w <= 0 || h <= 0 || ref.w != w || ref.h != h) return sd;
+
+    const bool hasPartialBorder = (w >= 5 && h >= 5) && (((w % 4) != 0) || ((h % 4) != 0));
+    const int alignW = (w / 4) * 4;
+    const int alignH = (h / 4) * 4;
+
+    double sumFull[4] = {}, sumInt[4] = {}, sumEdge[4] = {};
+    for (int y = 0; y < h; y++) {
+        const float* gpuRow = gpu + (size_t)y * (size_t)row_floats;
+        const float* refRow = ref.rgba.data() + (size_t)y * (size_t)w * 4;
+        for (int x = 0; x < w; x++) {
+            const bool isOuterRing = (x == 0 || x == w - 1 || y == 0 || y == h - 1);
+            const bool isPartial = hasPartialBorder && (x >= alignW || y >= alignH);
+            const bool isEdge = isOuterRing || isPartial;
+            for (int c = 0; c < 4; c++) {
+                if ((channels & (1u << c)) == 0) continue;
+                float gVal = gpuRow[x * 4 + c];
+                if (mode == SNORM_REMAP_2U_MINUS_1 && c < 3) {
+                    gVal = 2.0f * gVal - 1.0f;
+                }
+                float rVal = refRow[x * 4 + c];
+                float diff = std::fabs(gVal - rVal);
+                if (!std::isfinite(diff)) diff = 9999.0f;
+                if (diff > sd.full.max_v[c]) sd.full.max_v[c] = diff;
+                sumFull[c] += (double)diff;
+                if (isEdge) {
+                    if (diff > sd.edge.max_v[c]) sd.edge.max_v[c] = diff;
+                    sumEdge[c] += (double)diff;
+                } else {
+                    if (diff > sd.interior.max_v[c]) sd.interior.max_v[c] = diff;
+                    sumInt[c] += (double)diff;
+                }
+            }
+            sd.full.pixels++;
+            if (isEdge) {
+                sd.edge.pixels++;
+                sd.edge_pixels++;
+            } else {
+                sd.interior.pixels++;
+                sd.interior_pixels++;
+            }
+        }
+    }
+    if (sd.full.pixels > 0) {
+        for (int c = 0; c < 4; c++) sd.full.mean_v[c] = (float)(sumFull[c] / (double)sd.full.pixels);
+    }
+    if (sd.interior.pixels > 0) {
+        for (int c = 0; c < 4; c++) sd.interior.mean_v[c] = (float)(sumInt[c] / (double)sd.interior.pixels);
+    }
+    if (sd.edge.pixels > 0) {
+        for (int c = 0; c < 4; c++) sd.edge.mean_v[c] = (float)(sumEdge[c] / (double)sd.edge.pixels);
+    }
+    return sd;
+}
+
 } // namespace bcn

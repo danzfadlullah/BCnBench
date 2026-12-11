@@ -115,5 +115,58 @@ int main() {
     assert(Near(dSnorm.max_v[0], 0.0f));
     std::printf("PASS: ComputeDelta & SNORM remap\n");
 
+    // 8. ComputeSplitDelta for odd-size interior vs edge ring separation
+    {
+        auto makeZeroRef = [](int w, int h) {
+            bcn::RefImage r;
+            r.w = w;
+            r.h = h;
+            r.snorm = false;
+            r.rgba.assign((size_t)w * (size_t)h * 4u, 0.5f);
+            return r;
+        };
+
+        // 7x3: outer 1px ring = 16 px, interior = 5 px (x=1..5, y=1)
+        bcn::RefImage ref7x3 = makeZeroRef(7, 3);
+        std::vector<float> gpu7x3 = ref7x3.rgba;
+        gpu7x3[0] += 0.10f;                    // outer corner (0,0) -> edge
+        gpu7x3[(1 * 7 + 3) * 4 + 0] += 0.02f;  // interior (3,1) -> interior
+        bcn::SplitDelta sd7 = bcn::ComputeSplitDelta(gpu7x3.data(), 7, 3, 7 * 4, ref7x3,
+                                                     bcn::ChannelsRGB(), bcn::SNORM_NONE);
+        assert(sd7.interior_pixels == 5 && sd7.edge_pixels == 16);
+        assert(Near(sd7.interior.max_v[0], 0.02f));
+        assert(Near(sd7.edge.max_v[0], 0.10f));
+        assert(Near(sd7.full.max_v[0], 0.10f));
+
+        // 15x17: w>=5 && h>=5 -> outer 1px ring + partial-block border (x>=12 or y>=16)
+        // Interior = x=1..11 (11) * y=1..15 (15) = 165 px, edge = 255 - 165 = 90 px
+        bcn::RefImage ref15x17 = makeZeroRef(15, 17);
+        std::vector<float> gpu15x17 = ref15x17.rgba;
+        gpu15x17[(10 * 15 + 13) * 4 + 0] += 0.08f; // partial block column x=13 -> edge
+        gpu15x17[(5 * 15 + 5) * 4 + 0] += 0.01f;   // interior (5,5)
+        bcn::SplitDelta sd15 = bcn::ComputeSplitDelta(gpu15x17.data(), 15, 17, 15 * 4, ref15x17,
+                                                      bcn::ChannelsRGB(), bcn::SNORM_NONE);
+        assert(sd15.interior_pixels == 165 && sd15.edge_pixels == 90);
+        assert(Near(sd15.interior.max_v[0], 0.01f));
+        assert(Near(sd15.edge.max_v[0], 0.08f));
+
+        // 130x66: interior x=1..127 (127) * y=1..63 (63) = 8001 px, edge = 8580 - 8001 = 579 px
+        bcn::RefImage ref130 = makeZeroRef(130, 66);
+        std::vector<float> gpu130 = ref130.rgba;
+        gpu130[(64 * 130 + 64) * 4 + 0] += 0.09f; // partial block row y=64 -> edge
+        bcn::SplitDelta sd130 = bcn::ComputeSplitDelta(gpu130.data(), 130, 66, 130 * 4, ref130,
+                                                       bcn::ChannelsRGB(), bcn::SNORM_NONE);
+        assert(sd130.interior_pixels == 8001 && sd130.edge_pixels == 579);
+        assert(Near(sd130.interior.max_v[0], 0.0f));
+        assert(Near(sd130.edge.max_v[0], 0.09f));
+
+        // 2x2: edge-only (interior_pixels == 0)
+        bcn::RefImage ref2 = makeZeroRef(2, 2);
+        bcn::SplitDelta sd2 = bcn::ComputeSplitDelta(ref2.rgba.data(), 2, 2, 2 * 4, ref2,
+                                                     bcn::ChannelsRGB(), bcn::SNORM_NONE);
+        assert(sd2.interior_pixels == 0 && sd2.edge_pixels == 4);
+        std::printf("PASS: ComputeSplitDelta\n");
+    }
+
     return 0;
 }

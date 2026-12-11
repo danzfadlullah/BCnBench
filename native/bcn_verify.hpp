@@ -47,8 +47,19 @@ struct Delta {
     int pixels = 0;
 };
 
+struct SplitDelta {
+    Delta full{};
+    Delta interior{};
+    Delta edge{};
+    int interior_pixels = 0;
+    int edge_pixels = 0;
+};
+
 Delta ComputeDelta(const float* gpu, int w, int h, int row_floats,
                    const RefImage& ref, unsigned channels, SnormMode mode);
+
+SplitDelta ComputeSplitDelta(const float* gpu, int w, int h, int row_floats,
+                             const RefImage& ref, unsigned channels, SnormMode mode);
 
 inline unsigned ChannelsR()    { return 1u; }
 inline unsigned ChannelsRG()   { return 1u | 2u; }
