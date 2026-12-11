@@ -465,6 +465,10 @@ struct LinuxAppState {
     bcn::VerifySummary verifySummary{};
     int verifyExitCode = 0;
     std::string verifyStatus = "Ready";
+    bcn::GraphicsApi benchApi = bcn::API_GL;
+    Window vkWin = 0;
+    bcn::VkBenchContext vkBench;
+    UiRect btnBenchVk{};
 };
 
 static LinuxAppState gApp;
@@ -588,6 +592,7 @@ static void DrawButton(const UiRect& r, const std::string& label, int style /*0=
 
 static bool BenchHasMode(bcn::TexMode m) {
     if (m < 0 || m >= bcn::MODE_INTERACTIVE_COUNT) return false;
+    if (gApp.benchApi == bcn::API_VK) return gApp.vkBench.HasMode(m);
     if (gApp.selectedScene == bcn::SCENE_CUBE) return gApp.glTexIds[m] != 0;
     if (m == bcn::MODE_BC5) return gApp.ctNorm[0][bcn::MODE_BC5] != 0 && gApp.ctDiff[0][bcn::MODE_RAW] != 0;
     return gApp.ctDiff[0][m] != 0;
@@ -595,12 +600,14 @@ static bool BenchHasMode(bcn::TexMode m) {
 
 static size_t ModeDiffVramBytes(bcn::TexMode m) {
     if (m < 0 || m >= bcn::MODE_INTERACTIVE_COUNT) return 0;
+    if (gApp.benchApi == bcn::API_VK) return gApp.vkBench.ModeDiffVramBytes(m);
     if (gApp.selectedScene == bcn::SCENE_CUBE) return (m == bcn::MODE_BC5) ? 0 : gApp.vramBytes[m];
     return gApp.ctDiffVram[m];
 }
 
 static size_t ModeNormVramBytes(bcn::TexMode m) {
     if (m < 0 || m >= bcn::MODE_INTERACTIVE_COUNT) return 0;
+    if (gApp.benchApi == bcn::API_VK) return gApp.vkBench.ModeNormVramBytes(m);
     if (gApp.selectedScene == bcn::SCENE_CUBE) return (m == bcn::MODE_BC5) ? gApp.vramBytes[m] : 0;
     return gApp.ctNormVram[m];
 }
@@ -610,6 +617,7 @@ static size_t ModeTotalVramBytes(bcn::TexMode m) {
 }
 
 static std::string ActiveShaderModelStr() {
+    if (gApp.benchApi == bcn::API_VK) return gApp.vkBench.ActiveShaderModel();
     if (gApp.selectedScene == bcn::SCENE_COURTYARD && gApp.ctMainProg != 0) {
         return std::string("GLSL ") + gApp.glslVersion + " (OpenGL " + gApp.glVersion + ")";
     }
@@ -1049,7 +1057,8 @@ static void DrawLinuxVkPanel(int tblX, int tblY, int tblW, int cw, int ch) {
         DrawLabel(tblX + 16, ly, ln, 0xCBD5E1);
         ly += 18;
     }
-    DrawLabel(tblX, boxY + boxH + 24, "3D Benchmark: Vulkan scene arrives in a later milestone.", 0x94A3B8);
+    gApp.btnBenchVk = { tblX, boxY + boxH + 16, 190, 28 };
+    DrawButton(gApp.btnBenchVk, "Run 3D Benchmark", 0);
     DrawLabel(tblX, boxY + boxH + 44, gApp.verifyStatus.substr(0, 110), 0x38BDF8);
 }
 
@@ -1749,7 +1758,97 @@ static bool RenderGLFrame(float dt) {
     return isSeam;
 }
 
+static void BeginBenchmarkRunState() {
+    gApp.viewState = STATE_BENCHMARK;
+    gApp.benchDone = false;
+    gApp.benchRunning = true;
+    gApp.sceneChecksum.clear();
+    gApp.angle = 0.0f;
+    gApp.sceneTimeSec = 0.0f;
+    gApp.lastLoopElapsed = 0.0f;
+    for (int i = 0; i < bcn::MODE_INTERACTIVE_COUNT; i++) {
+        gApp.benchFps[i] = 0.0;
+        gApp.benchResults[i] = bcn::FormatTelemetrySummary{};
+    }
+    gApp.benchStep = 0;
+    gApp.activeMode = bcn::MODE_RAW;
+    gApp.benchStepStart = NowMs();
+    gApp.telemetry.ResetPass(gApp.benchStepStart);
+    gApp.currentFps = 0.0;
+    gApp.lastFrameMs = 0.0;
+}
+
+static bool RenderVkFrame(float dt) {
+    bool isSeam = false;
+    if (gApp.selectedScene == bcn::SCENE_CUBE) {
+        gApp.angle += dt * 45.0f;
+        if (gApp.angle >= 360.0f) gApp.angle -= 360.0f;
+        gApp.vkBench.RenderFrame(dt, gApp.angle, gApp.sceneTimeSec, gApp.activeMode);
+    } else {
+        gApp.sceneTimeSec += dt;
+        float wrapped = std::fmod(gApp.sceneTimeSec, bcn::kCourtyardLoopSeconds);
+        isSeam = (wrapped < gApp.lastLoopElapsed);
+        gApp.lastLoopElapsed = wrapped;
+        gApp.vkBench.RenderFrame(dt, gApp.angle, wrapped, gApp.activeMode);
+    }
+    return isSeam;
+}
+
+static std::string CaptureVkCameraChecksum(bcn::TexMode mode, bool dumpPng) {
+    std::string tok;
+    const char* pngPath = nullptr;
+    std::string pngStr;
+    if (dumpPng) {
+        mkdir("BCnBench_Dumps", 0755);
+        pngStr = std::string("BCnBench_Dumps/vulkan_linux_x64_") +
+                 bcn::SceneTag(gApp.selectedScene) + "_t10s.png";
+        pngPath = pngStr.c_str();
+    }
+    if (!gApp.vkBench.CaptureCameraChecksum(bcn::kVerifyCameraTimeSec, mode, &tok, pngPath))
+        return "";
+    std::string out = std::string(bcn::SceneTag(gApp.selectedScene)) + "@10s_" +
+                      bcn::kModeNames[mode] + ":" + tok;
+    if (dumpPng) out += " [PNG saved]";
+    return out;
+}
+
+static void StartVkBenchmarkFromLauncher() {
+    gApp.benchApi = bcn::API_VK;
+    gApp.statusMsg = "Encoding BCn textures for Vulkan 3D benchmark...";
+    DrawLauncherUI();
+    if (!gApp.vkWin) {
+        gApp.vkWin = XCreateSimpleWindow(gApp.dpy, gApp.mainWin, 0, kToolbarH,
+                                         (unsigned)gApp.winW, (unsigned)std::max(100, gApp.winH - kToolbarH),
+                                         0, 0, 0);
+        if (!gApp.vkWin) {
+            gApp.statusMsg = "Failed to create Vulkan bench window";
+            DrawLauncherUI();
+            return;
+        }
+    }
+    XMapWindow(gApp.dpy, gApp.vkWin);
+    XMoveResizeWindow(gApp.dpy, gApp.vkWin, 0, kToolbarH, (unsigned)gApp.winW,
+                      (unsigned)std::max(100, gApp.winH - kToolbarH));
+    XFlush(gApp.dpy);
+    EnsureLinuxProbed(bcn::API_VK);
+    std::string err;
+    int bw = std::max(1, gApp.winW), bh = std::max(100, gApp.winH - kToolbarH);
+    if (!gApp.vkBench.InitX11(gApp.dpy, (unsigned long)gApp.vkWin, bw, bh, gApp.selectedScene,
+                              gApp.selectedPreset, bcn::kResolutions[gApp.selectedResIdx],
+                              gApp.presentInterval, gApp.texSeed, gApp.capsVk, &err, nullptr)) {
+        XUnmapWindow(gApp.dpy, gApp.vkWin);
+        gApp.viewState = STATE_LAUNCHER;
+        gApp.statusMsg = err.empty() ? "Failed to initialize Vulkan benchmark scene" : err;
+        DrawLauncherUI();
+        return;
+    }
+    BeginBenchmarkRunState();
+    DrawBenchmarkHud();
+}
+
 static void StartBenchmarkFromLauncher() {
+    if (gApp.benchApi == bcn::API_VK) { StartVkBenchmarkFromLauncher(); return; }
+    gApp.benchApi = bcn::API_GL;
     gApp.statusMsg = "Encoding BCn textures for 3D benchmark...";
     DrawLauncherUI();
 
@@ -1766,31 +1865,23 @@ static void StartBenchmarkFromLauncher() {
         return;
     }
 
-    gApp.viewState = STATE_BENCHMARK;
-    gApp.benchDone = false;
-    gApp.benchRunning = true;
-    gApp.sceneChecksum.clear();
-    gApp.angle = 0.0f;
-    gApp.sceneTimeSec = 0.0f;
-    gApp.lastLoopElapsed = 0.0f;
-    for (int i = 0; i < bcn::MODE_INTERACTIVE_COUNT; i++) {
-        gApp.benchFps[i] = 0.0;
-        gApp.benchResults[i] = bcn::FormatTelemetrySummary{};
-    }
-
-    gApp.benchStep = 0;
-    gApp.activeMode = bcn::MODE_RAW;
-    gApp.benchStepStart = NowMs();
-    gApp.telemetry.ResetPass(gApp.benchStepStart);
-    gApp.currentFps = 0.0;
-    gApp.lastFrameMs = 0.0;
+    BeginBenchmarkRunState();
     DrawBenchmarkHud();
 }
 
 static void ReturnToLauncher() {
     gApp.benchRunning = false;
-    XUnmapWindow(gApp.dpy, gApp.glWin);
-    ReleaseBenchmarkResources();
+    if (gApp.benchApi == bcn::API_VK) {
+        gApp.vkBench.Shutdown();
+        if (gApp.vkWin) {
+            XUnmapWindow(gApp.dpy, gApp.vkWin);
+            XDestroyWindow(gApp.dpy, gApp.vkWin);
+            gApp.vkWin = 0;
+        }
+    } else {
+        XUnmapWindow(gApp.dpy, gApp.glWin);
+        ReleaseBenchmarkResources();
+    }
     gApp.viewState = STATE_LAUNCHER;
     if (gApp.benchDone) {
         int sz = bcn::kResolutions[gApp.selectedResIdx];
@@ -1801,7 +1892,9 @@ static void ReturnToLauncher() {
             gApp.benchFps[0], gApp.benchFps[1], gApp.benchFps[2], gApp.benchFps[3], gApp.benchFps[4]);
         gApp.statusMsg = sbuf;
     } else {
-        gApp.statusMsg = "Ready — OpenGL 3D benchmark stays idle until started.";
+        gApp.statusMsg = (gApp.benchApi == bcn::API_VK)
+            ? "Ready — Vulkan 3D benchmark stays idle until started."
+            : "Ready — OpenGL 3D benchmark stays idle until started.";
     }
     DrawLauncherUI();
 }
@@ -1946,7 +2039,10 @@ int main(int argc, char** argv) {
             } else if (ev.type == KeyPress) {
                 KeySym ks = XLookupKeysym(&ev.xkey, 0);
                 if (ks == XK_Escape) running = false;
-                else if (ks == XK_Return || ks == XK_b || ks == XK_B) StartBenchmarkFromLauncher();
+                else if (ks == XK_Return || ks == XK_b || ks == XK_B) {
+                    if (gApp.linuxView == 2) StartVkBenchmarkFromLauncher();
+                    else StartBenchmarkFromLauncher();
+                }
                 else if (ks == XK_s || ks == XK_S) { SaveReport(); DrawLauncherUI(); }
             } else if (ev.type == ButtonPress && ev.xbutton.button == Button1) {
                 int mx = ev.xbutton.x, my = ev.xbutton.y;
@@ -1963,6 +2059,7 @@ int main(int argc, char** argv) {
                 if (gApp.linuxView == 0 && gApp.btnOverviewCopy.contains(mx, my)) { CopyLinuxOverviewToFile(); DrawLauncherUI(); }
                 else if (gApp.linuxView == 1 && gApp.btnVerifyGl.contains(mx, my)) { StartLinuxVerify(bcn::API_GL); }
                 else if (gApp.linuxView == 2 && gApp.btnVerifyVk.contains(mx, my)) { StartLinuxVerify(bcn::API_VK); }
+                else if (gApp.linuxView == 2 && gApp.btnBenchVk.contains(mx, my)) { StartVkBenchmarkFromLauncher(); }
                 else if (gApp.btnToggleTech.contains(mx, my)) {
                     gApp.showTechDetails = !gApp.showTechDetails;
                     DrawLauncherUI();
@@ -1977,7 +2074,10 @@ int main(int argc, char** argv) {
                 if (gApp.btnVsync[0].contains(mx, my)) { gApp.presentInterval = 0; DrawLauncherUI(); }
                 else if (gApp.btnVsync[1].contains(mx, my)) { gApp.presentInterval = 1; DrawLauncherUI(); }
                 else if (gApp.showAdvanced && gApp.btnDumpPng.contains(mx, my)) { gApp.dumpPng = !gApp.dumpPng; DrawLauncherUI(); }
-                else if (gApp.btnLaunchRun.contains(mx, my)) StartBenchmarkFromLauncher();
+                else if (gApp.btnLaunchRun.contains(mx, my)) {
+                    if (gApp.linuxView == 2) StartVkBenchmarkFromLauncher();
+                    else StartBenchmarkFromLauncher();
+                }
                 else if (gApp.btnLaunchSave.contains(mx, my)) { SaveReport(); DrawLauncherUI(); }
             }
             lastTime = NowMs();
@@ -1992,7 +2092,12 @@ int main(int argc, char** argv) {
             } else if (ev.type == ConfigureNotify) {
                 gApp.winW = ev.xconfigure.width;
                 gApp.winH = ev.xconfigure.height;
-                XMoveResizeWindow(gApp.dpy, gApp.glWin, 0, kToolbarH, (unsigned)gApp.winW, (unsigned)std::max(100, gApp.winH - kToolbarH));
+                if (gApp.benchApi == bcn::API_VK) {
+                    if (gApp.vkWin) XMoveResizeWindow(gApp.dpy, gApp.vkWin, 0, kToolbarH, (unsigned)gApp.winW, (unsigned)std::max(100, gApp.winH - kToolbarH));
+                    gApp.vkBench.Resize(gApp.winW, std::max(100, gApp.winH - kToolbarH));
+                } else {
+                    XMoveResizeWindow(gApp.dpy, gApp.glWin, 0, kToolbarH, (unsigned)gApp.winW, (unsigned)std::max(100, gApp.winH - kToolbarH));
+                }
                 DrawBenchmarkHud();
             } else if (ev.type == Expose) {
                 DrawBenchmarkHud();
@@ -2033,7 +2138,7 @@ int main(int argc, char** argv) {
         gApp.currentFps = 1000.0 / frameMs;
         lastTime = now;
 
-        bool isSeam = RenderGLFrame(dt);
+        bool isSeam = (gApp.benchApi == bcn::API_VK) ? RenderVkFrame(dt) : RenderGLFrame(dt);
 
         if (gApp.benchRunning) {
             bool hudRefresh = gApp.telemetry.RecordFrame(now, frameMs, isSeam);
@@ -2056,7 +2161,9 @@ int main(int argc, char** argv) {
                 if (gApp.benchStep >= bcn::MODE_INTERACTIVE_COUNT) {
                     gApp.benchRunning = false;
                     gApp.benchDone = true;
-                    gApp.sceneChecksum = CaptureLinuxCameraChecksum(bcn::MODE_RAW, gApp.dumpPng);
+                    gApp.sceneChecksum = (gApp.benchApi == bcn::API_VK)
+                        ? CaptureVkCameraChecksum(bcn::MODE_RAW, gApp.dumpPng)
+                        : CaptureLinuxCameraChecksum(bcn::MODE_RAW, gApp.dumpPng);
                     gApp.activeMode = BenchHasMode(bcn::MODE_BC7) ? bcn::MODE_BC7 : bcn::MODE_RAW;
                     DrawBenchmarkHud();
                 } else {
@@ -2072,6 +2179,7 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (gApp.benchApi == bcn::API_VK) gApp.vkBench.Shutdown();
     ReleaseBenchmarkResources();
     if (gApp.glCtx) glXDestroyContext(gApp.dpy, gApp.glCtx);
     if (gApp.gc) XFreeGC(gApp.dpy, gApp.gc);
