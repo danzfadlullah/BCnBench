@@ -3800,6 +3800,17 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
         SendMessageW(gApp.chkDumpPng, BM_SETCHECK, initChecked ? BST_CHECKED : BST_UNCHECKED, 0);
     }
     SwitchToOverview();
+    // Controls are created at 0x0 and only positioned by LayoutLauncherControls
+    // (normally from WM_SIZE). The fullscreen SetWindowPos below re-uses the
+    // creation rect, so no second WM_SIZE is guaranteed (observed under Wine:
+    // every child control stayed 0x0/invisible). Lay out explicitly once now
+    // that the controls exist; later WM_SIZE messages re-layout as before.
+    {
+        RECT clientRc{};
+        GetClientRect(gApp.hwnd, &clientRc);
+        LayoutLauncherControls(std::max(1, (int)(clientRc.right - clientRc.left)),
+                               std::max(1, (int)(clientRc.bottom - clientRc.top)));
+    }
     SetWindowPos(gApp.hwnd, HWND_TOP, fsX, fsY, fsW, fsH, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
 
     MSG msg{};
