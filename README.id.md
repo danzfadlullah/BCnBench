@@ -122,4 +122,4 @@ cl /O2 /EHsc /std=c++17 native\*.cpp /Fe:BCnBench.exe user32.lib gdi32.lib d3d11
 
 ## Dibangun dengan bantuan AI
 
-BCnBench dibangun dengan bantuan AI yang besar: agen coding AI (keluarga Muse, berjalan di OpenCode) menulis sebagian besar kode C++, perkakas verifikasi dan diagnostik, serta dokumentasi ini, di bawah arahan pemilik proyek. Pemilik proyek menentukan ruang lingkup, meninjau perubahan, dan memvalidasi setiap milestone di perangkat keras Mali-G615 MC2 asli di bawah Bannerlator/Wine sebelum rilis. Kode hasil AI tetap bisa mengandung kesalahan — laporkan apa pun yang berperilaku salah.
+BCnBench dibangun dengan bantuan AI yang besar (agen coding AI keluarga Muse via OpenCode, di bawah arahan pemilik proyek dan divalidasi di perangkat keras). Kode hasil AI tetap bisa mengandung kesalahan — laporkan masalah apa pun yang Anda temukan.

@@ -128,4 +128,4 @@ licenses; see [NOTICE.md](NOTICE.md).
 
 ## Built with AI assistance
 
-BCnBench was built with substantial AI assistance: an AI coding agent (Muse family, running in OpenCode) authored a large part of the C++ code, the verification and diagnostic tooling, and this documentation, under the project owner's direction. The owner defined the scope, reviewed the changes, and validated every milestone on real Mali-G615 MC2 hardware under Bannerlator/Wine before release. AI-generated code can still contain mistakes — please report anything that misbehaves.
+BCnBench was built with substantial AI assistance (an AI coding agent, Muse family via OpenCode, under the project owner's direction and validated on hardware). AI-generated code can still contain mistakes — please report any problems.

@@ -122,4 +122,4 @@ cl /O2 /EHsc /std=c++17 native\*.cpp /Fe:BCnBench.exe user32.lib gdi32.lib d3d11
 
 ## 由 AI 协助构建
 
-BCnBench 的构建得到了大量 AI 协助：一个 AI 编程代理（Muse 系列，运行于 OpenCode 中）在项目所有者的指导下编写了大部分 C++ 代码、验证与诊断工具以及本文件。所有者负责确定范围、审查变更，并在发布前于 Bannerlator/Wine 下的真实 Mali-G615 MC2 硬件上验证每一个里程碑。AI 生成的代码仍可能包含错误 — 如发现异常行为，请照常反馈。
+BCnBench 的构建得到了大量 AI 协助（AI 编程代理 Muse 系列，经 OpenCode，由项目所有者指导并在硬件上验证）。AI 生成的代码仍可能包含错误 — 请反馈任何问题。
