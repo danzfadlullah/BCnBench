@@ -1403,6 +1403,164 @@ float4 PSMainAlt(VOut i) : SV_TARGET { return float4(uColor.bgra * 0.5f + 0.25f)
     }
 
     // -----------------------------------------------------------------
+    // D11-DIAG: plain RGBA8 texture-array sampling isolation case.
+    // Full-array SRV, array index streamed from the pixel position
+    // (left half layer 0, right half layer 1), point sampler. No BC
+    // format or transcode involved anywhere: PASS means arrayed
+    // sampling itself works on this stack and the BC3_array2
+    // failure is transcode-specific; black either way means
+    // arrayed sampling is broken generally.
+    // -----------------------------------------------------------------
+    if (SimPhaseEnabled(opt, 8)) {
+        double t0 = NowMs11();
+        ResultRow r = makeRow("sim_d11_diag_rgba8_array2", "RGBA8_ARRAY2", "Texture2DArray_FullSRV", 64, 64, "dxvk", 0.02f);
+        static const char* kArrHlsl = R"(
+Texture2DArray<float4> texArr : register(t0);
+SamplerState sam : register(s0);
+struct VOut { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+VOut VSMain(uint vid : SV_VertexID) {
+    VOut o;
+    float2 uv = float2((vid << 1) & 2, vid & 2);
+    o.pos = float4(uv * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f), 0.5f, 1.0f);
+    o.uv = uv;
+    return o;
+}
+float4 PSMain(VOut i) : SV_TARGET {
+    float idx = (i.uv.x < 0.5f) ? 0.0f : 1.0f;
+    return texArr.Sample(sam, float3(i.uv, idx));
+}
+)";
+        ID3D11VertexShader* vsArr = nullptr;
+        ID3D11PixelShader* psArr = nullptr;
+        ID3D11Texture2D* arrTex = nullptr;
+        ID3D11ShaderResourceView* srv = nullptr;
+        ID3D11SamplerState* samp = nullptr;
+        ID3D11RenderTargetView* rtv = nullptr;
+        ID3D11Texture2D* rtTex = nullptr;
+        std::string compErr;
+        ID3DBlob* blobTmp = nullptr;
+        if (comp) {
+            if (CompileShader11(comp, kArrHlsl, "VSMain", "vs_4_0", &blobTmp, &compErr) && blobTmp) {
+                dev->CreateVertexShader(blobTmp->GetBufferPointer(), blobTmp->GetBufferSize(), nullptr, &vsArr);
+                blobTmp->Release(); blobTmp = nullptr;
+            }
+            if (CompileShader11(comp, kArrHlsl, "PSMain", "ps_4_0", &blobTmp, &compErr) && blobTmp) {
+                dev->CreatePixelShader(blobTmp->GetBufferPointer(), blobTmp->GetBufferSize(), nullptr, &psArr);
+                blobTmp->Release(); blobTmp = nullptr;
+            }
+        }
+        auto expectPx = [](int layer, int x, int y, uint8_t out[3]) {
+            if (layer == 0) {
+                out[0] = (uint8_t)(x * 4); out[1] = 64; out[2] = 32;
+            } else {
+                out[0] = 32; out[1] = (uint8_t)(y * 4); out[2] = 200;
+            }
+        };
+        if (!comp) {
+            r.skipped = true; r.reason = "d3dcompiler_unavailable";
+            recordRow(r, true);
+        } else if (!vsArr || !psArr) {
+            r.reason = "shader_compile_failed"; r.max_delta = 1.0f;
+            recordRow(r, false);
+        } else {
+            D3D11_TEXTURE2D_DESC atd{};
+            atd.Width = 64; atd.Height = 64; atd.MipLevels = 1; atd.ArraySize = 2;
+            atd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            atd.SampleDesc.Count = 1;
+            atd.Usage = D3D11_USAGE_DEFAULT;
+            atd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            std::vector<uint8_t> layerData[2];
+            for (int layer = 0; layer < 2; layer++) {
+                layerData[layer].resize(64 * 64 * 4);
+                for (int y = 0; y < 64; y++) {
+                    for (int x = 0; x < 64; x++) {
+                        uint8_t e[3];
+                        expectPx(layer, x, y, e);
+                        uint8_t* dst = &layerData[layer][((size_t)y * 64 + x) * 4];
+                        dst[0] = e[0]; dst[1] = e[1]; dst[2] = e[2]; dst[3] = 255;
+                    }
+                }
+            }
+            HRESULT hrTex = dev->CreateTexture2D(&atd, nullptr, &arrTex);
+            D3D11_SHADER_RESOURCE_VIEW_DESC srvd{};
+            srvd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+            srvd.Texture2DArray.MostDetailedMip = 0;
+            srvd.Texture2DArray.MipLevels = 1;
+            srvd.Texture2DArray.FirstArraySlice = 0;
+            srvd.Texture2DArray.ArraySize = 2;
+            HRESULT hrSrv = arrTex ? dev->CreateShaderResourceView(arrTex, &srvd, &srv) : E_FAIL;
+            D3D11_SAMPLER_DESC sd{};
+            sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+            sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+            sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
+            sd.MinLOD = 0; sd.MaxLOD = 0;
+            HRESULT hrSamp = dev->CreateSamplerState(&sd, &samp);
+            rtTex = CreateRtRgba8(dev, 64, 64, &rtv);
+            if (FAILED(hrTex) || !arrTex || FAILED(hrSrv) || !srv || FAILED(hrSamp) || !samp || !rtTex || !rtv) {
+                r.reason = "array_resource_failed"; r.max_delta = 1.0f;
+                recordRow(r, false);
+            } else {
+                ctx->UpdateSubresource(arrTex, 0, nullptr, layerData[0].data(), 64 * 4, 0);
+                ctx->UpdateSubresource(arrTex, 1, nullptr, layerData[1].data(), 64 * 4, 0);
+                totalUploads++;
+                D3D11_VIEWPORT vp{ 0, 0, 64, 64, 0, 1 };
+                float clr[4] = { 0, 0, 0, 1 };
+                ctx->ClearRenderTargetView(rtv, clr);
+                ctx->OMSetRenderTargets(1, &rtv, nullptr);
+                ctx->RSSetViewports(1, &vp);
+                ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                ctx->IASetInputLayout(nullptr);
+                ctx->VSSetShader(vsArr, nullptr, 0);
+                ctx->PSSetShader(psArr, nullptr, 0);
+                ctx->PSSetShaderResources(0, 1, &srv);
+                ctx->PSSetSamplers(0, 1, &samp);
+                ctx->Draw(3, 0);
+                std::vector<uint8_t> rgba;
+                if (ReadbackRgba8Tex(dev, ctx, rtTex, 64, 64, &rgba) && rgba.size() >= 64 * 64 * 4) {
+                    float maxd = 0.0f;
+                    float lo = 1.0f, hi = 0.0f;
+                    double sumL[3] = { 0, 0, 0 }, sumR[3] = { 0, 0, 0 };
+                    for (int y = 0; y < 64; y++) {
+                        for (int x = 0; x < 64; x++) {
+                            const uint8_t* px = &rgba[((size_t)y * 64 + x) * 4];
+                            uint8_t e[3];
+                            expectPx(x < 32 ? 0 : 1, x, y, e);
+                            for (int c = 0; c < 3; c++) {
+                                float d = std::fabs(px[c] / 255.0f - e[c] / 255.0f);
+                                if (d > maxd) maxd = d;
+                                float v = px[c] / 255.0f;
+                                if (v < lo) lo = v;
+                                if (v > hi) hi = v;
+                            }
+                            double* acc = (x < 32) ? sumL : sumR;
+                            acc[0] += px[0]; acc[1] += px[1]; acc[2] += px[2];
+                        }
+                    }
+                    r.max_delta = maxd;
+                    r.raw_min = lo; r.raw_max = hi;
+                    char nb[192];
+                    std::snprintf(nb, sizeof(nb), "layer0_avg=%.3f,%.3f,%.3f,layer1_avg=%.3f,%.3f,%.3f",
+                                  sumL[0] / (32 * 64 * 255.0), sumL[1] / (32 * 64 * 255.0), sumL[2] / (32 * 64 * 255.0),
+                                  sumR[0] / (32 * 64 * 255.0), sumR[1] / (32 * 64 * 255.0), sumR[2] / (32 * 64 * 255.0));
+                    r.note = nb;
+                } else {
+                    r.reason = "readback_failed"; r.max_delta = 1.0f;
+                }
+                r.ms = (int)(NowMs11() - t0);
+                recordRow(r, false);
+            }
+        }
+        if (samp) samp->Release();
+        if (srv) srv->Release();
+        if (arrTex) arrTex->Release();
+        if (rtv) rtv->Release();
+        if (rtTex) rtTex->Release();
+        if (vsArr) vsArr->Release();
+        if (psArr) psArr->Release();
+    }
+
+    // -----------------------------------------------------------------
     // D11-8: PanProbe-Adapted D3D11 Suite (7 cases, excluded in --quick)
     // -----------------------------------------------------------------
     if (IsPanProbePhaseEnabled(opt, API_DX11)) {
