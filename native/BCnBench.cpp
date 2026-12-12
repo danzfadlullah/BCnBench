@@ -1050,7 +1050,8 @@ enum ControlIds {
     ID_TAB_GL            = 220,
     ID_TAB_VK            = 221,
     ID_OVERVIEW_COPY     = 222,
-    ID_EXIT_APP          = 223
+    ID_EXIT_APP          = 223,
+    ID_CHK_DX12_PIPELIB  = 224
 };
 
 static constexpr int kTopBarH = 46;
@@ -1093,6 +1094,7 @@ struct AppState {
     HWND chkForceBc = nullptr;
     HWND chkDumpPng = nullptr;
     HWND chkDx12Heavy = nullptr;
+    HWND chkDx12Pipelib = nullptr;
     HWND btnLaunchCopyCaps = nullptr;
     HWND btnLaunchSave = nullptr;
     HWND btnLaunchRunAll = nullptr;
@@ -1234,6 +1236,7 @@ static void SyncLanguageUI() {
     if (gApp.chkForceBc)   SetWindowTextW(gApp.chkForceBc,   bcn::TrW(bcn::STR_CHK_FORCE_BC, l).c_str());
     if (gApp.chkDumpPng)   SetWindowTextW(gApp.chkDumpPng,   bcn::TrW(bcn::STR_CHK_DUMP_PNG, l).c_str());
     if (gApp.chkDx12Heavy) SetWindowTextW(gApp.chkDx12Heavy, bcn::TrW(bcn::STR_CHK_DX12_HEAVY, l).c_str());
+    if (gApp.chkDx12Pipelib) SetWindowTextW(gApp.chkDx12Pipelib, bcn::TrW(bcn::STR_CHK_DX12_PIPELIB, l).c_str());
 
     if (gApp.btnLaunchCopyCaps) SetWindowTextW(gApp.btnLaunchCopyCaps, bcn::TrW(bcn::STR_BTN_COPY_CAPS, l).c_str());
     if (gApp.btnLaunchSave)     SetWindowTextW(gApp.btnLaunchSave,     bcn::TrW(bcn::STR_BTN_SAVE_REPORT, l).c_str());
@@ -1263,6 +1266,7 @@ static void SyncLauncherButtons() {
     if (gApp.chkForceBc)        EnableWindow(gApp.chkForceBc, gApp.verifyRunning ? FALSE : TRUE);
     if (gApp.chkDumpPng)        EnableWindow(gApp.chkDumpPng, gApp.verifyRunning ? FALSE : TRUE);
     if (gApp.chkDx12Heavy)      EnableWindow(gApp.chkDx12Heavy, gApp.verifyRunning ? FALSE : TRUE);
+    if (gApp.chkDx12Pipelib)    EnableWindow(gApp.chkDx12Pipelib, gApp.verifyRunning ? FALSE : TRUE);
 }
 
 static bool BenchHasMode(bcn::TexMode m) {
@@ -1520,6 +1524,7 @@ static void SwitchToOverview() {
     StartGlProbeAsync();
     SetApiCardsVisible(false);
     if (gApp.chkDx12Heavy) ShowWindow(gApp.chkDx12Heavy, SW_HIDE);
+    if (gApp.chkDx12Pipelib) ShowWindow(gApp.chkDx12Pipelib, SW_HIDE);
     if (gApp.btnOverviewCopy) ShowWindow(gApp.btnOverviewCopy, SW_SHOW);
     gApp.statusText = bcn::Tr(bcn::STR_OVERVIEW_STATUS_READY);
     if (gApp.hwnd) InvalidateRect(gApp.hwnd, nullptr, FALSE);
@@ -1530,6 +1535,7 @@ static void SwitchToSummary() {
     gApp.viewOverview = false;
     SetApiCardsVisible(false);
     if (gApp.chkDx12Heavy) ShowWindow(gApp.chkDx12Heavy, SW_HIDE);
+    if (gApp.chkDx12Pipelib) ShowWindow(gApp.chkDx12Pipelib, SW_HIDE);
     if (gApp.btnOverviewCopy) ShowWindow(gApp.btnOverviewCopy, SW_HIDE);
     if (gApp.hwnd) InvalidateRect(gApp.hwnd, nullptr, FALSE);
 }
@@ -1594,6 +1600,9 @@ static void SwitchSelectedApi(bcn::GraphicsApi nextApi) {
 
     if (gApp.chkDx12Heavy) {
         ShowWindow(gApp.chkDx12Heavy, (nextApi == bcn::API_DX12 && gApp.showAdvanced) ? SW_SHOW : SW_HIDE);
+    }
+    if (gApp.chkDx12Pipelib) {
+        ShowWindow(gApp.chkDx12Pipelib, (nextApi == bcn::API_DX12 && gApp.showAdvanced) ? SW_SHOW : SW_HIDE);
     }
 
     const bcn::ApiCapabilities& c = gApp.caps[nextApi];
@@ -1689,6 +1698,7 @@ static bool SpawnVerifySubprocess(const bcn::Options& baseOpt, bcn::GraphicsApi 
     if (baseOpt.quick) cmd += " --quick";
     if (baseOpt.heavy) cmd += " --heavy";
     if (baseOpt.dx12_heavy) cmd += " --dx12-heavy";
+    if (baseOpt.dx12_pipelib) cmd += " --dx12-pipelib";
     if (baseOpt.force_bc) cmd += " --force-bc";
     if (baseOpt.dump_png) cmd += " --dump-png";
     else cmd += " --no-dump-png";
@@ -2037,6 +2047,7 @@ static bcn::Options CollectLauncherVerifyOptions(bcn::GraphicsApi api) {
     opt.force_bc = (gApp.chkForceBc && SendMessageW(gApp.chkForceBc, BM_GETCHECK, 0, 0) == BST_CHECKED);
     opt.dump_png = (gApp.chkDumpPng && SendMessageW(gApp.chkDumpPng, BM_GETCHECK, 0, 0) == BST_CHECKED);
     opt.dx12_heavy = (gApp.chkDx12Heavy && SendMessageW(gApp.chkDx12Heavy, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    opt.dx12_pipelib = (gApp.chkDx12Pipelib && SendMessageW(gApp.chkDx12Pipelib, BM_GETCHECK, 0, 0) == BST_CHECKED);
     if (opt.dx12_heavy) opt.heavy = true;
     return opt;
 }
@@ -3319,6 +3330,10 @@ static void LayoutLauncherControls(int cw, int ch) {
         MoveWindow(gApp.chkDx12Heavy, cardBx + 24, yAdv + 72, ctrlW - 16, 20, TRUE);
         ShowWindow(gApp.chkDx12Heavy, (gApp.showAdvanced && gApp.activeApi == bcn::API_DX12) ? SW_SHOW : SW_HIDE);
     }
+    if (gApp.chkDx12Pipelib) {
+        MoveWindow(gApp.chkDx12Pipelib, cardBx + 24, yAdv + 94, ctrlW - 16, 20, TRUE);
+        ShowWindow(gApp.chkDx12Pipelib, (gApp.showAdvanced && gApp.activeApi == bcn::API_DX12) ? SW_SHOW : SW_HIDE);
+    }
 }
 
 static void CreateUIControls(HWND hWnd, HINSTANCE hInst) {
@@ -3470,12 +3485,16 @@ static void CreateUIControls(HWND hWnd, HINSTANCE hInst) {
         WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, 0, 0, 0, 0, hWnd, (HMENU)(intptr_t)ID_CHK_DX12_HEAVY, hInst, nullptr);
     SendMessageW(gApp.chkDx12Heavy, WM_SETFONT, (WPARAM)gApp.uiFont, TRUE);
 
+    gApp.chkDx12Pipelib = CreateWindowW(L"BUTTON", bcn::TrW(bcn::STR_CHK_DX12_PIPELIB).c_str(),
+        WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, 0, 0, 0, 0, hWnd, (HMENU)(intptr_t)ID_CHK_DX12_PIPELIB, hInst, nullptr);
+    SendMessageW(gApp.chkDx12Pipelib, WM_SETFONT, (WPARAM)gApp.uiFont, TRUE);
+
     gApp.launcherCtrls = {
         gApp.btnTabDx9, gApp.btnTabDx11, gApp.btnTabDx12, gApp.btnTabOverview, gApp.btnTabGl, gApp.btnTabVk, gApp.btnLaunchRunAll, gApp.btnExitApp, gApp.comboLang,
         gApp.btnLaunchVerify, gApp.btnToggleTech, gApp.btnLaunchCopyCaps, gApp.btnLaunchSave,
         gApp.comboScene, gApp.comboRes, gApp.comboVsync,
         gApp.btnLaunchRun, gApp.btnToggleAdv,
-        gApp.comboRt, gApp.chkForceBc, gApp.chkDumpPng, gApp.chkDx12Heavy
+        gApp.comboRt, gApp.chkForceBc, gApp.chkDumpPng, gApp.chkDx12Heavy, gApp.chkDx12Pipelib
     };
 
     // Benchmark Top Toolbar Controls
@@ -3571,6 +3590,16 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
                 RECT rc{}; GetClientRect(hWnd, &rc);
                 LayoutLauncherControls(std::max(1, (int)(rc.right - rc.left)), std::max(1, (int)(rc.bottom - rc.top)));
                 InvalidateRect(hWnd, nullptr, TRUE);
+            } else if (id == ID_CHK_DX12_PIPELIB && code == BN_CLICKED) {
+                if (gApp.chkDx12Pipelib) {
+                    bool nowChecked = SendMessageW(gApp.chkDx12Pipelib, BM_GETCHECK, 0, 0) == BST_CHECKED;
+                    std::wstring body = bcn::TrW(nowChecked ? bcn::STR_PIPELIB_WARN_ENABLE : bcn::STR_PIPELIB_WARN_DISABLE);
+                    std::wstring title = bcn::TrW(bcn::STR_CHK_DX12_PIPELIB);
+                    int r = MessageBoxW(hWnd, body.c_str(), title.c_str(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
+                    if (r != IDYES) {
+                        SendMessageW(gApp.chkDx12Pipelib, BM_SETCHECK, nowChecked ? BST_UNCHECKED : BST_CHECKED, 0);
+                    }
+                }
             } else if (id == ID_COMBO_SCENE && code == CBN_SELCHANGE) {
                 int idx = (int)SendMessageW(gApp.comboScene, CB_GETCURSEL, 0, 0);
                 gApp.selectedScene = (idx == 1) ? bcn::SCENE_COURTYARD : bcn::SCENE_CUBE;

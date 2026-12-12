@@ -9,7 +9,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -5363,10 +5362,14 @@ float4 PSMain(VSOut i) : SV_TARGET { return tex0.Load(int3(0, 0, 0)); }
         {
             ResultRow r = makeSimRow("sim_phase9_pso_cache_burst", "D3D12_PSO_CACHE", "ColdWarm+PipeLib", 64, 64, "vkd3d");
             double t0 = SimNowMs();
-                const bool diag9e = std::getenv("BCNBENCH_PHASE9E_DIAG") != nullptr;
-                const bool noPipelib9e = std::getenv("BCNBENCH_PHASE9E_NO_PIPELIB") != nullptr;
+                // The PipelineLibrary segment is opt-in (Advanced DX12
+                // option, default off): vkd3d-proton's implementation
+                // crashes the process on the Wine + Mali/PanVK stack
+                // (reproduced via DXVM and PanVK alike). The case still
+                // passes without it via the direct-create fallback.
+                const bool noPipelib9e = !opt.dx12_pipelib;
                 auto crumb9e = [&](const char* s_) {
-                    if (diag9e && emitComment) emitComment(std::string("# phase9e ") + s_);
+                    if (emitComment) emitComment(std::string("# phase9e ") + s_);
                 };
                 crumb9e("begin");
             if (!compileFn) {
@@ -5419,7 +5422,7 @@ VSOut VSMain(uint vid : SV_VertexID) {
                 if (SUCCEEDED(dev->QueryInterface(kIidID3D12Device1, (void**)&dev1)) && dev1) {
                     if (!noPipelib9e)
                         dev1->CreatePipelineLibrary(nullptr, 0, kIidID3D12PipelineLibrary, (void**)&pipeLib);
-                    crumb9e(noPipelib9e ? "pipelib_skipped_env" : "pipelib_created");
+                    crumb9e(noPipelib9e ? "pipelib_skipped" : "pipelib_created");
                 }
 
                 if (!vs || !rs || !hRtv || !rt || !rbRt) {

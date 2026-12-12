@@ -90,6 +90,7 @@ struct Options {
     bool dump_png = false;
     int dump_png_explicit = -1; // -1: default, 0: explicit no, 1: explicit yes
     bool dx12_heavy = false;
+    bool dx12_pipelib = false; // Phase 9e PipelineLibrary segment (opt-in)
     bool heavy = false;
     bool api_all = false;
     std::string formats;
@@ -166,6 +167,8 @@ inline Options ParseOptions(int argc, char** argv) {
                    std::strcmp(arg, "--heavy") == 0) {
             opt.dx12_heavy = true;
             opt.heavy = true;
+        } else if (std::strcmp(arg, "--dx12-pipelib") == 0) {
+            opt.dx12_pipelib = true;
         } else if (std::strncmp(arg, "--scene=", 8) == 0) {
             const char* val = arg + 8;
             if (EqualsIgnoreCaseAscii(val, "cube")) {
