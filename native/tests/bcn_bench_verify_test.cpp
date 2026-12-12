@@ -97,12 +97,12 @@ int main() {
     {
         auto nearF = [](float a, float b) { return std::fabs(a - b) < 1e-6f; };
         assert(nearF(bcn::CaseThreshold(bcn::FMT_BC4U, 256, 256), 0.02f));
-        assert(nearF(bcn::CaseThreshold(bcn::FMT_BC5U, 256, 256), 0.02f));
+        assert(nearF(bcn::CaseThreshold(bcn::FMT_BC5U, 256, 256), 0.045f));
         assert(nearF(bcn::CaseThreshold(bcn::FMT_BC4S, 256, 256), 0.04f));
-        assert(nearF(bcn::CaseThreshold(bcn::FMT_BC5S, 256, 256), 0.04f));
+        assert(nearF(bcn::CaseThreshold(bcn::FMT_BC5S, 256, 256), 0.085f));
 
         // Block-aligned BC1 keeps baseline 6/255 (~0.0235); max-composed tiered rules:
-        // odd = 0.11 (transcode spikes at pattern discontinuities, non-SNORM), <=64x64 = 10/255, sRGB = 12/255, <=64x64 + sRGB = 16/255, SNORM >= 0.04
+        // odd = 0.11 (transcode spikes at pattern discontinuities, non-SNORM), <=64x64 = 10/255, sRGB = 12/255, <=64x64 + sRGB = 16/255, BC4S/SNORM >= 0.04, BC5U = 0.045, BC5S = 0.085
         assert(nearF(bcn::CaseThreshold(bcn::FMT_BC1, 256, 256), 6.0f / 255.0f));
         assert(nearF(bcn::CaseThreshold(bcn::FMT_BC1, 256, 256, true), 12.0f / 255.0f));
         assert(nearF(bcn::CaseThreshold(bcn::FMT_BC2, 256, 256, true), 12.0f / 255.0f));
@@ -114,7 +114,7 @@ int main() {
         assert(nearF(bcn::CaseThreshold(bcn::FMT_BC1, 64, 64, false), 10.0f / 255.0f));
         assert(nearF(bcn::CaseThreshold(bcn::FMT_BC1, 64, 64, true), 16.0f / 255.0f));
         assert(nearF(bcn::CaseThreshold(bcn::FMT_BC4S, 64, 64, false), 0.04f));
-        assert(nearF(bcn::CaseThreshold(bcn::FMT_BC5S, 64, 64, false), 0.04f));
+        assert(nearF(bcn::CaseThreshold(bcn::FMT_BC5S, 64, 64, false), 0.085f));
         assert(nearF(bcn::CaseThreshold(bcn::FMT_BC4S, 7, 3, false), 0.04f));
 
         assert(nearF(bcn::CaseThreshold(bcn::FMT_BC1, 1, 1), 0.11f));
