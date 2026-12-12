@@ -42,6 +42,7 @@ Temple Courtyard 场景（Direct3D 11，BC1 纹理）。
 - 阈值针对 ASTC 做了调整：BC4/BC5 UNORM 0.02，BC4/BC5 SNORM 0.04，奇数且未按 4px 对齐的 BC1 边缘尺寸 0.03。
 - Linux 版本仅使用 X11 与 OpenGL/GLX（`libX11`、`libGL`），没有工具包依赖。
 - GitHub Actions 在每次推送时运行 C++ 主机测试套件，并构建 Windows x64/x32 与 Linux x64。
+- DX12 阶段 9e 包含一个可选的流水线库片段（高级选项 **流水线库（阶段 9e）**，默认关闭；命令行使用 `--dx12-pipelib`）。vkd3d-proton 的实现会在 Wine + Mali/PanVK 堆栈上导致进程崩溃，因此仅在明确启用时运行 — 切换此选项时总是先要求确认。禁用时该用例仍可通过直接创建回退路径通过。
 
 ## 输出文件
 
@@ -92,6 +93,7 @@ BCnBench_x64.exe --full --legacy --api=dx9
 
 - DX9 将验证着色器拆分为 `VS`、`PS2D` 与可选的 `PS3D`（`ps_3_0`）路径，使 BC1 到 BC5 的 2D 运行避开 3D 采样限制。BC6H、BC7、SNORM BCn、`Texture2DArray` 与 TYPELESS 双视图报告为 `N/A (DX9)` 且 `skipped=1`（非必需）。
 - DX11 与 DX12 将 `BC1_RGB`（`*_maps_bc1_to_rgba`）和 `BC3_subrect`（`*_no_subrect_update`）报告为非必需跳过项。
+- 除非传入 `--dx12-pipelib`（或勾选高级 **流水线库** 选项），DX12 阶段 9e（`sim_phase9_pso_cache_burst`）都会跳过其 `ID3D12PipelineLibrary` 片段，因为该片段会在受影响的堆栈上导致 vkd3d-proton 崩溃。RESULT 文件中的 `# phase9e ...` 面包屑行显示已完成的是哪一步。
 
 ## 从源码构建
 
@@ -117,3 +119,7 @@ g++ -O2 -std=c++17 native/*.cpp -o BCnBench_x64.exe -static -static-libgcc -stat
 ```bat
 cl /O2 /EHsc /std=c++17 native\*.cpp /Fe:BCnBench.exe user32.lib gdi32.lib d3d11.lib dxgi.lib /link /SUBSYSTEM:WINDOWS
 ```
+
+## 由 AI 协助构建
+
+BCnBench 的构建得到了大量 AI 协助：一个 AI 编程代理（Muse 系列，运行于 OpenCode 中）在项目所有者的指导下编写了大部分 C++ 代码、验证与诊断工具以及本文件。所有者负责确定范围、审查变更，并在发布前于 Bannerlator/Wine 下的真实 Mali-G615 MC2 硬件上验证每一个里程碑。AI 生成的代码仍可能包含错误 — 如发现异常行为，请照常反馈。
