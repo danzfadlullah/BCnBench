@@ -1844,7 +1844,8 @@ int RunVerificationDx12(const Options& opt, const char* out_path,
         /*runPhase0Row=*/true,
         /*runPhases1To7=*/(!opt.quick || !opt.sim.empty()),
         /*runPhase8Probes=*/true,
-        progress);
+        progress,
+        [&](const std::string& s) { emitLine(s); });
 
     char metaBuf[128];
     std::snprintf(metaBuf, sizeof(metaBuf), "# content=fnv1a:%08x uploads=%d", (unsigned)contentHash, totalUploads);

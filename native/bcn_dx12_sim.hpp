@@ -126,6 +126,7 @@ std::string SamplerFeedbackTierLabel(int tier);
 std::string FormatDx12CapsReport(const Dx12ProbeReport& rep, const char* appTitle);
 
 using SimRowCallback = std::function<void(const ResultRow& row, bool requiredIfSkipped)>;
+using SimCommentCallback = std::function<void(const std::string& line)>;
 
 // Emits full Phases 0-9 schema cleanly when device creation failed completely
 // so RESULT files remain machine-parseable and end with exit=2.
@@ -157,7 +158,8 @@ int RunDx12SimulationPhases(ID3D12Device* dev,
                             bool runPhase0Row,
                             bool runPhases1To7,
                             bool runPhase8Probes,
-                            VerifyProgressTracker* progress = nullptr);
+                            VerifyProgressTracker* progress = nullptr,
+                            const SimCommentCallback& emitComment = nullptr);
 #endif
 
 } // namespace bcn

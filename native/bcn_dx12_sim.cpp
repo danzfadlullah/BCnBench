@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -1380,7 +1381,8 @@ int RunDx12SimulationPhases(ID3D12Device* dev,
                             bool runPhase0Row,
                             bool runPhases1To7,
                             bool runPhase8Probes,
-                            VerifyProgressTracker* progress) {
+                            VerifyProgressTracker* progress,
+                            const SimCommentCallback& emitComment) {
     int totalUploads = 0;
 
     // -----------------------------------------------------------------
@@ -5361,6 +5363,12 @@ float4 PSMain(VSOut i) : SV_TARGET { return tex0.Load(int3(0, 0, 0)); }
         {
             ResultRow r = makeSimRow("sim_phase9_pso_cache_burst", "D3D12_PSO_CACHE", "ColdWarm+PipeLib", 64, 64, "vkd3d");
             double t0 = SimNowMs();
+                const bool diag9e = std::getenv("BCNBENCH_PHASE9E_DIAG") != nullptr;
+                const bool noPipelib9e = std::getenv("BCNBENCH_PHASE9E_NO_PIPELIB") != nullptr;
+                auto crumb9e = [&](const char* s_) {
+                    if (diag9e && emitComment) emitComment(std::string("# phase9e ") + s_);
+                };
+                crumb9e("begin");
             if (!compileFn) {
                 r.skipped = true; r.reason = "d3dcompiler_unavailable";
             } else if (!dx12PrereqHeapReady) {
@@ -5388,6 +5396,7 @@ VSOut VSMain(uint vid : SV_VertexID) {
                     compileFn(psSrc, std::strlen(psSrc), nullptr, nullptr, nullptr, "PSMain", "ps_5_0", 0, 0, &psBlobs[i], nullptr);
                 }
 
+                crumb9e("compile_done");
                 D3D12_ROOT_SIGNATURE_DESC rsd{ 0, nullptr, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
                 ID3DBlob* rsB = nullptr; ID3D12RootSignature* rs = nullptr;
                 if (SUCCEEDED(serializeRsFn(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rsB, nullptr)) && rsB) {
@@ -5404,10 +5413,13 @@ VSOut VSMain(uint vid : SV_VertexID) {
                 if (rt) dev->GetCopyableFootprints(&rtD, 0, 1, 0, &fpRt, nullptr, nullptr, &rbSz);
                 ID3D12Resource* rbRt = rt ? ctx.CreateReadbackBuffer(std::max<UINT64>(rbSz, 256)) : nullptr;
 
+                crumb9e("setup_done");
                 BcnID3D12Device1* dev1 = nullptr;
                 BcnID3D12PipelineLibrary* pipeLib = nullptr;
                 if (SUCCEEDED(dev->QueryInterface(kIidID3D12Device1, (void**)&dev1)) && dev1) {
-                    dev1->CreatePipelineLibrary(nullptr, 0, kIidID3D12PipelineLibrary, (void**)&pipeLib);
+                    if (!noPipelib9e)
+                        dev1->CreatePipelineLibrary(nullptr, 0, kIidID3D12PipelineLibrary, (void**)&pipeLib);
+                    crumb9e(noPipelib9e ? "pipelib_skipped_env" : "pipelib_created");
                 }
 
                 if (!vs || !rs || !hRtv || !rt || !rbRt) {
@@ -5474,6 +5486,7 @@ VSOut VSMain(uint vid : SV_VertexID) {
                     }
                     int coldMs = (int)(SimNowMs() - coldStart);
 
+                crumb9e("cold_done");
                     // Warm pass: serialize/reload PipelineLibrary if supported, else recreate from blobs
                     BcnID3D12PipelineLibrary* warmLib = nullptr;
                     std::vector<uint8_t> serBlob;
@@ -5487,6 +5500,7 @@ VSOut VSMain(uint vid : SV_VertexID) {
                         }
                     }
 
+                crumb9e("serialize_done");
                     double warmStart = SimNowMs();
                     ID3D12PipelineState* lastWarmPso = nullptr;
                     int warmLoaded = 0;
@@ -5521,6 +5535,7 @@ VSOut VSMain(uint vid : SV_VertexID) {
                             warmLoaded++;
                         }
                     }
+                crumb9e("warm_loop_done");
                     bool warmSyncOk = false;
                     uint8_t warmPx[4]{};
                     if (lastWarmPso) {
@@ -5565,6 +5580,7 @@ VSOut VSMain(uint vid : SV_VertexID) {
                 if (rs) rs->Release();
                 for (auto* b : psBlobs) if (b) b->Release();
                 if (vs) vs->Release();
+                crumb9e("cleanup_done");
             }
             r.ms = (int)(SimNowMs() - t0);
             recordRow(r, false);
