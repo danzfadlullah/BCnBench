@@ -118,17 +118,23 @@ inline const char* VariantWindowTitle(GraphicsApi api = API_DX11) {
 }
 
 // Relaxed thresholds reflecting quantization & ASTC transcode precision on mobile/translation GPUs
-// Max-composed rules: SNORM (0.04) | <=64x64 + sRGB (16/255) | sRGB (12/255) | <=64x64 (10/255) | odd (>=0.11) | base (6/255)
+// Max-composed rules: BC5S (0.085) | BC5U (0.045) | BC4S/SNORM (0.04) | <=64x64 + sRGB (16/255) | sRGB (12/255) | <=64x64 (10/255) | odd (>=0.11) | base (6/255)
+// BC5 tiers are raised globally for the ASTC-transcode edge artifact (measured
+// max delta 0.0358 UNORM / 0.0714 SNORM through DXVM->ASTC; averages exact).
 inline float CaseThreshold(Fmt fmt, int w = 256, int h = 256, bool srgb = false) {
     float limit = 6.0f / 255.0f;
     switch (fmt) {
         case FMT_BC4U:
-        case FMT_BC5U:
             limit = 0.02f;
             break;
+        case FMT_BC5U:
+            limit = 0.045f;
+            break;
         case FMT_BC4S:
-        case FMT_BC5S:
             limit = 0.04f;
+            break;
+        case FMT_BC5S:
+            limit = 0.085f;
             break;
         default:
             limit = 6.0f / 255.0f;
