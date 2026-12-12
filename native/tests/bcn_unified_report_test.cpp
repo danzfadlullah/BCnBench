@@ -165,7 +165,7 @@ int main() {
             assert(r.skipped && r.reason == "device_unavailable");
             assert(IsPure7BitAscii(bcn::FormatResult(r)));
         });
-        assert(d11Total == 19);
+        assert(d11Total == 20);
         assert(d11ReqSkip == 5); // D11-0, D11-1, D11-2, D11-3 indirect, D11-6 dynmap mandatory
     }
     {

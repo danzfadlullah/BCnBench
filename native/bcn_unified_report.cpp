@@ -658,6 +658,7 @@ void AppendDx11DeviceUnavailableRows(const Options& opt, const SimPhaseRecordFn&
     emitSkip(7, "sim_d11_phase7_pipeline_burst", "D3D11_PIPE_BURST", "ColdWarmStatePermutations", 64, 64, "dxvk", false, "");
     emitSkip(8, "sim_d11_diag_rgba8_array2", "RGBA8_ARRAY2", "Texture2DArray_FullSRV", 64, 64, "dxvk", false, "");
     emitSkip(8, "sim_d11_diag_bc3_array2_full", "BC3_ARRAY2_FULL", "Texture2DArray_FullSRV", 64, 64, "dxvk", false, "");
+    emitSkip(8, "sim_d11_diag_bc1_3d2_full", "BC1_3D2_FULL", "Texture3D_FullSRV", 64, 64, "dxvk", false, "");
 
     // D11-8: PanProbe-adapted DX11 patterns (excluded in --quick)
     if (IsPanProbePhaseEnabled(opt, API_DX11)) {
