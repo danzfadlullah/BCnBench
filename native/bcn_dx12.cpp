@@ -2614,7 +2614,7 @@ static void RunDx12CourtyardValidation(const Dx12Loader& ldr, ID3D12Device* dev,
             pso.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
             pso.SampleMask = UINT_MAX;
             pso.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
-            pso.RasterizerState.CullMode = D3D12_CULL_BACK;
+            pso.RasterizerState.CullMode = D3D12_CULL_MODE_BACK;
             pso.RasterizerState.DepthClipEnable = TRUE;
             pso.DepthStencilState.DepthEnable = TRUE;
             pso.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
@@ -2639,7 +2639,7 @@ static void RunDx12CourtyardValidation(const Dx12Loader& ldr, ID3D12Device* dev,
                     spso.InputLayout = { ied, 4 };
                     spso.SampleMask = UINT_MAX;
                     spso.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
-                    spso.RasterizerState.CullMode = D3D12_CULL_BACK;
+                    spso.RasterizerState.CullMode = D3D12_CULL_MODE_BACK;
                     spso.RasterizerState.DepthBias = 1500;
                     spso.RasterizerState.SlopeScaledDepthBias = 1.5f;
                     spso.RasterizerState.DepthClipEnable = TRUE;
