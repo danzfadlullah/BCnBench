@@ -747,7 +747,8 @@ struct SimWaitResult {
 };
 
 static SimWaitResult SimWaitFence(ID3D12Fence* fence, HANDLE ev, UINT64 val,
-                                  const char* phaseQueueTag, DWORD timeoutMs = kSimTimeoutMs) {
+                                  const char* phaseQueueTag, DWORD timeoutMs = kSimTimeoutMs,
+                                  VerifyProgressTracker* progress = nullptr) {
     SimWaitResult res{};
     if (!fence || !ev) {
         res.errReason = "fence_null";
@@ -761,22 +762,34 @@ static SimWaitResult SimWaitFence(ID3D12Fence* fence, HANDLE ev, UINT64 val,
         res.errReason = "fence_event_failed";
         return res;
     }
-    DWORD wr = WaitForSingleObject(ev, timeoutMs);
-    if (wr == WAIT_TIMEOUT) {
-        res.timedOut = true;
-        res.errReason = std::string("timeout_") + phaseQueueTag;
-        return res;
+    DWORD waited = 0;
+    while (waited < timeoutMs) {
+        if (progress && progress->ShouldAbortCurrentCase()) {
+            res.timedOut = true;
+            res.errReason = "stall_timeout_30s";
+            return res;
+        }
+        DWORD slice = std::min<DWORD>(250, timeoutMs - waited);
+        DWORD wr = WaitForSingleObject(ev, slice);
+        if (wr == WAIT_OBJECT_0) {
+            res.ok = true;
+            return res;
+        }
+        if (wr != WAIT_TIMEOUT) {
+            res.errReason = std::string("wait_error_") + phaseQueueTag;
+            return res;
+        }
+        waited += slice;
+        if (progress) progress->Heartbeat("flush_wait");
     }
-    if (wr != WAIT_OBJECT_0) {
-        res.errReason = std::string("wait_error_") + phaseQueueTag;
-        return res;
-    }
-    res.ok = true;
+    res.timedOut = true;
+    res.errReason = std::string("timeout_") + phaseQueueTag;
     return res;
 }
 
 struct SimCtx {
     ID3D12Device* dev = nullptr;
+    VerifyProgressTracker* progress = nullptr;
     PFN_D3D12SerializeRootSignatureFn serializeRs = nullptr;
     PFN_D3D12SerializeVersionedRootSig serializeVersionedRs = nullptr;
     PFN_D3DCompileFn compile = nullptr;
@@ -830,7 +843,7 @@ struct SimCtx {
         if (FAILED(directQ->Signal(directFence, directVal))) {
             return { false, false, "signal_failed" };
         }
-        return SimWaitFence(directFence, directEv, directVal, phaseQueueTag);
+        return SimWaitFence(directFence, directEv, directVal, phaseQueueTag, kSimTimeoutMs, progress);
     }
 
     ID3D12Resource* CreateUploadBuffer(const void* data, UINT64 size) {
@@ -1413,6 +1426,7 @@ int RunDx12SimulationPhases(ID3D12Device* dev,
     if (!dev || !serializeRsFn || !ctx.Init(dev, serializeRsFn, compileFn, hD3d12)) {
         return totalUploads;
     }
+    ctx.progress = progress;
 
     auto makeSimRow = [&](const char* name, const char* fmt, const char* vke,
                           int w, int h, const char* mode, float limit = 0.0f) {
@@ -2084,7 +2098,7 @@ int RunDx12SimulationPhases(ID3D12Device* dev,
                     if (FAILED(ctx.directQ->Signal(f, step * 100ull))) {
                         r.reason = "fence_signal_failed"; okMono = false; break;
                     }
-                    SimWaitResult wr = SimWaitFence(f, ev, step * 100ull, "phase3_direct");
+                    SimWaitResult wr = SimWaitFence(f, ev, step * 100ull, "phase3_direct", kSimTimeoutMs, progress);
                     if (!wr.ok) {
                         r.reason = wr.errReason; okMono = false; break;
                     }
@@ -2219,7 +2233,7 @@ int RunDx12SimulationPhases(ID3D12Device* dev,
                     ctx.directCl->SetComputeRootDescriptorTable(1, { g0.ptr + inc });
                     ctx.directCl->Dispatch(kCount / 64u, 1, 1);
 
-                    SimWaitResult wrC = SimWaitFence(crossFence, crossEv, 1ull, "phase3_compute");
+                    SimWaitResult wrC = SimWaitFence(crossFence, crossEv, 1ull, "phase3_compute", kSimTimeoutMs, progress);
                     SimWaitResult wrD = ctx.FlushDirect("phase3_direct");
                     if (!wrC.ok) {
                         rCross.reason = wrC.errReason; rCross.max_delta = 1.0f;
@@ -3273,7 +3287,7 @@ float4 PSMain(VSOut i) : SV_TARGET {
             ctx.directCl->CopyTextureRegion(&rD, 0, 0, 0, &rS, nullptr);
             SimBarrier(ctx.directCl, rtTex7, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
 
-            SimWaitResult wrC = SimWaitFence(copyFence, copyEv, copyVal, "phase7_copy");
+            SimWaitResult wrC = SimWaitFence(copyFence, copyEv, copyVal, "phase7_copy", kSimTimeoutMs, progress);
             SimWaitResult wrD = ctx.FlushDirect("phase7_direct");
             if (!wrC.ok) { r.reason = wrC.errReason; r.max_delta = 1.0f; }
             else if (!wrD.ok) { r.reason = wrD.errReason; r.max_delta = 1.0f; }

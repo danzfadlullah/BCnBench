@@ -674,6 +674,7 @@ PSOut PSMain(VSOut i) {
             dev->SetVertexShader(nullptr);
             dev->SetPixelShader(nullptr);
 
+            bool burstAborted = false;
             auto runBurstPass = [&](int maxIters, double capMs, int* outCount) -> double {
                 double pStart = NowMs9();
                 int done = 0;
@@ -684,6 +685,10 @@ PSOut PSMain(VSOut i) {
                         char hb[32];
                         std::snprintf(hb, sizeof(hb), "burst_%d", i);
                         progress->Heartbeat(hb);
+                        if (progress->ShouldAbortCurrentCase()) {
+                            burstAborted = true;
+                            break;
+                        }
                     }
                     dev->SetRenderState(D3DRS_ALPHABLENDENABLE, (i & 1) ? TRUE : FALSE);
                     dev->SetRenderState(D3DRS_SRCBLEND, (i & 2) ? D3DBLEND_SRCALPHA : D3DBLEND_ONE);
@@ -697,7 +702,8 @@ PSOut PSMain(VSOut i) {
                 dev->EndScene();
                 // Explicit final GPU sync via readback before stopping pass timer (Decision 4)
                 std::vector<uint8_t> syncBuf;
-                ReadbackDx9SurfaceRgba(dev, rt, 64, 64, &syncBuf);
+                if (!burstAborted)
+                    ReadbackDx9SurfaceRgba(dev, rt, 64, 64, &syncBuf);
                 *outCount = done;
                 return NowMs9() - pStart;
             };

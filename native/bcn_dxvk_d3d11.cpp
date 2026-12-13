@@ -1326,6 +1326,7 @@ float4 PSMainAlt(VOut i) : SV_TARGET { return float4(uColor.bgra * 0.5f + 0.25f)
             if (!rtTex || !rtv || !cb) {
                 r.reason = "burst_setup_failed"; r.max_delta = 1.0f;
             } else {
+                bool burstAborted = false;
                 auto runPass = [&](int maxPerms, bool applyTimeBox, int* executedOut, bool* timedOutOut) -> double {
                     double tStart = NowMs11();
                     float clr[4] = { 0, 0, 0, 1 };
@@ -1345,6 +1346,10 @@ float4 PSMainAlt(VOut i) : SV_TARGET { return float4(uColor.bgra * 0.5f + 0.25f)
                             char hb[32];
                             std::snprintf(hb, sizeof(hb), "burst_%d", p);
                             progress->Heartbeat(hb);
+                            if (progress->ShouldAbortCurrentCase()) {
+                                burstAborted = true;
+                                break;
+                            }
                         }
                         int bi = p % 4;
                         int di = (p / 4) % 3;
@@ -1374,7 +1379,8 @@ float4 PSMainAlt(VOut i) : SV_TARGET { return float4(uColor.bgra * 0.5f + 0.25f)
                     ctx->PSSetShader(psQuad, nullptr, 0);
                     ctx->Draw(3, 0);
                     std::vector<uint8_t> syncRgba;
-                    ReadbackRgba8Tex(dev, ctx, rtTex, 64, 64, &syncRgba);
+                    if (!burstAborted)
+                        ReadbackRgba8Tex(dev, ctx, rtTex, 64, 64, &syncRgba);
                     if (executedOut) *executedOut = count;
                     if (timedOutOut) *timedOutOut = hitBudget;
                     return NowMs11() - tStart;

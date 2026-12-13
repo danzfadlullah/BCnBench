@@ -168,6 +168,20 @@ int main() {
         assert(q9 == 5 && q11 == 5 && q12 == 6);
     }
 
+    // 7. Stall-abort watchdog: request at >=30s without activity, consumed once
+    {
+        bcn::VerifyProgressTracker t2;
+        t2.Start(2, "DX12", 105, perFmt, 1000ull, false, 1, 1);
+        t2.BeginCase("some_long_case", bcn::DIAG_BC1, "sub", 2000ull);
+        t2.MaybeRequestStallAbort(bcn::kVerifyStallSkipMs, 31999ull);
+        assert(!t2.ShouldAbortCurrentCase());
+        t2.MaybeRequestStallAbort(bcn::kVerifyStallSkipMs, 32000ull);
+        assert(t2.ShouldAbortCurrentCase());
+        assert(t2.TakeAbortRequest());
+        assert(!t2.TakeAbortRequest());
+        assert(!t2.ShouldAbortCurrentCase());
+    }
+
     std::printf("[test:verify_progress] All verification progress & stall detection tests PASSED.\n");
     return 0;
 }

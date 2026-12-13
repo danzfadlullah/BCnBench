@@ -2665,6 +2665,7 @@ static void PaintSceneOffscreen(HDC hdc, int cw, int ch) {
     const bcn::ApiCapabilities& c = gApp.caps[gApp.activeApi];
     const bool hasVerify = gApp.hasVerifySummary[gApp.activeApi];
     const bcn::VerifySummary& vs = gApp.lastVerify[gApp.activeApi];
+    if (gApp.verifyRunning) gVerifyProgress.MaybeRequestStallAbort();
     const bcn::VerifyProgressSnapshot liveSnap = gApp.verifyRunning
         ? gVerifyProgress.Snapshot()
         : bcn::VerifyProgressSnapshot{};

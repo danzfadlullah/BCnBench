@@ -804,7 +804,11 @@ int RunVerificationDx9(const Options& opt, const char* out_path,
         return -1;
     };
 
-    auto recordRow = [&](const ResultRow& r, bool requiredIfSkipped) {
+    auto recordRow = [&](ResultRow r, bool requiredIfSkipped) {
+        if (progress && progress->TakeAbortRequest()) {
+            r.skipped = true;
+            r.reason = "stall_timeout_30s";
+        }
         emitLine(FormatResult(r));
         if (r.not_run) {
             notRunCount++;

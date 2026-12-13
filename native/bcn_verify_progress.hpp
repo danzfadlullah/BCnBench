@@ -20,6 +20,15 @@ namespace bcn {
 // cannot fire from inside that call. True hangs (e.g. the DX9
 // presenter stall) still surface within two minutes.
 static constexpr uint64_t kDefaultVerifyStallMs = 120000ull;
+// Cooperative stall-abort threshold: if the worker produces no
+// heartbeat for this long, the GUI watchdog requests an abort of
+// the active case; the worker stops at its next safe point (burst
+// loops, sliced fence waits) and the case is recorded as skipped
+// with reason=stall_timeout_30s instead of blocking the suite.
+// A single driver call that blocks longer than this cannot be
+// interrupted mid-call; the abort takes effect right after it
+// returns, at the next safe point or at record time.
+static constexpr uint64_t kVerifyStallSkipMs = 30000ull;
 static constexpr int kProgressDiagCount = 7;
 
 inline uint64_t MonotonicNowMs() {
@@ -143,6 +152,8 @@ public:
         snap_.started_ms = nowMs;
         snap_.last_activity_ms = nowMs;
         snap_.now_ms = nowMs;
+        abort_requested_ = false;
+        abort_case_.clear();
     }
 
     void BeginApiStep(int api,
@@ -200,6 +211,38 @@ public:
         if (!substep.empty()) snap_.active_substep = substep;
         snap_.last_activity_ms = nowMs;
         snap_.now_ms = nowMs;
+    }
+
+    // Watchdog (called from the GUI thread while verifying): if no
+    // heartbeat arrived for thresholdMs, request abort of the active
+    // case. Idempotent per case; consumed by TakeAbortRequest().
+    void MaybeRequestStallAbort(uint64_t thresholdMs = kVerifyStallSkipMs,
+                                uint64_t nowMs = 0) {
+        if (nowMs == 0) nowMs = MonotonicNowMs();
+        Guard g(lock_);
+        if (snap_.state != VERIFY_RUNNING || abort_requested_) return;
+        if (snap_.last_activity_ms && nowMs >= snap_.last_activity_ms &&
+            nowMs - snap_.last_activity_ms >= thresholdMs) {
+            abort_requested_ = true;
+            abort_case_ = snap_.active_case;
+            snap_.active_substep = "stall_timeout_30s (skipping...)";
+            snap_.now_ms = nowMs;
+        }
+    }
+
+    bool ShouldAbortCurrentCase() const {
+        Guard g(lock_);
+        return abort_requested_;
+    }
+
+    // Consume a pending abort request at record time. Returns true
+    // once per watchdog request.
+    bool TakeAbortRequest() {
+        Guard g(lock_);
+        if (!abort_requested_) return false;
+        abort_requested_ = false;
+        abort_case_.clear();
+        return true;
     }
 
     void SetActiveLabel(const std::string& caseName,
@@ -290,6 +333,8 @@ private:
     };
 
     mutable std::atomic_flag lock_ = ATOMIC_FLAG_INIT;
+    bool abort_requested_ = false;
+    std::string abort_case_;
     VerifyProgressSnapshot snap_{};
 };
 
