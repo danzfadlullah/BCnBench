@@ -12,6 +12,7 @@
 #endif
 
 #include "bcn_bc6h.hpp"
+#include "bcn_courtyard_verify.hpp"
 #include "bcn_diag.hpp"
 #include "bcn_panprobe.hpp"
 #include "bcn_png.hpp"
@@ -25,6 +26,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -1538,6 +1540,11 @@ struct VkVerifyRuntime {
 static void RunVkPanProbeCases(VkVerifyRuntime& rt, const ApiCapabilities& caps,
                                const Options& opt, const SimPhaseRecordFn& recordRow,
                                int* totalUploads, VerifyProgressTracker* progress);
+static void RunVkCourtyardValidation(VkVerifyRuntime& rt, const ApiCapabilities& probe,
+                                     const Options& opt, int* totalUploads,
+                                     uint32_t* contentHash,
+                                     const SimPhaseRecordFn& recordRow,
+                                     VerifyProgressTracker* progress);
 
 int RunVerificationVk(const Options& opt, const char* out_path,
                       VerifySummary* summary_out,
@@ -2431,6 +2438,9 @@ int RunVerificationVk(const Options& opt, const char* out_path,
     if (IsPanProbePhaseEnabled(opt, API_VK)) {
         RunVkPanProbeCases(rt, probe, opt, recordRow, &totalUploads, progress);
     }
+
+    // Temple Courtyard 3D Scene Final Validation (BC1, BC3, BC5, BC7 vs live RGBA8 reference)
+    RunVkCourtyardValidation(rt, probe, opt, &totalUploads, &contentHash, recordRow, progress);
 
     char metaBuf[128];
     std::snprintf(metaBuf, sizeof(metaBuf), "# content=fnv1a:%08x uploads=%d", (unsigned)contentHash, totalUploads);
@@ -3816,6 +3826,833 @@ static void RunVkPanProbeCases(VkVerifyRuntime& rt, const ApiCapabilities& caps,
         r.ms = (int)(VkNowMs() - t0);
         recordRow(r, false);
     }
+}
+
+// =========================================================================
+// Vulkan Standalone Offscreen Temple Courtyard Final Validation
+// =========================================================================
+static void RunVkCourtyardValidation(VkVerifyRuntime& rt, const ApiCapabilities& probe,
+                                     const Options& opt, int* totalUploads,
+                                     uint32_t* contentHash,
+                                     const SimPhaseRecordFn& recordRow,
+                                     VerifyProgressTracker* progress) {
+    if (!IsCourtyardVerifyEnabled(opt)) return;
+    const auto& specs = CourtyardVerifySpecs();
+
+    auto vkFmtForMode = [](TexMode m) -> VkFormat {
+        switch (m) {
+            case MODE_BC1: return VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
+            case MODE_BC3: return VK_FORMAT_BC3_UNORM_BLOCK;
+            case MODE_BC5: return VK_FORMAT_BC5_UNORM_BLOCK;
+            case MODE_BC7: return VK_FORMAT_BC7_UNORM_BLOCK;
+            default:       return VK_FORMAT_R8G8B8A8_UNORM;
+        }
+    };
+    auto vkModeSupported = [&](const CourtyardVerifySpec& sp) -> bool {
+        if (!probe.vkTexCompBC) return false;
+        return rt.CheckSampledFormat(vkFmtForMode(sp.texMode), false);
+    };
+
+    bool anyRunnable = false;
+    for (const auto& sp : specs) {
+        if (IsCourtyardCaseEnabled(opt, sp.caseName) && vkModeSupported(sp)) {
+            anyRunnable = true;
+            break;
+        }
+    }
+    if (!anyRunnable) {
+        for (const auto& sp : specs) {
+            if (!IsCourtyardCaseEnabled(opt, sp.caseName)) continue;
+            recordRow(MakeCourtyardSkippedRow(sp, "vk_unsupported_format"), false);
+        }
+        return;
+    }
+
+    auto failAllRunnable = [&](const char* reason) {
+        for (const auto& sp : specs) {
+            if (!IsCourtyardCaseEnabled(opt, sp.caseName)) continue;
+            if (!vkModeSupported(sp)) {
+                recordRow(MakeCourtyardSkippedRow(sp, "vk_unsupported_format"), false);
+            } else {
+                recordRow(MakeCourtyardFailedRow(sp, reason), true);
+            }
+        }
+    };
+
+    auto& vk = rt.vk;
+    auto& ldr = vk.ldr;
+
+    if (progress) progress->BeginCase("courtyard_ref", -1, "init");
+
+    VkFormat offRtFmt = VK_FORMAT_UNDEFINED;
+    if (rt.CheckRtFormat(VK_FORMAT_R8G8B8A8_UNORM)) {
+        offRtFmt = VK_FORMAT_R8G8B8A8_UNORM;
+    } else if (rt.CheckRtFormat(VK_FORMAT_B8G8R8A8_UNORM)) {
+        offRtFmt = VK_FORMAT_B8G8R8A8_UNORM;
+    }
+    if (offRtFmt == VK_FORMAT_UNDEFINED) {
+        failAllRunnable("courtyard_render_failed");
+        return;
+    }
+
+    auto checkDepthAttach = [&](VkFormat df, bool needSampled) -> bool {
+        VkFormatProperties fp{};
+        ldr.vkGetPhysicalDeviceFormatProperties(vk.phys, df, &fp);
+        VkFlags req = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        if (needSampled) req |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+        return (fp.optimalTilingFeatures & req) == req;
+    };
+
+    VkFormat depthFmt = VK_FORMAT_UNDEFINED;
+    const VkFormat depthCandidates[3] = {
+        VK_FORMAT_D32_SFLOAT, VK_FORMAT_D16_UNORM, VK_FORMAT_D24_UNORM_S8_UINT
+    };
+    for (VkFormat df : depthCandidates) {
+        if (checkDepthAttach(df, false)) { depthFmt = df; break; }
+    }
+    if (depthFmt == VK_FORMAT_UNDEFINED) {
+        failAllRunnable("courtyard_render_failed");
+        return;
+    }
+
+    VkFormat shadowDepthFmt = VK_FORMAT_UNDEFINED;
+    for (VkFormat df : depthCandidates) {
+        if (checkDepthAttach(df, true)) { shadowDepthFmt = df; break; }
+    }
+
+    VkSampler linearSampler = VK_NULL_HANDLE;
+    VkSampler shadowSampler = VK_NULL_HANDLE;
+    VkRenderPass rpScene = VK_NULL_HANDLE;
+    VkRenderPass rpShadow = VK_NULL_HANDLE;
+    VkDescriptorSetLayout dslCourt = VK_NULL_HANDLE;
+    VkDescriptorSetLayout dslShadow = VK_NULL_HANDLE;
+    VkPipelineLayout plCourt = VK_NULL_HANDLE;
+    VkPipelineLayout plShadow = VK_NULL_HANDLE;
+    VkPipeline psoCourt = VK_NULL_HANDLE;
+    VkPipeline psoShadow = VK_NULL_HANDLE;
+    VkDescriptorPool descPool = VK_NULL_HANDLE;
+
+    VkImageObj offRt{};
+    VkImageObj offDepth{};
+    VkFramebuffer offFb = VK_NULL_HANDLE;
+    VkImageObj shadowDepth{};
+    VkFramebuffer shadowFb = VK_NULL_HANDLE;
+    VkBufferObj stagingBuf{};
+    VkBufferObj vb{};
+    VkBufferObj ib{};
+    VkBufferObj sceneUbo{};
+    VkBufferObj objUboBuf{};
+    VkImageObj ctDiff[MAT_COUNT][MODE_INTERACTIVE_COUNT]{};
+    VkImageObj ctNorm[MAT_COUNT][MODE_INTERACTIVE_COUNT]{};
+
+    auto cleanupCourt = [&]() {
+        if (vk.dev && ldr.vkDeviceWaitIdle) ldr.vkDeviceWaitIdle(vk.dev);
+        for (int m = 0; m < MODE_INTERACTIVE_COUNT; m++) {
+            for (int mat = 0; mat < MAT_COUNT; mat++) {
+                vk.DestroyImage(&ctDiff[mat][m]);
+                vk.DestroyImage(&ctNorm[mat][m]);
+            }
+        }
+        vk.DestroyBuffer(&objUboBuf);
+        vk.DestroyBuffer(&sceneUbo);
+        vk.DestroyBuffer(&ib);
+        vk.DestroyBuffer(&vb);
+        vk.DestroyBuffer(&stagingBuf);
+        if (shadowFb && ldr.vkDestroyFramebuffer) { ldr.vkDestroyFramebuffer(vk.dev, shadowFb, nullptr); shadowFb = VK_NULL_HANDLE; }
+        vk.DestroyImage(&shadowDepth);
+        if (offFb && ldr.vkDestroyFramebuffer) { ldr.vkDestroyFramebuffer(vk.dev, offFb, nullptr); offFb = VK_NULL_HANDLE; }
+        vk.DestroyImage(&offDepth);
+        vk.DestroyImage(&offRt);
+        if (descPool && ldr.vkDestroyDescriptorPool) { ldr.vkDestroyDescriptorPool(vk.dev, descPool, nullptr); descPool = VK_NULL_HANDLE; }
+        if (psoShadow && ldr.vkDestroyPipeline) { ldr.vkDestroyPipeline(vk.dev, psoShadow, nullptr); psoShadow = VK_NULL_HANDLE; }
+        if (psoCourt && ldr.vkDestroyPipeline) { ldr.vkDestroyPipeline(vk.dev, psoCourt, nullptr); psoCourt = VK_NULL_HANDLE; }
+        if (plShadow && ldr.vkDestroyPipelineLayout) { ldr.vkDestroyPipelineLayout(vk.dev, plShadow, nullptr); plShadow = VK_NULL_HANDLE; }
+        if (plCourt && ldr.vkDestroyPipelineLayout) { ldr.vkDestroyPipelineLayout(vk.dev, plCourt, nullptr); plCourt = VK_NULL_HANDLE; }
+        if (dslShadow && ldr.vkDestroyDescriptorSetLayout) { ldr.vkDestroyDescriptorSetLayout(vk.dev, dslShadow, nullptr); dslShadow = VK_NULL_HANDLE; }
+        if (dslCourt && ldr.vkDestroyDescriptorSetLayout) { ldr.vkDestroyDescriptorSetLayout(vk.dev, dslCourt, nullptr); dslCourt = VK_NULL_HANDLE; }
+        if (rpShadow && ldr.vkDestroyRenderPass) { ldr.vkDestroyRenderPass(vk.dev, rpShadow, nullptr); rpShadow = VK_NULL_HANDLE; }
+        if (rpScene && ldr.vkDestroyRenderPass) { ldr.vkDestroyRenderPass(vk.dev, rpScene, nullptr); rpScene = VK_NULL_HANDLE; }
+        if (shadowSampler && ldr.vkDestroySampler) { ldr.vkDestroySampler(vk.dev, shadowSampler, nullptr); shadowSampler = VK_NULL_HANDLE; }
+        if (linearSampler && ldr.vkDestroySampler) { ldr.vkDestroySampler(vk.dev, linearSampler, nullptr); linearSampler = VK_NULL_HANDLE; }
+    };
+
+    // Samplers
+    {
+        VkSamplerCreateInfo sci{};
+        sci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+        sci.magFilter = VK_FILTER_LINEAR;
+        sci.minFilter = VK_FILTER_LINEAR;
+        sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+        sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+        sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+        sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+        sci.anisotropyEnable = vk.feats.samplerAnisotropy ? VK_TRUE : VK_FALSE;
+        sci.maxAnisotropy = vk.feats.samplerAnisotropy ? std::min(8.0f, std::max(1.0f, vk.props.limits.maxSamplerAnisotropy)) : 1.0f;
+        sci.minLod = 0.0f;
+        sci.maxLod = 0.0f;
+        if (ldr.vkCreateSampler(vk.dev, &sci, nullptr, &linearSampler) != VK_SUCCESS) {
+            failAllRunnable("courtyard_render_failed");
+            cleanupCourt();
+            return;
+        }
+        VkSamplerCreateInfo ssci{};
+        ssci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+        ssci.magFilter = VK_FILTER_NEAREST;
+        ssci.minFilter = VK_FILTER_NEAREST;
+        ssci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        ssci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        ssci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        ssci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        ssci.minLod = 0.0f;
+        ssci.maxLod = 0.0f;
+        if (ldr.vkCreateSampler(vk.dev, &ssci, nullptr, &shadowSampler) != VK_SUCCESS) {
+            failAllRunnable("courtyard_render_failed");
+            cleanupCourt();
+            return;
+        }
+    }
+
+    // Scene RenderPass
+    {
+        VkAttachmentDescription atts[2]{};
+        atts[0].format = offRtFmt;
+        atts[0].samples = VK_SAMPLE_COUNT_1_BIT;
+        atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        atts[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        atts[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        atts[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        atts[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        atts[0].finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+
+        atts[1].format = depthFmt;
+        atts[1].samples = VK_SAMPLE_COUNT_1_BIT;
+        atts[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        atts[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        atts[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        atts[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        atts[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        atts[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+
+        VkAttachmentReference colRef{ 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+        VkAttachmentReference depRef{ 1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
+        VkSubpassDescription sub{};
+        sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        sub.colorAttachmentCount = 1;
+        sub.pColorAttachments = &colRef;
+        sub.pDepthStencilAttachment = &depRef;
+
+        VkSubpassDependency deps[2]{};
+        deps[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+        deps[0].dstSubpass = 0;
+        deps[0].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
+        deps[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
+        deps[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        deps[1].srcSubpass = 0;
+        deps[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+        deps[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        deps[1].dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        deps[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        deps[1].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+
+        VkRenderPassCreateInfo rpci{};
+        rpci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+        rpci.attachmentCount = 2;
+        rpci.pAttachments = atts;
+        rpci.subpassCount = 1;
+        rpci.pSubpasses = &sub;
+        rpci.dependencyCount = 2;
+        rpci.pDependencies = deps;
+        if (ldr.vkCreateRenderPass(vk.dev, &rpci, nullptr, &rpScene) != VK_SUCCESS) {
+            failAllRunnable("courtyard_render_failed");
+            cleanupCourt();
+            return;
+        }
+    }
+
+    // Shadow RenderPass (optional)
+    if (shadowDepthFmt != VK_FORMAT_UNDEFINED) {
+        VkAttachmentDescription att{};
+        att.format = shadowDepthFmt;
+        att.samples = VK_SAMPLE_COUNT_1_BIT;
+        att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        att.finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+        VkAttachmentReference depRef{ 0, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
+        VkSubpassDescription sub{};
+        sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        sub.pDepthStencilAttachment = &depRef;
+
+        VkSubpassDependency deps[2]{};
+        deps[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+        deps[0].dstSubpass = 0;
+        deps[0].srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        deps[0].dstStageMask = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
+        deps[0].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        deps[0].dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        deps[1].srcSubpass = 0;
+        deps[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+        deps[1].srcStageMask = VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        deps[1].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        deps[1].srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        deps[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+
+        VkRenderPassCreateInfo rpci{};
+        rpci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+        rpci.attachmentCount = 1;
+        rpci.pAttachments = &att;
+        rpci.subpassCount = 1;
+        rpci.pSubpasses = &sub;
+        rpci.dependencyCount = 2;
+        rpci.pDependencies = deps;
+        if (ldr.vkCreateRenderPass(vk.dev, &rpci, nullptr, &rpShadow) != VK_SUCCESS) {
+            rpShadow = VK_NULL_HANDLE;
+        }
+    }
+
+    // Offscreen RT + Depth + Framebuffer + Staging + Shadow FB
+    if (!vk.CreateImage(VK_IMAGE_TYPE_2D, offRtFmt, (uint32_t)kCourtyardVerifyW, (uint32_t)kCourtyardVerifyH,
+                        1, 1, 1, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, 0, &offRt) ||
+        !(offRt.view = vk.CreateImageView(offRt.img, VK_IMAGE_VIEW_TYPE_2D, offRtFmt,
+                                          VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1)) ||
+        !vk.CreateImage(VK_IMAGE_TYPE_2D, depthFmt, (uint32_t)kCourtyardVerifyW, (uint32_t)kCourtyardVerifyH,
+                        1, 1, 1, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, 0, &offDepth) ||
+        !(offDepth.view = vk.CreateImageView(offDepth.img, VK_IMAGE_VIEW_TYPE_2D, depthFmt,
+                                             VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1)) ||
+        !vk.CreateBuffer((VkDeviceSize)kCourtyardVerifyW * (VkDeviceSize)kCourtyardVerifyH * 4u,
+                         VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                         &stagingBuf, nullptr)) {
+        failAllRunnable("courtyard_render_failed");
+        cleanupCourt();
+        return;
+    }
+    {
+        VkImageView atts[2] = { offRt.view, offDepth.view };
+        VkFramebufferCreateInfo fci{};
+        fci.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+        fci.renderPass = rpScene;
+        fci.attachmentCount = 2;
+        fci.pAttachments = atts;
+        fci.width = (uint32_t)kCourtyardVerifyW;
+        fci.height = (uint32_t)kCourtyardVerifyH;
+        fci.layers = 1;
+        if (ldr.vkCreateFramebuffer(vk.dev, &fci, nullptr, &offFb) != VK_SUCCESS) {
+            failAllRunnable("courtyard_render_failed");
+            cleanupCourt();
+            return;
+        }
+    }
+
+    if (rpShadow) {
+        if (vk.CreateImage(VK_IMAGE_TYPE_2D, shadowDepthFmt, (uint32_t)kCourtyardVerifyShadowRes,
+                           (uint32_t)kCourtyardVerifyShadowRes, 1, 1, 1,
+                           VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 0, &shadowDepth) &&
+            (shadowDepth.view = vk.CreateImageView(shadowDepth.img, VK_IMAGE_VIEW_TYPE_2D, shadowDepthFmt,
+                                                   VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1)) != VK_NULL_HANDLE) {
+            VkFramebufferCreateInfo fci{};
+            fci.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+            fci.renderPass = rpShadow;
+            fci.attachmentCount = 1;
+            fci.pAttachments = &shadowDepth.view;
+            fci.width = (uint32_t)kCourtyardVerifyShadowRes;
+            fci.height = (uint32_t)kCourtyardVerifyShadowRes;
+            fci.layers = 1;
+            if (ldr.vkCreateFramebuffer(vk.dev, &fci, nullptr, &shadowFb) != VK_SUCCESS) {
+                shadowFb = VK_NULL_HANDLE;
+                vk.DestroyImage(&shadowDepth);
+            }
+        } else {
+            vk.DestroyImage(&shadowDepth);
+        }
+    }
+
+    // Descriptor layouts + Pipeline layouts
+    {
+        VkDescriptorSetLayoutBinding binds[5]{};
+        binds[0] = { 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
+        binds[1] = { 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
+        binds[2] = { 2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
+        binds[3] = { 3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
+        binds[4] = { 4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
+        VkDescriptorSetLayoutCreateInfo dslci{};
+        dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        dslci.bindingCount = 5;
+        dslci.pBindings = binds;
+        VkPipelineLayoutCreateInfo plci{};
+        plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        plci.setLayoutCount = 1;
+        if (ldr.vkCreateDescriptorSetLayout(vk.dev, &dslci, nullptr, &dslCourt) != VK_SUCCESS ||
+            (plci.pSetLayouts = &dslCourt, ldr.vkCreatePipelineLayout(vk.dev, &plci, nullptr, &plCourt) != VK_SUCCESS)) {
+            failAllRunnable("courtyard_render_failed");
+            cleanupCourt();
+            return;
+        }
+    }
+    if (shadowFb != VK_NULL_HANDLE) {
+        VkDescriptorSetLayoutBinding sbind{ 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr };
+        VkDescriptorSetLayoutCreateInfo dslci{};
+        dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        dslci.bindingCount = 1;
+        dslci.pBindings = &sbind;
+        VkPipelineLayoutCreateInfo plci{};
+        plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        plci.setLayoutCount = 1;
+        if (ldr.vkCreateDescriptorSetLayout(vk.dev, &dslci, nullptr, &dslShadow) != VK_SUCCESS ||
+            (plci.pSetLayouts = &dslShadow, ldr.vkCreatePipelineLayout(vk.dev, &plci, nullptr, &plShadow) != VK_SUCCESS)) {
+            if (shadowFb) { ldr.vkDestroyFramebuffer(vk.dev, shadowFb, nullptr); shadowFb = VK_NULL_HANDLE; }
+            vk.DestroyImage(&shadowDepth);
+        }
+    }
+
+    auto createPipe = [&](VkPipelineLayout layout,
+                          const uint32_t* vsWords, size_t vsCount,
+                          const uint32_t* fsWords, size_t fsCount,
+                          VkRenderPass rp, bool depthBias, uint32_t colorAtts,
+                          VkPipeline* outPso) -> bool {
+        VkShaderModule vs = vk.CreateShader(vsWords, vsCount);
+        if (!vs) return false;
+        VkShaderModule fs = vk.CreateShader(fsWords, fsCount);
+        if (!fs) { ldr.vkDestroyShaderModule(vk.dev, vs, nullptr); return false; }
+
+        VkPipelineShaderStageCreateInfo stages[2]{};
+        stages[0] = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vs, "main", nullptr };
+        stages[1] = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fs, "main", nullptr };
+
+        VkVertexInputBindingDescription vbDesc{ 0, (uint32_t)sizeof(SceneVertex), VK_VERTEX_INPUT_RATE_VERTEX };
+        VkVertexInputAttributeDescription vaDesc[4]{
+            { 0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0 },
+            { 1, 0, VK_FORMAT_R32G32B32_SFLOAT, 12 },
+            { 2, 0, VK_FORMAT_R32G32B32_SFLOAT, 24 },
+            { 3, 0, VK_FORMAT_R32G32_SFLOAT, 36 },
+        };
+        VkPipelineVertexInputStateCreateInfo vi{};
+        vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+        vi.vertexBindingDescriptionCount = 1;
+        vi.pVertexBindingDescriptions = &vbDesc;
+        vi.vertexAttributeDescriptionCount = 4;
+        vi.pVertexAttributeDescriptions = vaDesc;
+
+        VkPipelineInputAssemblyStateCreateInfo ia{};
+        ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+        ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+
+        VkViewport defVp{ 0.0f, 0.0f, (float)kCourtyardVerifyW, (float)kCourtyardVerifyH, 0.0f, 1.0f };
+        VkRect2D defSc{ { 0, 0 }, { (uint32_t)kCourtyardVerifyW, (uint32_t)kCourtyardVerifyH } };
+        VkPipelineViewportStateCreateInfo vps{};
+        vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+        vps.viewportCount = 1;
+        vps.pViewports = &defVp;
+        vps.scissorCount = 1;
+        vps.pScissors = &defSc;
+
+        VkPipelineRasterizationStateCreateInfo rs{};
+        rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+        rs.polygonMode = VK_POLYGON_MODE_FILL;
+        rs.cullMode = VK_CULL_MODE_BACK_BIT;
+        rs.frontFace = VK_FRONT_FACE_CLOCKWISE;
+        rs.depthBiasEnable = depthBias ? VK_TRUE : VK_FALSE;
+        if (depthBias) {
+            rs.depthBiasConstantFactor = 1.5f;
+            rs.depthBiasSlopeFactor = 4.0f;
+        }
+        rs.lineWidth = 1.0f;
+
+        VkPipelineMultisampleStateCreateInfo ms{};
+        ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+        VkPipelineDepthStencilStateCreateInfo ds{};
+        ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+        ds.depthTestEnable = VK_TRUE;
+        ds.depthWriteEnable = VK_TRUE;
+        ds.depthCompareOp = VK_COMPARE_OP_LESS;
+
+        VkPipelineColorBlendAttachmentState cba{};
+        cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                             VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+        VkPipelineColorBlendStateCreateInfo cb{};
+        cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+        cb.attachmentCount = colorAtts;
+        cb.pAttachments = colorAtts ? &cba : nullptr;
+
+        VkDynamicState dynStates[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+        VkPipelineDynamicStateCreateInfo dyn{};
+        dyn.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+        dyn.dynamicStateCount = 2;
+        dyn.pDynamicStates = dynStates;
+
+        VkGraphicsPipelineCreateInfo pci{};
+        pci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+        pci.stageCount = 2;
+        pci.pStages = stages;
+        pci.pVertexInputState = &vi;
+        pci.pInputAssemblyState = &ia;
+        pci.pViewportState = &vps;
+        pci.pRasterizationState = &rs;
+        pci.pMultisampleState = &ms;
+        pci.pDepthStencilState = &ds;
+        pci.pColorBlendState = &cb;
+        pci.pDynamicState = &dyn;
+        pci.layout = layout;
+        pci.renderPass = rp;
+
+        VkPipeline p = VK_NULL_HANDLE;
+        VkResult res = ldr.vkCreateGraphicsPipelines(vk.dev, VK_NULL_HANDLE, 1, &pci, nullptr, &p);
+        ldr.vkDestroyShaderModule(vk.dev, vs, nullptr);
+        ldr.vkDestroyShaderModule(vk.dev, fs, nullptr);
+        if (res != VK_SUCCESS) return false;
+        *outPso = p;
+        return true;
+    };
+
+    if (!createPipe(plCourt, kSpvCourtyardVS, sizeof(kSpvCourtyardVS) / sizeof(uint32_t),
+                    kSpvCourtyardFS, sizeof(kSpvCourtyardFS) / sizeof(uint32_t),
+                    rpScene, false, 1, &psoCourt)) {
+        failAllRunnable("courtyard_render_failed");
+        cleanupCourt();
+        return;
+    }
+    if (shadowFb && plShadow &&
+        !createPipe(plShadow, kSpvCourtyardShadowVS, sizeof(kSpvCourtyardShadowVS) / sizeof(uint32_t),
+                    kSpvCourtyardShadowFS, sizeof(kSpvCourtyardShadowFS) / sizeof(uint32_t),
+                    rpShadow, true, 0, &psoShadow)) {
+        ldr.vkDestroyFramebuffer(vk.dev, shadowFb, nullptr); shadowFb = VK_NULL_HANDLE;
+        vk.DestroyImage(&shadowDepth);
+    }
+
+    const bool shadowActive = (shadowFb != VK_NULL_HANDLE && shadowDepth.view != VK_NULL_HANDLE && psoShadow != VK_NULL_HANDLE);
+
+    // Geometry, draws, and UBOs (one per draw so instances do not overwrite each other)
+    CourtyardMeshBundle mesh = BuildCourtyardStaticGeometry(0u);
+    std::vector<SceneDrawBatch> draws;
+    CourtyardLights lights{};
+    BuildCourtyardDrawList(mesh, kVerifyCameraTimeSec, draws, lights);
+    if (draws.empty()) {
+        failAllRunnable("courtyard_render_failed");
+        cleanupCourt();
+        return;
+    }
+
+    if (!vk.CreateBuffer((VkDeviceSize)(mesh.vertices.size() * sizeof(SceneVertex)),
+                         VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                         &vb, mesh.vertices.data()) ||
+        !vk.CreateBuffer((VkDeviceSize)(mesh.indices.size() * sizeof(uint16_t)),
+                         VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                         &ib, mesh.indices.data())) {
+        failAllRunnable("courtyard_render_failed");
+        cleanupCourt();
+        return;
+    }
+
+    float eye[3], tgt[3], up[3];
+    EvaluateCourtyardCamera(kVerifyCameraTimeSec, eye, tgt, up);
+    float camView[16], camProj[16], camVp[16];
+    MatLookAtLH({ eye[0], eye[1], eye[2] }, { tgt[0], tgt[1], tgt[2] }, { up[0], up[1], up[2] }, camView);
+    MatPerspGLLH(0.92f, (float)kCourtyardVerifyW / (float)kCourtyardVerifyH, 0.25f, 80.0f, camProj);
+    MatMul(camView, camProj, camVp);
+
+    Vec3 lightPos = V3Scale(V3Norm({ lights.sunDir[0], lights.sunDir[1], lights.sunDir[2] }), 18.0f);
+    float lightView[16], lightProj[16], lightVp[16];
+    MatLookAtLH(lightPos, { 0.0f, 1.0f, 0.0f }, { 0.0f, 1.0f, 0.0f }, lightView);
+    MatOrthoGLLH(18.0f, 18.0f, 1.0f, 36.0f, lightProj);
+    MatMul(lightView, lightProj, lightVp);
+
+    float sceneData[32]{};
+    sceneData[0] = eye[0]; sceneData[1] = eye[1]; sceneData[2] = eye[2]; sceneData[3] = lights.fogDensity;
+    sceneData[4] = lights.sunDir[0]; sceneData[5] = lights.sunDir[1]; sceneData[6] = lights.sunDir[2];
+    sceneData[8] = lights.sunColor[0]; sceneData[9] = lights.sunColor[1]; sceneData[10] = lights.sunColor[2]; sceneData[11] = 1.0f;
+    sceneData[12] = lights.pt0Pos[0]; sceneData[13] = lights.pt0Pos[1]; sceneData[14] = lights.pt0Pos[2];
+    sceneData[16] = lights.pt0Color[0]; sceneData[17] = lights.pt0Color[1]; sceneData[18] = lights.pt0Color[2]; sceneData[19] = 1.0f;
+    sceneData[20] = lights.pt1Pos[0]; sceneData[21] = lights.pt1Pos[1]; sceneData[22] = lights.pt1Pos[2];
+    sceneData[24] = lights.pt1Color[0]; sceneData[25] = lights.pt1Color[1]; sceneData[26] = lights.pt1Color[2]; sceneData[27] = 1.0f;
+    sceneData[28] = lights.fogColor[0]; sceneData[29] = lights.fogColor[1]; sceneData[30] = lights.fogColor[2]; sceneData[31] = 1.0f;
+
+    if (!vk.CreateBuffer(sizeof(sceneData), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                         &sceneUbo, sceneData)) {
+        failAllRunnable("courtyard_render_failed");
+        cleanupCourt();
+        return;
+    }
+
+    const VkDeviceSize uboAlign = std::max<VkDeviceSize>(64u, vk.props.limits.minUniformBufferOffsetAlignment);
+    const VkDeviceSize objStride = ((224u + uboAlign - 1u) / uboAlign) * uboAlign;
+    std::vector<uint8_t> objBytes(objStride * draws.size(), 0);
+    for (size_t i = 0; i < draws.size(); i++) {
+        const auto& dr = draws[i];
+        float mvp[16], lmvp[16];
+        MatMul(dr.model, camVp, mvp);
+        MatMul(dr.model, lightVp, lmvp);
+        float* u = reinterpret_cast<float*>(objBytes.data() + i * (size_t)objStride);
+        std::memcpy(u + 0, mvp, 64);
+        std::memcpy(u + 16, dr.model, 64);
+        std::memcpy(u + 32, lmvp, 64);
+        u[48] = dr.roughness;
+        u[49] = dr.metallic;
+        u[50] = (float)kCourtyardVerifyShadowRes;
+        u[51] = shadowActive ? 1.0f : 0.0f;
+        u[52] = dr.tint[0];
+        u[53] = dr.tint[1];
+        u[54] = dr.tint[2];
+        u[55] = dr.emissive;
+    }
+    if (!vk.CreateBuffer((VkDeviceSize)objBytes.size(), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                         &objUboBuf, objBytes.data())) {
+        failAllRunnable("courtyard_render_failed");
+        cleanupCourt();
+        return;
+    }
+
+    // Upload Material Textures
+    auto uploadTex = [&](VkImageObj* out, VkFormat fmt, const std::vector<uint8_t>& bytes) -> bool {
+        if (!vk.CreateImage(VK_IMAGE_TYPE_2D, fmt, (uint32_t)kCourtyardVerifyTexRes, (uint32_t)kCourtyardVerifyTexRes,
+                            1, 1, 1, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 0, out)) {
+            return false;
+        }
+        if (!vk.UploadSubresource(out->img, VK_IMAGE_LAYOUT_UNDEFINED, 0, 0,
+                                  (uint32_t)kCourtyardVerifyTexRes, (uint32_t)kCourtyardVerifyTexRes, 1,
+                                  bytes.data(), bytes.size())) {
+            vk.DestroyImage(out);
+            return false;
+        }
+        out->view = vk.CreateImageView(out->img, VK_IMAGE_VIEW_TYPE_2D, fmt,
+                                       VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1);
+        if (!out->view) {
+            vk.DestroyImage(out);
+            return false;
+        }
+        if (totalUploads) (*totalUploads)++;
+        return true;
+    };
+
+    bool needMode[MODE_INTERACTIVE_COUNT]{};
+    for (const auto& sp : specs) {
+        if (IsCourtyardCaseEnabled(opt, sp.caseName) && vkModeSupported(sp))
+            needMode[sp.texMode] = true;
+    }
+    bool modeUploadFailed[MODE_INTERACTIVE_COUNT]{};
+
+    for (int mat = 0; mat < MAT_COUNT; mat++) {
+        std::vector<uint8_t> albedo, normal;
+        BuildCourtyardMaterialTextures((CourtyardMaterialId)mat, kCourtyardVerifyTexRes, 0u, albedo, normal);
+        if (!uploadTex(&ctDiff[mat][MODE_RAW], VK_FORMAT_R8G8B8A8_UNORM, albedo) ||
+            !uploadTex(&ctNorm[mat][MODE_RAW], VK_FORMAT_R8G8B8A8_UNORM, normal)) {
+            failAllRunnable("courtyard_render_failed");
+            cleanupCourt();
+            return;
+        }
+        for (const auto& sp : specs) {
+            if (!needMode[sp.texMode]) continue;
+            if (sp.texMode == MODE_BC5) {
+                std::vector<uint8_t> enc = EncodeImageBCn(MODE_BC5, normal, kCourtyardVerifyTexRes, kCourtyardVerifyTexRes);
+                if (!uploadTex(&ctNorm[mat][MODE_BC5], VK_FORMAT_BC5_UNORM_BLOCK, enc))
+                    modeUploadFailed[MODE_BC5] = true;
+            } else {
+                std::vector<uint8_t> enc = EncodeImageBCn(sp.texMode, albedo, kCourtyardVerifyTexRes, kCourtyardVerifyTexRes);
+                if (!uploadTex(&ctDiff[mat][sp.texMode], vkFmtForMode(sp.texMode), enc))
+                    modeUploadFailed[sp.texMode] = true;
+            }
+        }
+    }
+
+    // Descriptor Pool + Per-Draw Descriptor Sets
+    std::vector<VkDescriptorSet> dsCourt(draws.size(), VK_NULL_HANDLE);
+    std::vector<VkDescriptorSet> dsShadow(draws.size(), VK_NULL_HANDLE);
+    {
+        uint32_t dc = (uint32_t)draws.size();
+        VkDescriptorPoolSize poolSizes[2] = {
+            { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, dc * 3u + 8u },
+            { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, dc * 3u + 8u },
+        };
+        VkDescriptorPoolCreateInfo dpci{};
+        dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        dpci.maxSets = dc * 2u + 4u;
+        dpci.poolSizeCount = 2;
+        dpci.pPoolSizes = poolSizes;
+        if (ldr.vkCreateDescriptorPool(vk.dev, &dpci, nullptr, &descPool) != VK_SUCCESS) {
+            failAllRunnable("courtyard_render_failed");
+            cleanupCourt();
+            return;
+        }
+        for (size_t i = 0; i < draws.size(); i++) {
+            VkDescriptorSetAllocateInfo ai{};
+            ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+            ai.descriptorPool = descPool;
+            ai.descriptorSetCount = 1;
+            ai.pSetLayouts = &dslCourt;
+            if (ldr.vkAllocateDescriptorSets(vk.dev, &ai, &dsCourt[i]) != VK_SUCCESS) {
+                failAllRunnable("courtyard_render_failed");
+                cleanupCourt();
+                return;
+            }
+            VkDescriptorBufferInfo sbi{ sceneUbo.buf, 0, sizeof(sceneData) };
+            VkDescriptorBufferInfo obi{ objUboBuf.buf, (VkDeviceSize)i * objStride, 224 };
+            VkWriteDescriptorSet uboWrites[2]{};
+            uboWrites[0] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsCourt[i], 0, 0, 1,
+                             VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &sbi, nullptr };
+            uboWrites[1] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsCourt[i], 1, 0, 1,
+                             VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &obi, nullptr };
+            ldr.vkUpdateDescriptorSets(vk.dev, 2, uboWrites, 0, nullptr);
+
+            if (shadowActive && dslShadow) {
+                ai.pSetLayouts = &dslShadow;
+                if (ldr.vkAllocateDescriptorSets(vk.dev, &ai, &dsShadow[i]) != VK_SUCCESS) {
+                    failAllRunnable("courtyard_render_failed");
+                    cleanupCourt();
+                    return;
+                }
+                VkWriteDescriptorSet swr{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsShadow[i], 1, 0, 1,
+                                          VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &obi, nullptr };
+                ldr.vkUpdateDescriptorSets(vk.dev, 1, &swr, 0, nullptr);
+            }
+        }
+    }
+
+    auto renderVkCourtyard = [&](TexMode mode, std::vector<float>* outRgba) -> bool {
+        if (!outRgba) return false;
+        for (size_t i = 0; i < draws.size(); i++) {
+            int mat = draws[i].mat;
+            if (mat < 0 || mat >= MAT_COUNT) mat = 0;
+            TexMode dm = (mode == MODE_BC5) ? MODE_RAW : mode;
+            TexMode nm = (mode == MODE_BC5) ? MODE_BC5 : MODE_RAW;
+            VkImageView diffV = ctDiff[mat][dm].view;
+            VkImageView normV = ctNorm[mat][nm].view;
+            VkImageView shadV = shadowActive ? shadowDepth.view : rt.dummy2d.view;
+            if (!diffV || !normV || !shadV) return false;
+
+            VkDescriptorImageInfo ii[3] = {
+                { linearSampler, diffV, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+                { linearSampler, normV, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+                { shadowSampler, shadV, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+            };
+            VkWriteDescriptorSet wr[3]{};
+            for (int k = 0; k < 3; k++) {
+                wr[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                wr[k].dstSet = dsCourt[i];
+                wr[k].dstBinding = (uint32_t)(2 + k);
+                wr[k].descriptorCount = 1;
+                wr[k].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                wr[k].pImageInfo = &ii[k];
+            }
+            ldr.vkUpdateDescriptorSets(vk.dev, 3, wr, 0, nullptr);
+        }
+
+        if (!vk.BeginCmd()) return false;
+        VkDeviceSize vbOff = 0;
+        ldr.vkCmdBindVertexBuffers(vk.cmd, 0, 1, &vb.buf, &vbOff);
+        ldr.vkCmdBindIndexBuffer(vk.cmd, ib.buf, 0, VK_INDEX_TYPE_UINT16);
+
+        if (shadowActive) {
+            VkClearValue depthClear{};
+            depthClear.depthStencil = { 1.0f, 0 };
+            VkRenderPassBeginInfo rp{};
+            rp.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+            rp.renderPass = rpShadow;
+            rp.framebuffer = shadowFb;
+            rp.renderArea = { { 0, 0 }, { (uint32_t)kCourtyardVerifyShadowRes, (uint32_t)kCourtyardVerifyShadowRes } };
+            rp.clearValueCount = 1;
+            rp.pClearValues = &depthClear;
+            VkViewport svp{ 0.0f, 0.0f, (float)kCourtyardVerifyShadowRes, (float)kCourtyardVerifyShadowRes, 0.0f, 1.0f };
+            VkRect2D ssc{ { 0, 0 }, { (uint32_t)kCourtyardVerifyShadowRes, (uint32_t)kCourtyardVerifyShadowRes } };
+            ldr.vkCmdBeginRenderPass(vk.cmd, &rp, VK_SUBPASS_CONTENTS_INLINE);
+            ldr.vkCmdSetViewport(vk.cmd, 0, 1, &svp);
+            ldr.vkCmdSetScissor(vk.cmd, 0, 1, &ssc);
+            ldr.vkCmdBindPipeline(vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, psoShadow);
+            for (size_t i = 0; i < draws.size(); i++) {
+                if (!draws[i].castShadow) continue;
+                ldr.vkCmdBindDescriptorSets(vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, plShadow, 0, 1, &dsShadow[i], 0, nullptr);
+                ldr.vkCmdDrawIndexed(vk.cmd, draws[i].indexCount, 1, draws[i].indexOffset, 0, 0);
+            }
+            ldr.vkCmdEndRenderPass(vk.cmd);
+        }
+
+        VkClearValue clears[2]{};
+        clears[0].color = { { lights.fogColor[0], lights.fogColor[1], lights.fogColor[2], 1.0f } };
+        clears[1].depthStencil = { 1.0f, 0 };
+        VkRenderPassBeginInfo rp{};
+        rp.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        rp.renderPass = rpScene;
+        rp.framebuffer = offFb;
+        rp.renderArea = { { 0, 0 }, { (uint32_t)kCourtyardVerifyW, (uint32_t)kCourtyardVerifyH } };
+        rp.clearValueCount = 2;
+        rp.pClearValues = clears;
+        VkViewport vp{ 0.0f, 0.0f, (float)kCourtyardVerifyW, (float)kCourtyardVerifyH, 0.0f, 1.0f };
+        VkRect2D sc{ { 0, 0 }, { (uint32_t)kCourtyardVerifyW, (uint32_t)kCourtyardVerifyH } };
+        ldr.vkCmdBeginRenderPass(vk.cmd, &rp, VK_SUBPASS_CONTENTS_INLINE);
+        ldr.vkCmdSetViewport(vk.cmd, 0, 1, &vp);
+        ldr.vkCmdSetScissor(vk.cmd, 0, 1, &sc);
+        ldr.vkCmdBindPipeline(vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, psoCourt);
+        for (size_t i = 0; i < draws.size(); i++) {
+            ldr.vkCmdBindDescriptorSets(vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, plCourt, 0, 1, &dsCourt[i], 0, nullptr);
+            ldr.vkCmdDrawIndexed(vk.cmd, draws[i].indexCount, 1, draws[i].indexOffset, 0, 0);
+        }
+        ldr.vkCmdEndRenderPass(vk.cmd);
+
+        VkBufferImageCopy bic{};
+        bic.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+        bic.imageExtent = { (uint32_t)kCourtyardVerifyW, (uint32_t)kCourtyardVerifyH, 1 };
+        ldr.vkCmdCopyImageToBuffer(vk.cmd, offRt.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, stagingBuf.buf, 1, &bic);
+        if (!vk.FlushAndWait()) return false;
+
+        const size_t byteLen = (size_t)kCourtyardVerifyW * (size_t)kCourtyardVerifyH * 4u;
+        std::vector<uint8_t> raw(byteLen, 0);
+        void* p = nullptr;
+        if (!ldr.vkMapMemory || ldr.vkMapMemory(vk.dev, stagingBuf.mem, 0, byteLen, 0, &p) != VK_SUCCESS || !p) {
+            return false;
+        }
+        std::memcpy(raw.data(), p, byteLen);
+        ldr.vkUnmapMemory(vk.dev, stagingBuf.mem);
+
+        std::vector<uint8_t> flipped = FlipRgba8Vertical(raw.data(), kCourtyardVerifyW, kCourtyardVerifyH);
+        *outRgba = (offRtFmt == VK_FORMAT_B8G8R8A8_UNORM)
+            ? Bgra8BytesToFloatRgba(flipped.data(), kCourtyardVerifyW, kCourtyardVerifyH)
+            : Rgba8BytesToFloatRgba(flipped.data(), kCourtyardVerifyW, kCourtyardVerifyH);
+        return !outRgba->empty();
+    };
+
+    if (progress) progress->SetActiveLabel("courtyard_ref", "render");
+    std::vector<float> refRgba;
+    bool refOk = renderVkCourtyard(MODE_RAW, &refRgba);
+
+    for (const auto& sp : specs) {
+        if (!IsCourtyardCaseEnabled(opt, sp.caseName)) continue;
+        if (!vkModeSupported(sp)) {
+            recordRow(MakeCourtyardSkippedRow(sp, "vk_unsupported_format"), false);
+            continue;
+        }
+        if (progress) progress->BeginCase(sp.caseName, sp.diagFmt, "render");
+        if (contentHash) *contentHash = VkFnv1aStr(*contentHash, sp.caseName);
+        if (modeUploadFailed[sp.texMode]) {
+            recordRow(MakeCourtyardFailedRow(sp, "courtyard_render_failed"), true);
+            continue;
+        }
+        double t0 = CourtyardSteadyNowMs();
+        if (!refOk) {
+            recordRow(MakeCourtyardFailedRow(sp, "courtyard_render_failed", (int)std::round(CourtyardSteadyNowMs() - t0)), true);
+            continue;
+        }
+        std::vector<float> gpuRgba;
+        bool gpuOk = renderVkCourtyard(sp.texMode, &gpuRgba);
+        int durMs = (int)std::round(CourtyardSteadyNowMs() - t0);
+        if (!gpuOk) {
+            recordRow(MakeCourtyardFailedRow(sp, "courtyard_render_failed", durMs), true);
+            continue;
+        }
+        ResultRow r = EvaluateCourtyardComparison(
+            sp, refRgba.data(), gpuRgba.data(),
+            kCourtyardVerifyW, kCourtyardVerifyH, durMs,
+            "vk", VariantArchTag(), opt.dump_png);
+        recordRow(r, true);
+    }
+
+    cleanupCourt();
 }
 
 // =========================================================================

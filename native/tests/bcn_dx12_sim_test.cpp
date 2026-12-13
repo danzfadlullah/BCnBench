@@ -163,7 +163,7 @@ int main() {
         assert(bcn::ExitCode(0, reqSkipped) == 2);
 
         bool sawPhase0 = false, saw1MNotRun = false, sawPhase7 = false, sawPhase8 = false, sawPhase8Dgc = false;
-        bool sawPhase8VrsDraw = false, sawPhase9Pso = false, sawPhase10Bc = false;
+        bool sawPhase8VrsDraw = false, sawPhase9Pso = false, sawPhase10Bc = false, sawCourtyardBc7 = false;
         for (const auto& l : lines) {
             if (l.find("case=sim_phase0_device ") != std::string::npos && l.find("skipped=1 reason=device_unavailable") != std::string::npos) sawPhase0 = true;
             if (l.find("case=sim_phase1_heap_1m ") != std::string::npos && l.find("not_run=1") != std::string::npos) saw1MNotRun = true;
@@ -173,8 +173,9 @@ int main() {
             if (l.find("case=sim_phase8_vrs_draw ") != std::string::npos && l.find("skipped=1 reason=device_unavailable") != std::string::npos) sawPhase8VrsDraw = true;
             if (l.find("case=sim_phase9_pso_cache_burst ") != std::string::npos && l.find("skipped=1 reason=device_unavailable") != std::string::npos) sawPhase9Pso = true;
             if (l.find("case=sim_phase10_panprobe_bc_perf ") != std::string::npos && l.find("skipped=1 reason=device_unavailable") != std::string::npos) sawPhase10Bc = true;
+            if (l.find("case=courtyard_bc7 ") != std::string::npos && l.find("skipped=1 reason=device_unavailable") != std::string::npos) sawCourtyardBc7 = true;
         }
-        assert(sawPhase0 && saw1MNotRun && sawPhase7 && sawPhase8 && sawPhase8Dgc && sawPhase8VrsDraw && sawPhase9Pso && sawPhase10Bc);
+        assert(sawPhase0 && saw1MNotRun && sawPhase7 && sawPhase8 && sawPhase8Dgc && sawPhase8VrsDraw && sawPhase9Pso && sawPhase10Bc && sawCourtyardBc7);
     }
 
     // 4. Validate --sim= x --formats= intersection filtering

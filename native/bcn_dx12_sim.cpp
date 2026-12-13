@@ -3,6 +3,7 @@
 #include <chrono>
 #include "bcn_bench_verify.hpp"
 #include "bcn_core.hpp"
+#include "bcn_courtyard_verify.hpp"
 #include "bcn_dx12_dxil.hpp"
 #include "bcn_panprobe.hpp"
 #include "bcn_verify.hpp"
@@ -386,6 +387,14 @@ void AppendDeviceUnavailableSimRows(const Options& opt,
         emitPp("sim_phase10_panprobe_large_draw", "PP_LARGE_DRAW", "Index32_MultiDraw");
         emitPp("sim_phase10_panprobe_tess_perf", "PP_TESS_PERF", "QuadFracEven_LowHigh");
         emitPp("sim_phase10_panprobe_bc_perf", "PP_BC_PERF", "MipChain_ColdWarmBC");
+    }
+
+    if (IsCourtyardVerifyEnabled(opt)) {
+        for (const auto& sp : CourtyardVerifySpecs()) {
+            if (!IsCourtyardCaseEnabled(opt, sp.caseName)) continue;
+            ResultRow r = MakeCourtyardSkippedRow(sp, "device_unavailable");
+            recordRow(r, true);
+        }
     }
 }
 

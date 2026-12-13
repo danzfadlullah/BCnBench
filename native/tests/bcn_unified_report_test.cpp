@@ -155,8 +155,8 @@ int main() {
             assert(r.skipped && r.reason == "device_unavailable");
             assert(IsPure7BitAscii(bcn::FormatResult(r)));
         });
-        assert(d9Total == 13);
-        assert(d9ReqSkip == 3); // D9-0, D9-1, D9-2 mandatory; D9-3/D9-4/D9-5/D9-6 optional/info
+        assert(d9Total == 17);
+        assert(d9ReqSkip == 6); // D9-0, D9-1, D9-2 + Courtyard BC1/BC3/BC5 mandatory; D9-3..D9-6 + Courtyard BC7 optional
 
         int d11ReqSkip = 0, d11Total = 0;
         bcn::AppendDx11DeviceUnavailableRows(opt, [&](const bcn::ResultRow& r, bool req) {
@@ -165,8 +165,30 @@ int main() {
             assert(r.skipped && r.reason == "device_unavailable");
             assert(IsPure7BitAscii(bcn::FormatResult(r)));
         });
-        assert(d11Total == 20);
-        assert(d11ReqSkip == 5); // D11-0, D11-1, D11-2, D11-3 indirect, D11-6 dynmap mandatory
+        assert(d11Total == 24);
+        assert(d11ReqSkip == 9); // D11-0, D11-1, D11-2, D11-3 indirect, D11-6 dynmap + 4 Courtyard rows mandatory
+
+        int glTotal = 0, glCourt = 0, vkTotal = 0, vkCourt = 0;
+        bcn::AppendGlDeviceUnavailableRows(opt, [&](const bcn::ResultRow& r, bool req) {
+            glTotal++;
+            if (r.case_name.rfind("courtyard_bc", 0) == 0) {
+                glCourt++;
+                assert(!req);
+                assert(r.mode == "courtyard");
+            }
+            assert(r.skipped && r.reason == "device_unavailable");
+        });
+        bcn::AppendVkDeviceUnavailableRows(opt, [&](const bcn::ResultRow& r, bool req) {
+            vkTotal++;
+            if (r.case_name.rfind("courtyard_bc", 0) == 0) {
+                vkCourt++;
+                assert(!req);
+                assert(r.mode == "courtyard");
+            }
+            assert(r.skipped && r.reason == "device_unavailable");
+        });
+        assert(glTotal == 12 && glCourt == 4);
+        assert(vkTotal == 12 && vkCourt == 4);
     }
     {
         char arg0[] = "BCnBench";
@@ -222,6 +244,20 @@ int main() {
         std::string unifiedPp = bcn::FormatUnifiedSuiteReport({ p11 }, "x64", false);
         assert(IsPure7BitAscii(unifiedPp));
         assert(unifiedPp.find("PanProbe  : draw_params=PASS(2ms) bc_perf=PASS(5ms)\r\n") != std::string::npos);
+
+        const std::string courtResult =
+            "BCn Bench x64 1.0.0 api=dx9 arch=x64 adapter=Mali-G615 mode=full rt=auto\r\n"
+            "RESULT case=courtyard_bc1 fmt=BC1_UNORM vke=BC1_RGBA_UNORM_BLOCK size=256x256 mips=1 layers=1 mode=courtyard raw=0.020..0.960 ok=1 max_delta=0.0190 limit=0.0600 ms=14\r\n"
+            "RESULT case=courtyard_bc3 fmt=BC3_UNORM vke=BC3_UNORM_BLOCK size=256x256 mips=1 layers=1 mode=courtyard raw=0.020..0.960 ok=0 max_delta=0.1200 limit=0.0600 reason=courtyard_delta_exceeded ms=18\r\n"
+            "RESULT case=courtyard_bc7 fmt=BC7_UNORM vke=BC7_UNORM_BLOCK size=256x256 mips=1 layers=1 mode=courtyard skipped=1 reason=dx9_unsupported_format\r\n"
+            "SUMMARY pass=1 fail=1 skipped=1 limited=0 uploads=3 exit=1\r\n";
+        bcn::ParsedApiResult pCourt = bcn::ParseApiResultText("DX9", courtResult, true, true, 1);
+        assert(pCourt.courtyardNote.find("bc1=PASS(14ms,0.0190)") != std::string::npos);
+        assert(pCourt.courtyardNote.find("bc3=FAIL(courtyard_delta_exceeded,18ms,0.1200)") != std::string::npos);
+        assert(pCourt.courtyardNote.find("bc7=SKIP(dx9_unsupported_format)") != std::string::npos);
+        std::string unifiedCourt = bcn::FormatUnifiedSuiteReport({ pCourt }, "x64", false);
+        assert(IsPure7BitAscii(unifiedCourt));
+        assert(unifiedCourt.find("Courtyard : bc1=PASS(14ms,0.0190) bc3=FAIL(courtyard_delta_exceeded,18ms,0.1200) bc7=SKIP(dx9_unsupported_format)\r\n") != std::string::npos);
     }
 
     // 8. Bug 1 regression: multi-word adapter names are preserved intact in RESULT -> Unified Report

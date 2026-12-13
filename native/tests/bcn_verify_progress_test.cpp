@@ -5,6 +5,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 
 static bool IsPureAsciiLine(const std::string& s) {
@@ -137,17 +138,37 @@ int main() {
 
     assert(bcn::ParseIncrementalResultLine("# summary pass=10 fail=0", &cname, &fmtStr, &ok, &failed, &skipped, &notRun) == false);
 
-    // 7. EstimateVerificationTotals sanity across APIs (incl. PanProbe full, --sim=panprobe, and --quick)
+    // 7. EstimateVerificationTotals sanity across APIs (incl. PanProbe, Courtyard, --sim=panprobe, and --quick)
     {
         bcn::Options opt{};
         opt.full = true;
-        int est9 = 0, est11 = 0, est12 = 0;
+        int est9 = 0, est11 = 0, est12 = 0, estGl = 0, estVk = 0;
         int fmt9[bcn::DIAG_COUNT]{}, fmt11[bcn::DIAG_COUNT]{}, fmt12[bcn::DIAG_COUNT]{};
         bcn::EstimateVerificationTotals(opt, bcn::API_DX9, &est9, fmt9);
         bcn::EstimateVerificationTotals(opt, bcn::API_DX11, &est11, fmt11);
         bcn::EstimateVerificationTotals(opt, bcn::API_DX12, &est12, fmt12);
-        assert(est9 == 45 && est11 == 72 && est12 == 75);
+        bcn::EstimateVerificationTotals(opt, bcn::API_GL, &estGl, nullptr);
+        bcn::EstimateVerificationTotals(opt, bcn::API_VK, &estVk, nullptr);
+        assert(est9 == 49 && est11 == 76 && est12 == 79);
+        assert(estGl == 62 && estVk == 62);
         assert(fmt11[bcn::DIAG_BC1] > 0 && fmt11[bcn::DIAG_BC6H] > 0 && fmt11[bcn::DIAG_BC7] > 0);
+
+        bcn::Options optNoCourt = opt;
+        setenv("BCNBENCH_NO_COURTYARD", "1", 1);
+        int est9Off = 0, est11Off = 0, estGlOff = 0;
+        bcn::EstimateVerificationTotals(optNoCourt, bcn::API_DX9, &est9Off, nullptr);
+        bcn::EstimateVerificationTotals(optNoCourt, bcn::API_DX11, &est11Off, nullptr);
+        bcn::EstimateVerificationTotals(optNoCourt, bcn::API_GL, &estGlOff, nullptr);
+        unsetenv("BCNBENCH_NO_COURTYARD");
+        assert(est9Off == 45 && est11Off == 72 && estGlOff == 58);
+
+        bcn::Options optCourtOnly{};
+        optCourtOnly.verify = true;
+        optCourtOnly.formats = "courtyard";
+        int estCourt = 0;
+        bcn::EstimateVerificationTotals(optCourtOnly, bcn::API_DX11, &estCourt, nullptr);
+        // 4 courtyard cases + 22 DX11 sim/panprobe rows (matching EstimateVerificationTotals design)
+        assert(estCourt == 26);
 
         bcn::Options optPp{};
         optPp.verify = true;

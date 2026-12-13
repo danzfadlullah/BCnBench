@@ -6,6 +6,7 @@
 #include <d3dcompiler.h>
 
 #include "bcn_dx9.hpp"
+#include "bcn_courtyard_verify.hpp"
 #include "bcn_diag.hpp"
 #include "bcn_dxvk_d3d9.hpp"
 #include "bcn_dxvk_env.hpp"
@@ -17,6 +18,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -758,6 +760,11 @@ static bool UploadDx9Tex2DMip(IDirect3DTexture9* tex, UINT level, const uint8_t*
     tex->UnlockRect(level);
     return true;
 }
+
+static void RunDx9CourtyardValidation(IDirect3D9* d3d, IDirect3DDevice9* dev, D3DFORMAT adapterFmt,
+                                      const Options& opt, uint32_t* contentHash, int* totalUploads,
+                                      std::function<void(ResultRow, bool)> recordRow,
+                                      VerifyProgressTracker* progress);
 
 int RunVerificationDx9(const Options& opt, const char* out_path,
                        VerifySummary* summary_out,
@@ -1535,6 +1542,8 @@ int RunVerificationDx9(const Options& opt, const char* out_path,
         &diag,
         progress);
 
+    RunDx9CourtyardValidation(d3d, dev, dm.Format, opt, &contentHash, &totalUploads, recordRow, progress);
+
     char metaBuf[128];
     std::snprintf(metaBuf, sizeof(metaBuf), "# content=fnv1a:%08x uploads=%d", (unsigned)contentHash, totalUploads);
     emitLine(metaBuf);
@@ -2129,6 +2138,258 @@ static void Dx9RenderCourtyardInternal(Dx9BenchImpl* m, float sceneTimeSec, TexM
     m->dev->SetTexture(0, nullptr);
     m->dev->SetTexture(1, nullptr);
     m->dev->EndScene();
+}
+
+static void RunDx9CourtyardValidation(IDirect3D9* d3d, IDirect3DDevice9* dev, D3DFORMAT adapterFmt,
+                                      const Options& opt, uint32_t* contentHash, int* totalUploads,
+                                      std::function<void(ResultRow, bool)> recordRow,
+                                      VerifyProgressTracker* progress) {
+    if (!IsCourtyardVerifyEnabled(opt) || !d3d || !dev) return;
+
+    const auto& specs = CourtyardVerifySpecs();
+    bool anyRunnable = false;
+    bool needMode[MODE_INTERACTIVE_COUNT]{};
+    bool capOkMode[MODE_INTERACTIVE_COUNT]{};
+    auto dx9FmtForMode = [&](TexMode mode) -> D3DFORMAT {
+        switch (mode) {
+            case MODE_BC1: return D3DFMT_DXT1;
+            case MODE_BC3: return D3DFMT_DXT5;
+            case MODE_BC5: return D3DFMT_ATI2;
+            default:       return D3DFMT_UNKNOWN;
+        }
+    };
+
+    for (const auto& sp : specs) {
+        if (!IsCourtyardCaseEnabled(opt, sp.caseName)) continue;
+        if (sp.texMode == MODE_BC7) {
+            if (progress) progress->BeginCase(sp.caseName, sp.diagFmt, "courtyard");
+            recordRow(MakeCourtyardSkippedRow(sp, "dx9_unsupported_format"), false);
+            continue;
+        }
+        bool capOk = CheckDx9TexFormat(d3d, adapterFmt, dx9FmtForMode(sp.texMode), false);
+        capOkMode[sp.texMode] = capOk;
+        if (!capOk && !opt.force_bc) {
+            if (progress) progress->BeginCase(sp.caseName, sp.diagFmt, "courtyard");
+            recordRow(MakeCourtyardFailedRow(sp, "required_format_unsupported"), true);
+        } else {
+            needMode[sp.texMode] = true;
+            anyRunnable = true;
+        }
+    }
+    if (!anyRunnable) return;
+
+    if (progress) progress->BeginCase("courtyard_ref", -1, "init");
+
+    Dx9BenchImpl m{};
+    m.d3d = d3d;
+    m.dev = dev;
+    m.scene = SCENE_COURTYARD;
+    m.width = kCourtyardVerifyW;
+    m.height = kCourtyardVerifyH;
+    m.texSeed = kDefaultTexSeed;
+
+    IDirect3DSurface9* rtSurf = nullptr;
+    IDirect3DSurface9* dsSurf = nullptr;
+    IDirect3DSurface9* sysSurf = nullptr;
+    IDirect3DSurface9* prevRt = nullptr;
+    IDirect3DSurface9* prevDs = nullptr;
+    dev->GetRenderTarget(0, &prevRt);
+    dev->GetDepthStencilSurface(&prevDs);
+
+    PFN_D3DCompile9 pCompile = LoadD3DCompile9();
+    bool setupOk = (pCompile != nullptr) &&
+        SUCCEEDED(dev->CreateRenderTarget((UINT)kCourtyardVerifyW, (UINT)kCourtyardVerifyH, D3DFMT_A8R8G8B8,
+                                          D3DMULTISAMPLE_NONE, 0, FALSE, &rtSurf, nullptr)) &&
+        SUCCEEDED(dev->CreateDepthStencilSurface((UINT)kCourtyardVerifyW, (UINT)kCourtyardVerifyH, D3DFMT_D24S8,
+                                                 D3DMULTISAMPLE_NONE, 0, TRUE, &dsSurf, nullptr)) &&
+        SUCCEEDED(dev->CreateOffscreenPlainSurface((UINT)kCourtyardVerifyW, (UINT)kCourtyardVerifyH, D3DFMT_A8R8G8B8,
+                                                   D3DPOOL_SYSTEMMEM, &sysSurf, nullptr));
+
+    D3DCAPS9 devCaps{};
+    if (setupOk) d3d->GetDeviceCaps(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, &devCaps);
+    bool canSm3 = setupOk &&
+        (D3DSHADER_VERSION_MAJOR(devCaps.VertexShaderVersion) >= 3) &&
+        (D3DSHADER_VERSION_MAJOR(devCaps.PixelShaderVersion) >= 3);
+    D3DFORMAT chosenShadowFmt = D3DFMT_UNKNOWN;
+    if (canSm3) {
+        auto trySh = [&](D3DFORMAT rf) -> bool {
+            return SUCCEEDED(d3d->CheckDeviceFormat(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, adapterFmt,
+                                                    D3DUSAGE_RENDERTARGET, D3DRTYPE_TEXTURE, rf));
+        };
+        if (trySh(D3DFMT_R32F)) chosenShadowFmt = D3DFMT_R32F;
+        else if (trySh(D3DFMT_G16R16F)) chosenShadowFmt = D3DFMT_G16R16F;
+        else if (trySh(D3DFMT_A8R8G8B8)) chosenShadowFmt = D3DFMT_A8R8G8B8;
+    }
+    bool useSm3 = canSm3 && (chosenShadowFmt != D3DFMT_UNKNOWN);
+    if (setupOk) {
+        const char* hlslSrc = useSm3 ? kDx9CourtyardSm3Hlsl : kDx9CourtyardSm2Hlsl;
+        const char* vsTgt = useSm3 ? "vs_3_0" : "vs_2_0";
+        const char* psTgt = useSm3 ? "ps_3_0" : "ps_2_0";
+        ID3DBlob* vsB = nullptr; ID3DBlob* psB = nullptr; ID3DBlob* errB = nullptr;
+        HRESULT hVs = pCompile(hlslSrc, std::strlen(hlslSrc), nullptr, nullptr, nullptr, "VSMain", vsTgt, 0, 0, &vsB, &errB);
+        if (errB) { errB->Release(); errB = nullptr; }
+        HRESULT hPs = pCompile(hlslSrc, std::strlen(hlslSrc), nullptr, nullptr, nullptr, "PSMain", psTgt, 0, 0, &psB, &errB);
+        if (errB) { errB->Release(); errB = nullptr; }
+        D3DVERTEXELEMENT9 elems[] = {
+            { 0, 0,  D3DDECLTYPE_FLOAT3, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0 },
+            { 0, 12, D3DDECLTYPE_FLOAT3, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_NORMAL,   0 },
+            { 0, 24, D3DDECLTYPE_FLOAT3, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TANGENT,  0 },
+            { 0, 36, D3DDECLTYPE_FLOAT2, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 0 },
+            D3DDECL_END()
+        };
+        if (FAILED(hVs) || !vsB || FAILED(hPs) || !psB ||
+            FAILED(dev->CreateVertexShader(reinterpret_cast<const DWORD*>(vsB->GetBufferPointer()), &m.vs)) ||
+            FAILED(dev->CreatePixelShader(reinterpret_cast<const DWORD*>(psB->GetBufferPointer()), &m.ps)) ||
+            FAILED(dev->CreateVertexDeclaration(elems, &m.decl))) {
+            setupOk = false;
+        }
+        if (vsB) vsB->Release();
+        if (psB) psB->Release();
+    }
+
+    if (setupOk && useSm3) {
+        ID3DBlob* svsB = nullptr; ID3DBlob* spsB = nullptr; ID3DBlob* errB = nullptr;
+        HRESULT h1 = pCompile(kDx9CourtyardShadowHlsl, std::strlen(kDx9CourtyardShadowHlsl), nullptr, nullptr, nullptr,
+                              "ShadowVSMain", "vs_3_0", 0, 0, &svsB, &errB);
+        if (errB) { errB->Release(); errB = nullptr; }
+        HRESULT h2 = pCompile(kDx9CourtyardShadowHlsl, std::strlen(kDx9CourtyardShadowHlsl), nullptr, nullptr, nullptr,
+                              "ShadowPSMain", "ps_3_0", 0, 0, &spsB, &errB);
+        if (errB) { errB->Release(); errB = nullptr; }
+        m.useSm3Shadow = SUCCEEDED(h1) && svsB && SUCCEEDED(h2) && spsB &&
+            SUCCEEDED(dev->CreateVertexShader(reinterpret_cast<const DWORD*>(svsB->GetBufferPointer()), &m.shadowVs)) &&
+            SUCCEEDED(dev->CreatePixelShader(reinterpret_cast<const DWORD*>(spsB->GetBufferPointer()), &m.shadowPs)) &&
+            SUCCEEDED(dev->CreateTexture((UINT)kCourtyardVerifyShadowRes, (UINT)kCourtyardVerifyShadowRes,
+                                         1, D3DUSAGE_RENDERTARGET, chosenShadowFmt, D3DPOOL_DEFAULT, &m.shadowTex, nullptr)) &&
+            SUCCEEDED(m.shadowTex->GetSurfaceLevel(0, &m.shadowSurf)) &&
+            SUCCEEDED(dev->CreateDepthStencilSurface((UINT)kCourtyardVerifyShadowRes, (UINT)kCourtyardVerifyShadowRes,
+                                                     D3DFMT_D24S8, D3DMULTISAMPLE_NONE, 0, TRUE, &m.shadowDepth, nullptr));
+        if (svsB) svsB->Release();
+        if (spsB) spsB->Release();
+    }
+
+    if (setupOk) {
+        m.courtyardMesh = BuildCourtyardStaticGeometry(kDefaultTexSeed);
+        UINT vbSize = (UINT)(m.courtyardMesh.vertices.size() * sizeof(SceneVertex));
+        UINT ibSize = (UINT)(m.courtyardMesh.indices.size() * sizeof(uint16_t));
+        if (FAILED(dev->CreateVertexBuffer(vbSize, 0, 0, D3DPOOL_MANAGED, &m.vb, nullptr)) ||
+            FAILED(dev->CreateIndexBuffer(ibSize, 0, D3DFMT_INDEX16, D3DPOOL_MANAGED, &m.ib, nullptr))) {
+            setupOk = false;
+        } else {
+            void* p = nullptr;
+            if (SUCCEEDED(m.vb->Lock(0, vbSize, &p, 0)) && p) {
+                std::memcpy(p, m.courtyardMesh.vertices.data(), vbSize);
+                m.vb->Unlock();
+            } else setupOk = false;
+            if (SUCCEEDED(m.ib->Lock(0, ibSize, &p, 0)) && p) {
+                std::memcpy(p, m.courtyardMesh.indices.data(), ibSize);
+                m.ib->Unlock();
+            } else setupOk = false;
+        }
+    }
+
+    if (setupOk) {
+        for (int mat = 0; mat < MAT_COUNT; mat++) {
+            std::vector<uint8_t> albedo, normal;
+            BuildCourtyardMaterialTextures((CourtyardMaterialId)mat, kCourtyardVerifyTexRes, kDefaultTexSeed, albedo, normal);
+            if (!UploadDx9Rgba8Tex(dev, kCourtyardVerifyTexRes, albedo, &m.ctDiff[mat][MODE_RAW]) ||
+                !UploadDx9Rgba8Tex(dev, kCourtyardVerifyTexRes, normal, &m.ctNorm[mat][MODE_RAW])) {
+                setupOk = false;
+                break;
+            }
+            if (totalUploads) *totalUploads += 2;
+            size_t sz = 0;
+            if (needMode[MODE_BC1] && UploadDx9BcTex(dev, kCourtyardVerifyTexRes, MODE_BC1, D3DFMT_DXT1, albedo, 8,  &m.ctDiff[mat][MODE_BC1], &sz) && totalUploads) (*totalUploads)++;
+            if (needMode[MODE_BC3] && UploadDx9BcTex(dev, kCourtyardVerifyTexRes, MODE_BC3, D3DFMT_DXT5, albedo, 16, &m.ctDiff[mat][MODE_BC3], &sz) && totalUploads) (*totalUploads)++;
+            if (needMode[MODE_BC5] && UploadDx9BcTex(dev, kCourtyardVerifyTexRes, MODE_BC5, D3DFMT_ATI2, normal, 16, &m.ctNorm[mat][MODE_BC5], &sz) && totalUploads) (*totalUploads)++;
+        }
+    }
+
+    auto renderDx9Courtyard = [&](TexMode mode, std::vector<float>* outRgba) -> bool {
+        if (!setupOk) return false;
+        for (int mat = 0; mat < MAT_COUNT; mat++) {
+            if (mode == MODE_BC5) {
+                if (!m.ctDiff[mat][MODE_RAW] || !m.ctNorm[mat][MODE_BC5]) return false;
+            } else if (mode != MODE_RAW) {
+                if (!m.ctDiff[mat][mode] || !m.ctNorm[mat][MODE_RAW]) return false;
+            } else {
+                if (!m.ctDiff[mat][MODE_RAW] || !m.ctNorm[mat][MODE_RAW]) return false;
+            }
+        }
+        dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+        dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+        dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+        dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0x0Fu);
+        dev->SetRenderState(D3DRS_FOGENABLE, FALSE);
+        dev->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
+        for (DWORD s = 0; s < 3; s++) {
+            dev->SetSamplerState(s, D3DSAMP_SRGBTEXTURE, FALSE);
+        }
+
+        dev->SetRenderTarget(0, rtSurf);
+        dev->SetDepthStencilSurface(dsSurf);
+        D3DVIEWPORT9 vp{ 0, 0, (DWORD)kCourtyardVerifyW, (DWORD)kCourtyardVerifyH, 0.0f, 1.0f };
+        dev->SetViewport(&vp);
+        Dx9RenderCourtyardInternal(&m, kVerifyCameraTimeSec, mode, rtSurf, dsSurf);
+
+        if (FAILED(dev->GetRenderTargetData(rtSurf, sysSurf))) return false;
+        D3DLOCKED_RECT lr{};
+        if (FAILED(sysSurf->LockRect(&lr, nullptr, D3DLOCK_READONLY)) || !lr.pBits) return false;
+        *outRgba = Bgra8BytesToFloatRgba(static_cast<const uint8_t*>(lr.pBits),
+                                         kCourtyardVerifyW, kCourtyardVerifyH, lr.Pitch);
+        sysSurf->UnlockRect();
+        return !outRgba->empty();
+    };
+
+    std::vector<float> refRgba;
+    bool refOk = renderDx9Courtyard(MODE_RAW, &refRgba);
+    for (const auto& sp : specs) {
+        if (!needMode[sp.texMode]) continue;
+        if (progress) progress->BeginCase(sp.caseName, sp.diagFmt, "courtyard");
+        if (contentHash) *contentHash = Dx9Fnv1aStr(*contentHash, sp.caseName);
+        double t0 = CourtyardSteadyNowMs();
+        if (!refOk) {
+            recordRow(MakeCourtyardFailedRow(sp, "courtyard_render_failed", (int)(CourtyardSteadyNowMs() - t0)), false);
+            continue;
+        }
+        std::vector<float> gpuRgba;
+        bool gpuOk = renderDx9Courtyard(sp.texMode, &gpuRgba);
+        int ms = (int)(CourtyardSteadyNowMs() - t0);
+        if (!gpuOk) {
+            recordRow(MakeCourtyardFailedRow(sp, "courtyard_render_failed", ms), false);
+            continue;
+        }
+        ResultRow r = EvaluateCourtyardComparison(
+            sp, refRgba.data(), gpuRgba.data(),
+            kCourtyardVerifyW, kCourtyardVerifyH, ms,
+            "dx9", VariantArchTag(), opt.dump_png);
+        if (!capOkMode[sp.texMode]) r.forced = true;
+        recordRow(r, false);
+    }
+
+    dev->SetRenderTarget(0, prevRt);
+    dev->SetDepthStencilSurface(prevDs);
+    if (prevRt) prevRt->Release();
+    if (prevDs) prevDs->Release();
+
+    for (int i = 0; i < MODE_INTERACTIVE_COUNT; i++) {
+        for (int mat = 0; mat < MAT_COUNT; mat++) {
+            if (m.ctDiff[mat][i]) m.ctDiff[mat][i]->Release();
+            if (m.ctNorm[mat][i]) m.ctNorm[mat][i]->Release();
+        }
+    }
+    if (m.shadowSurf)  m.shadowSurf->Release();
+    if (m.shadowTex)   m.shadowTex->Release();
+    if (m.shadowDepth) m.shadowDepth->Release();
+    if (m.shadowPs)    m.shadowPs->Release();
+    if (m.shadowVs)    m.shadowVs->Release();
+    if (m.ib)   m.ib->Release();
+    if (m.vb)   m.vb->Release();
+    if (m.decl) m.decl->Release();
+    if (m.ps)   m.ps->Release();
+    if (m.vs)   m.vs->Release();
+    if (sysSurf) sysSurf->Release();
+    if (dsSurf)  dsSurf->Release();
+    if (rtSurf)  rtSurf->Release();
 }
 
 bool Dx9BenchContext::Init(HWND renderHwnd, int w, int h, BenchScene scene, TexPreset preset, int resolution,

@@ -6,6 +6,8 @@
 #include "bcn_verify_progress.hpp"
 
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <vector>
 
 struct ID3D11Device;
@@ -427,6 +429,21 @@ inline void EstimateVerificationTotals(const Options& opt, GraphicsApi api,
                 if (perFmt) perFmt[DIAG_BC1]++;
             }
             if (FormatEnabled(opt, "capability")) total++;
+            const char* noCourt = std::getenv("BCNBENCH_NO_COURTYARD");
+            if (!noCourt || std::strcmp(noCourt, "1") != 0) {
+                const struct { const char* name; int df; } kCourt[] = {
+                    { "courtyard_bc1", DIAG_BC1 },
+                    { "courtyard_bc3", DIAG_BC3 },
+                    { "courtyard_bc5", DIAG_BC5 },
+                    { "courtyard_bc7", DIAG_BC7 },
+                };
+                for (const auto& c : kCourt) {
+                    if (opt.formats.empty() || FormatEnabled(opt, c.name) || FormatEnabled(opt, "courtyard")) {
+                        total++;
+                        if (perFmt) perFmt[c.df]++;
+                    }
+                }
+            }
         }
         // Account for DXVK / VKD3D / Native GL / Native VK workload & PanProbe rows
         if (api == API_DX9) total += opt.quick ? 1 : 17;

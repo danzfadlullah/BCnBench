@@ -1,5 +1,6 @@
 // bcn_unified_report.cpp — Pure C++ DXVK Engage-Log Parser, Incremental RESULT Writer & Unified Aggregator
 #include "bcn_unified_report.hpp"
+#include "bcn_courtyard_verify.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -386,6 +387,37 @@ ParsedApiResult ParseApiResultText(const std::string& apiTag,
                     res.panprobeNote += tok;
                 }
             }
+            if (cname.rfind("courtyard_bc", 0) == 0) {
+                std::string st = (nr == "1") ? "NR" : ((sk == "1") ? "SKIP" : ((ok == "1") ? "PASS" : "FAIL"));
+                std::string shortName = cname.substr(10);
+                std::string msVal = ExtractKeyVal(trim, "ms=");
+                std::string deltaVal = ExtractKeyVal(trim, "max_delta=");
+                std::string tok = shortName + "=" + st;
+                std::string detail;
+                if (nr == "1" || sk == "1") {
+                    if (!reason.empty()) detail = reason;
+                } else if (ok == "1") {
+                    if (!msVal.empty()) detail = msVal + "ms";
+                    if (!deltaVal.empty()) {
+                        if (!detail.empty()) detail += ",";
+                        detail += deltaVal;
+                    }
+                } else {
+                    if (!reason.empty()) detail = reason;
+                    if (!msVal.empty()) {
+                        if (!detail.empty()) detail += ",";
+                        detail += msVal + "ms";
+                    }
+                    if (!deltaVal.empty() && reason == "courtyard_delta_exceeded") {
+                        detail += "," + deltaVal;
+                    }
+                }
+                if (!detail.empty()) tok += "(" + detail + ")";
+                if (res.courtyardNote.size() < 512) {
+                    if (!res.courtyardNote.empty()) res.courtyardNote += " ";
+                    res.courtyardNote += tok;
+                }
+            }
             continue;
         }
 
@@ -527,6 +559,9 @@ std::string FormatUnifiedSuiteReport(const std::vector<ParsedApiResult>& entries
         if (!e.panprobeNote.empty()) {
             out += "PanProbe  : " + StripNonAscii(e.panprobeNote) + "\r\n";
         }
+        if (!e.courtyardNote.empty()) {
+            out += "Courtyard : " + StripNonAscii(e.courtyardNote) + "\r\n";
+        }
         if (!e.failedCases.empty()) {
             out += "Failures  : ";
             for (size_t i = 0; i < e.failedCases.size(); i++) {
@@ -628,6 +663,15 @@ void AppendDx9DeviceUnavailableRows(const Options& opt, const SimPhaseRecordFn& 
         emitPp("sim_d9_panprobe_large_draw", "PP_LARGE_DRAW", "Index32_MultiDraw");
         emitPp("sim_d9_panprobe_bc_perf", "PP_BC_PERF", "MipChain_ColdWarmBC");
     }
+
+    if (IsCourtyardVerifyEnabled(opt)) {
+        for (const auto& sp : CourtyardVerifySpecs()) {
+            if (!IsCourtyardCaseEnabled(opt, sp.caseName)) continue;
+            ResultRow r = MakeCourtyardSkippedRow(sp, "device_unavailable");
+            const bool req = (sp.texMode != MODE_BC7);
+            recordRow(r, req);
+        }
+    }
 }
 
 void AppendDx11DeviceUnavailableRows(const Options& opt, const SimPhaseRecordFn& recordRow) {
@@ -681,6 +725,14 @@ void AppendDx11DeviceUnavailableRows(const Options& opt, const SimPhaseRecordFn&
         emitPp("sim_d11_panprobe_tess_perf", "PP_TESS_PERF", "QuadFracEven_LowHigh");
         emitPp("sim_d11_panprobe_bc_perf", "PP_BC_PERF", "MipChain_ColdWarmBC");
     }
+
+    if (IsCourtyardVerifyEnabled(opt)) {
+        for (const auto& sp : CourtyardVerifySpecs()) {
+            if (!IsCourtyardCaseEnabled(opt, sp.caseName)) continue;
+            ResultRow r = MakeCourtyardSkippedRow(sp, "device_unavailable");
+            recordRow(r, true);
+        }
+    }
 }
 
 void AppendGlDeviceUnavailableRows(const Options& opt, const SimPhaseRecordFn& recordRow) {
@@ -716,6 +768,14 @@ void AppendGlDeviceUnavailableRows(const Options& opt, const SimPhaseRecordFn& r
         emitPp("sim_gl_panprobe_tess_perf", "PP_TESS_PERF", "QuadFracEven_LowHigh");
         emitPp("sim_gl_panprobe_bc_perf", "PP_BC_PERF", "MipChain_ColdWarmBC");
     }
+
+    if (IsCourtyardVerifyEnabled(opt)) {
+        for (const auto& sp : CourtyardVerifySpecs()) {
+            if (!IsCourtyardCaseEnabled(opt, sp.caseName)) continue;
+            ResultRow r = MakeCourtyardSkippedRow(sp, "device_unavailable");
+            recordRow(r, false);
+        }
+    }
 }
 
 void AppendVkDeviceUnavailableRows(const Options& opt, const SimPhaseRecordFn& recordRow) {
@@ -750,6 +810,14 @@ void AppendVkDeviceUnavailableRows(const Options& opt, const SimPhaseRecordFn& r
         emitPp("sim_vk_panprobe_large_draw", "PP_LARGE_DRAW", "Index32_MultiDraw");
         emitPp("sim_vk_panprobe_tess_perf", "PP_TESS_PERF", "QuadFracEven_LowHigh");
         emitPp("sim_vk_panprobe_bc_perf", "PP_BC_PERF", "MipChain_ColdWarmBC");
+    }
+
+    if (IsCourtyardVerifyEnabled(opt)) {
+        for (const auto& sp : CourtyardVerifySpecs()) {
+            if (!IsCourtyardCaseEnabled(opt, sp.caseName)) continue;
+            ResultRow r = MakeCourtyardSkippedRow(sp, "device_unavailable");
+            recordRow(r, false);
+        }
     }
 }
 

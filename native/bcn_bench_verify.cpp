@@ -9,11 +9,13 @@
 #include "bcn_bench_verify.hpp"
 #include "bcn_bc6h.hpp"
 #include "bcn_core.hpp"
+#include "bcn_courtyard_verify.hpp"
 #include "bcn_diag.hpp"
 #include "bcn_dxvk_d3d11.hpp"
 #include "bcn_dxvk_env.hpp"
 #include "bcn_png.hpp"
 #include "bcn_result.hpp"
+#include "bcn_scene.hpp"
 #include "bcn_unified_report.hpp"
 
 #include <algorithm>
@@ -1398,6 +1400,542 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
         /*runPhases1To7=*/(!opt.quick || !opt.sim.empty()),
         &diag,
         progress);
+
+    // Temple Courtyard 3D Scene Final Validation (BC1, BC3, BC5, BC7 vs live RGBA8 reference)
+    if (IsCourtyardVerifyEnabled(opt)) {
+        const auto& specs = CourtyardVerifySpecs();
+        bool anyRunnable = false;
+        bool needMode[MODE_INTERACTIVE_COUNT]{};
+        bool capOkMode[MODE_INTERACTIVE_COUNT]{};
+        auto dxgiForMode = [](TexMode m) -> DXGI_FORMAT {
+            switch (m) {
+                case MODE_BC1: return DXGI_FORMAT_BC1_UNORM;
+                case MODE_BC3: return DXGI_FORMAT_BC3_UNORM;
+                case MODE_BC5: return DXGI_FORMAT_BC5_UNORM;
+                case MODE_BC7: return DXGI_FORMAT_BC7_UNORM;
+                default:       return DXGI_FORMAT_R8G8B8A8_UNORM;
+            }
+        };
+        for (const auto& sp : specs) {
+            if (!IsCourtyardCaseEnabled(opt, sp.caseName)) continue;
+            UINT sup = 0;
+            bool capOk = SUCCEEDED(dev->CheckFormatSupport(dxgiForMode(sp.texMode), &sup)) &&
+                         (sup & D3D11_FORMAT_SUPPORT_TEXTURE2D) != 0 &&
+                         (sup & D3D11_FORMAT_SUPPORT_SHADER_SAMPLE) != 0;
+            capOkMode[sp.texMode] = capOk;
+            if (!capOk && !opt.force_bc) {
+                if (progress) progress->BeginCase(sp.caseName, sp.diagFmt, "courtyard");
+                recordRow(MakeCourtyardFailedRow(sp, "required_format_unsupported"), true);
+            } else {
+                needMode[sp.texMode] = true;
+                anyRunnable = true;
+            }
+        }
+
+        if (anyRunnable) {
+            if (progress) progress->BeginCase("courtyard_ref", -1, "init");
+
+            static const char* kDx11VfyShadowHlsl = R"(
+cbuffer ObjCB : register(b1) {
+    float4x4 mvp;
+    float4x4 model;
+    float4x4 lightMvp;
+    float4 matParam;
+    float4 tintEmissive;
+};
+struct VSIn {
+    float3 pos : POSITION;
+    float3 norm : NORMAL;
+    float3 tan : TANGENT;
+    float2 uv : TEXCOORD0;
+};
+float4 ShadowVSMain(VSIn input) : SV_POSITION {
+    return mul(float4(input.pos, 1.0f), lightMvp);
+}
+)";
+            static const char* kDx11VfyCourtyardHlsl = R"(
+cbuffer SceneCB : register(b0) {
+    float4 camPosFog;
+    float4 sunDir;
+    float4 sunCol;
+    float4 pt0Pos;
+    float4 pt0Col;
+    float4 pt1Pos;
+    float4 pt1Col;
+    float4 fogCol;
+};
+cbuffer ObjCB : register(b1) {
+    float4x4 mvp;
+    float4x4 model;
+    float4x4 lightMvp;
+    float4 matParam;
+    float4 tintEmissive;
+};
+Texture2D texDiffuse : register(t0);
+Texture2D texNormal  : register(t1);
+Texture2D<float> texShadow : register(t2);
+SamplerState sampLinear : register(s0);
+SamplerState sampPoint  : register(s1);
+struct VSIn {
+    float3 pos : POSITION;
+    float3 norm : NORMAL;
+    float3 tan : TANGENT;
+    float2 uv : TEXCOORD0;
+};
+struct PSIn {
+    float4 svPos    : SV_POSITION;
+    float3 worldPos : TEXCOORD0;
+    float3 worldN   : TEXCOORD1;
+    float3 worldT   : TEXCOORD2;
+    float3 worldB   : TEXCOORD3;
+    float4 lightPos : TEXCOORD4;
+    float2 uv       : TEXCOORD5;
+};
+PSIn VSMain(VSIn input) {
+    PSIn o;
+    o.svPos = mul(float4(input.pos, 1.0f), mvp);
+    o.worldPos = mul(float4(input.pos, 1.0f), model).xyz;
+    o.worldN = normalize(mul(input.norm, (float3x3)model));
+    o.worldT = normalize(mul(input.tan, (float3x3)model));
+    o.worldB = cross(o.worldN, o.worldT);
+    o.lightPos = mul(float4(input.pos, 1.0f), lightMvp);
+    o.uv = input.uv;
+    return o;
+}
+float EvalPcfShadow(float4 lp, float ndotl) {
+    if (matParam.w < 0.5f) return 1.0f;
+    float3 ndc = lp.xyz / max(1e-4f, lp.w);
+    float2 suv = float2(ndc.x * 0.5f + 0.5f, -ndc.y * 0.5f + 0.5f);
+    if (suv.x < 0.0f || suv.x > 1.0f || suv.y < 0.0f || suv.y > 1.0f || ndc.z > 1.0f) return 1.0f;
+    float bias = max(0.0015f, 0.005f * (1.0f - ndotl));
+    float dRef = ndc.z - bias;
+    float o = 1.25f / max(256.0f, matParam.z);
+    float s0 = (texShadow.SampleLevel(sampPoint, suv + float2(-o, -o), 0).r >= dRef) ? 1.0f : 0.0f;
+    float s1 = (texShadow.SampleLevel(sampPoint, suv + float2( o, -o), 0).r >= dRef) ? 1.0f : 0.0f;
+    float s2 = (texShadow.SampleLevel(sampPoint, suv + float2(-o,  o), 0).r >= dRef) ? 1.0f : 0.0f;
+    float s3 = (texShadow.SampleLevel(sampPoint, suv + float2( o,  o), 0).r >= dRef) ? 1.0f : 0.0f;
+    return 0.25f * (s0 + s1 + s2 + s3);
+}
+float4 PSMain(PSIn input) : SV_TARGET {
+    float3 albedo = texDiffuse.Sample(sampLinear, input.uv).rgb * tintEmissive.xyz;
+    float2 nXY = texNormal.Sample(sampLinear, input.uv).xy * 2.0f - 1.0f;
+    float nZ = sqrt(saturate(1.0f - dot(nXY, nXY)));
+    float3 N = normalize(input.worldT * nXY.x + input.worldB * nXY.y + input.worldN * nZ);
+    float3 V = normalize(camPosFog.xyz - input.worldPos);
+    float rough = clamp(matParam.x, 0.12f, 0.96f);
+    float metal = matParam.y;
+    float shininess = lerp(72.0f, 8.0f, rough);
+    float3 diffCol = albedo * (1.0f - 0.85f * metal);
+    float3 specCol = lerp(float3(0.04f, 0.04f, 0.04f), albedo, metal);
+    float3 Ls = normalize(sunDir.xyz);
+    float ndotlS = saturate(dot(N, Ls));
+    float shadow = EvalPcfShadow(input.lightPos, ndotlS);
+    float3 Hs = normalize(Ls + V);
+    float specS = pow(saturate(dot(N, Hs)), shininess) * lerp(0.85f, 0.12f, rough);
+    float3 lit = (diffCol * ndotlS + specCol * specS) * sunCol.rgb * shadow;
+    float3 d0 = pt0Pos.xyz - input.worldPos;
+    float att0 = 1.0f / (1.0f + 0.18f * dot(d0, d0));
+    float3 L0 = normalize(d0);
+    float ndl0 = saturate(dot(N, L0));
+    float3 H0 = normalize(L0 + V);
+    float sp0 = pow(saturate(dot(N, H0)), shininess) * lerp(0.7f, 0.1f, rough);
+    lit += (diffCol * ndl0 + specCol * sp0) * pt0Col.rgb * att0;
+    float3 d1 = pt1Pos.xyz - input.worldPos;
+    float att1 = 1.0f / (1.0f + 0.22f * dot(d1, d1));
+    float3 L1 = normalize(d1);
+    float ndl1 = saturate(dot(N, L1));
+    float3 H1 = normalize(L1 + V);
+    float sp1 = pow(saturate(dot(N, H1)), shininess) * lerp(0.7f, 0.1f, rough);
+    lit += (diffCol * ndl1 + specCol * sp1) * pt1Col.rgb * att1;
+    float hemi = 0.5f + 0.5f * N.y;
+    lit += diffCol * lerp(float3(0.06f, 0.07f, 0.10f), float3(0.18f, 0.20f, 0.25f), hemi);
+    float emis = tintEmissive.w;
+    float runeGlow = saturate((albedo.b - albedo.r) * 1.8f) * emis;
+    lit += albedo * (runeGlow * 1.45f + max(0.0f, emis - 0.9f) * 0.5f);
+    float dist = length(camPosFog.xyz - input.worldPos);
+    float fogT = 1.0f - exp(-pow(dist * camPosFog.w, 1.4f));
+    lit = lerp(lit, fogCol.rgb, saturate(fogT));
+    return float4(saturate(lit), 1.0f);
+}
+)";
+            struct VfySceneCB {
+                float camPosFog[4], sunDir[4], sunCol[4], pt0Pos[4], pt0Col[4], pt1Pos[4], pt1Col[4], fogCol[4];
+            };
+            struct VfyObjCB {
+                float mvp[16], model[16], lightMvp[16], matParam[4], tintEmissive[4];
+            };
+
+            typedef HRESULT(WINAPI* PFN_D3DCompile)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*,
+                ID3DInclude*, LPCSTR, LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
+            HMODULE hComp = LoadLibraryA("d3dcompiler_47.dll");
+            if (!hComp) hComp = LoadLibraryA("d3dcompiler_43.dll");
+            auto pCompile = hComp ? (PFN_D3DCompile)GetProcAddress(hComp, "D3DCompile") : nullptr;
+
+            ID3D11VertexShader* ctVs = nullptr;
+            ID3D11VertexShader* ctShadowVs = nullptr;
+            ID3D11PixelShader* ctPs = nullptr;
+            ID3D11InputLayout* ctIl = nullptr;
+            ID3D11Buffer* ctVb = nullptr;
+            ID3D11Buffer* ctIb = nullptr;
+            ID3D11Buffer* ctSceneCb = nullptr;
+            ID3D11Buffer* ctObjCb = nullptr;
+            ID3D11SamplerState* ctSampLin = nullptr;
+            ID3D11SamplerState* ctSampPt = nullptr;
+            ID3D11RasterizerState* ctRsShadow = nullptr;
+            ID3D11RasterizerState* ctRsSolid = nullptr;
+            ID3D11Texture2D* ctRtTex = nullptr;
+            ID3D11RenderTargetView* ctRtv = nullptr;
+            ID3D11Texture2D* ctStgTex = nullptr;
+            ID3D11Texture2D* ctDsTex = nullptr;
+            ID3D11DepthStencilView* ctDsv = nullptr;
+            ID3D11Texture2D* ctShTex = nullptr;
+            ID3D11DepthStencilView* ctShadowDsv = nullptr;
+            ID3D11ShaderResourceView* ctShadowSrv = nullptr;
+            ID3D11ShaderResourceView* ctDiff[MAT_COUNT][MODE_INTERACTIVE_COUNT]{};
+            ID3D11ShaderResourceView* ctNorm[MAT_COUNT][MODE_INTERACTIVE_COUNT]{};
+
+            bool setupOk = (pCompile != nullptr);
+            if (setupOk) {
+                ID3DBlob* vsB = nullptr; ID3DBlob* psB = nullptr; ID3DBlob* svsB = nullptr; ID3DBlob* errB = nullptr;
+                HRESULT h1 = pCompile(kDx11VfyCourtyardHlsl, std::strlen(kDx11VfyCourtyardHlsl), nullptr, nullptr, nullptr, "VSMain", "vs_4_0", 0, 0, &vsB, &errB);
+                if (errB) { errB->Release(); errB = nullptr; }
+                HRESULT h2 = pCompile(kDx11VfyCourtyardHlsl, std::strlen(kDx11VfyCourtyardHlsl), nullptr, nullptr, nullptr, "PSMain", "ps_4_0", 0, 0, &psB, &errB);
+                if (errB) { errB->Release(); errB = nullptr; }
+                HRESULT h3 = pCompile(kDx11VfyShadowHlsl, std::strlen(kDx11VfyShadowHlsl), nullptr, nullptr, nullptr, "ShadowVSMain", "vs_4_0", 0, 0, &svsB, &errB);
+                if (errB) { errB->Release(); errB = nullptr; }
+                if (FAILED(h1) || FAILED(h2) || FAILED(h3) || !vsB || !psB || !svsB) {
+                    setupOk = false;
+                } else {
+                    D3D11_INPUT_ELEMENT_DESC ied[] = {
+                        { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0,  D3D11_INPUT_PER_VERTEX_DATA, 0 },
+                        { "NORMAL",   0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+                        { "TANGENT",  0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 24, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+                        { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,    0, 36, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+                    };
+                    if (FAILED(dev->CreateVertexShader(vsB->GetBufferPointer(), vsB->GetBufferSize(), nullptr, &ctVs)) ||
+                        FAILED(dev->CreatePixelShader(psB->GetBufferPointer(), psB->GetBufferSize(), nullptr, &ctPs)) ||
+                        FAILED(dev->CreateVertexShader(svsB->GetBufferPointer(), svsB->GetBufferSize(), nullptr, &ctShadowVs)) ||
+                        FAILED(dev->CreateInputLayout(ied, 4, vsB->GetBufferPointer(), vsB->GetBufferSize(), &ctIl))) {
+                        setupOk = false;
+                    }
+                }
+                if (vsB) vsB->Release();
+                if (psB) psB->Release();
+                if (svsB) svsB->Release();
+            }
+
+            CourtyardMeshBundle mesh = BuildCourtyardStaticGeometry(kDefaultTexSeed);
+            std::vector<SceneDrawBatch> draws;
+            CourtyardLights lights{};
+            BuildCourtyardDrawList(mesh, kVerifyCameraTimeSec, draws, lights);
+
+            if (setupOk) {
+                D3D11_BUFFER_DESC vbd{ (UINT)(mesh.vertices.size() * sizeof(SceneVertex)), D3D11_USAGE_IMMUTABLE, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0 };
+                D3D11_SUBRESOURCE_DATA vsd{ mesh.vertices.data(), 0, 0 };
+                D3D11_BUFFER_DESC ibd{ (UINT)(mesh.indices.size() * sizeof(uint16_t)), D3D11_USAGE_IMMUTABLE, D3D11_BIND_INDEX_BUFFER, 0, 0, 0 };
+                D3D11_SUBRESOURCE_DATA isd{ mesh.indices.data(), 0, 0 };
+                D3D11_BUFFER_DESC scd{ sizeof(VfySceneCB), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
+                D3D11_BUFFER_DESC ocd{ sizeof(VfyObjCB), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
+                if (FAILED(dev->CreateBuffer(&vbd, &vsd, &ctVb)) ||
+                    FAILED(dev->CreateBuffer(&ibd, &isd, &ctIb)) ||
+                    FAILED(dev->CreateBuffer(&scd, nullptr, &ctSceneCb)) ||
+                    FAILED(dev->CreateBuffer(&ocd, nullptr, &ctObjCb))) {
+                    setupOk = false;
+                }
+            }
+
+            if (setupOk) {
+                D3D11_SAMPLER_DESC sm{};
+                sm.Filter = D3D11_FILTER_ANISOTROPIC;
+                sm.MaxAnisotropy = 8;
+                sm.AddressU = sm.AddressV = sm.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
+                sm.MaxLOD = D3D11_FLOAT32_MAX;
+                D3D11_SAMPLER_DESC sp{};
+                sp.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+                sp.AddressU = sp.AddressV = sp.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+                sp.MaxLOD = D3D11_FLOAT32_MAX;
+                D3D11_RASTERIZER_DESC rso{};
+                rso.FillMode = D3D11_FILL_SOLID;
+                rso.CullMode = D3D11_CULL_BACK;
+                rso.DepthClipEnable = TRUE;
+                D3D11_RASTERIZER_DESC rsh = rso;
+                rsh.DepthBias = 1500;
+                rsh.SlopeScaledDepthBias = 1.5f;
+                if (FAILED(dev->CreateSamplerState(&sm, &ctSampLin)) ||
+                    FAILED(dev->CreateSamplerState(&sp, &ctSampPt)) ||
+                    FAILED(dev->CreateRasterizerState(&rso, &ctRsSolid)) ||
+                    FAILED(dev->CreateRasterizerState(&rsh, &ctRsShadow))) {
+                    setupOk = false;
+                }
+            }
+
+            if (setupOk) {
+                D3D11_TEXTURE2D_DESC rtd{};
+                rtd.Width = (UINT)kCourtyardVerifyW; rtd.Height = (UINT)kCourtyardVerifyH;
+                rtd.MipLevels = 1; rtd.ArraySize = 1;
+                rtd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                rtd.SampleDesc.Count = 1;
+                rtd.Usage = D3D11_USAGE_DEFAULT;
+                rtd.BindFlags = D3D11_BIND_RENDER_TARGET;
+                D3D11_TEXTURE2D_DESC stgd = rtd;
+                stgd.Usage = D3D11_USAGE_STAGING;
+                stgd.BindFlags = 0;
+                stgd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                D3D11_TEXTURE2D_DESC dsd = rtd;
+                dsd.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+                dsd.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+                D3D11_TEXTURE2D_DESC shd{};
+                shd.Width = (UINT)kCourtyardVerifyShadowRes; shd.Height = (UINT)kCourtyardVerifyShadowRes;
+                shd.MipLevels = 1; shd.ArraySize = 1;
+                shd.Format = DXGI_FORMAT_R32_TYPELESS;
+                shd.SampleDesc.Count = 1;
+                shd.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
+
+                if (FAILED(dev->CreateTexture2D(&rtd, nullptr, &ctRtTex)) ||
+                    FAILED(dev->CreateRenderTargetView(ctRtTex, nullptr, &ctRtv)) ||
+                    FAILED(dev->CreateTexture2D(&stgd, nullptr, &ctStgTex)) ||
+                    FAILED(dev->CreateTexture2D(&dsd, nullptr, &ctDsTex)) ||
+                    FAILED(dev->CreateDepthStencilView(ctDsTex, nullptr, &ctDsv)) ||
+                    FAILED(dev->CreateTexture2D(&shd, nullptr, &ctShTex))) {
+                    setupOk = false;
+                } else {
+                    D3D11_DEPTH_STENCIL_VIEW_DESC sdsv{};
+                    sdsv.Format = DXGI_FORMAT_D32_FLOAT;
+                    sdsv.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+                    D3D11_SHADER_RESOURCE_VIEW_DESC ssrv{};
+                    ssrv.Format = DXGI_FORMAT_R32_FLOAT;
+                    ssrv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+                    ssrv.Texture2D.MipLevels = 1;
+                    if (FAILED(dev->CreateDepthStencilView(ctShTex, &sdsv, &ctShadowDsv)) ||
+                        FAILED(dev->CreateShaderResourceView(ctShTex, &ssrv, &ctShadowSrv))) {
+                        setupOk = false;
+                    }
+                }
+            }
+
+            auto createSrv2D = [&](DXGI_FORMAT fmt, const void* ptr, UINT pitch) -> ID3D11ShaderResourceView* {
+                D3D11_TEXTURE2D_DESC td{};
+                td.Width = (UINT)kCourtyardVerifyTexRes;
+                td.Height = (UINT)kCourtyardVerifyTexRes;
+                td.MipLevels = 1;
+                td.ArraySize = 1;
+                td.Format = fmt;
+                td.SampleDesc.Count = 1;
+                td.Usage = D3D11_USAGE_IMMUTABLE;
+                td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                D3D11_SUBRESOURCE_DATA initData{ ptr, pitch, 0 };
+                ID3D11Texture2D* tex = nullptr;
+                if (FAILED(dev->CreateTexture2D(&td, &initData, &tex)) || !tex) return nullptr;
+                totalUploads++;
+                ID3D11ShaderResourceView* srv = nullptr;
+                dev->CreateShaderResourceView(tex, nullptr, &srv);
+                tex->Release();
+                return srv;
+            };
+
+            if (setupOk) {
+                for (int mat = 0; mat < MAT_COUNT; mat++) {
+                    std::vector<uint8_t> albedo, normal;
+                    BuildCourtyardMaterialTextures((CourtyardMaterialId)mat, kCourtyardVerifyTexRes, kDefaultTexSeed, albedo, normal);
+                    ctDiff[mat][MODE_RAW] = createSrv2D(DXGI_FORMAT_R8G8B8A8_UNORM, albedo.data(), (UINT)(kCourtyardVerifyTexRes * 4));
+                    ctNorm[mat][MODE_RAW] = createSrv2D(DXGI_FORMAT_R8G8B8A8_UNORM, normal.data(), (UINT)(kCourtyardVerifyTexRes * 4));
+                    if (!ctDiff[mat][MODE_RAW] || !ctNorm[mat][MODE_RAW]) { setupOk = false; break; }
+
+                    if (needMode[MODE_BC1]) {
+                        auto enc = EncodeImageBCn(MODE_BC1, albedo, kCourtyardVerifyTexRes, kCourtyardVerifyTexRes);
+                        ctDiff[mat][MODE_BC1] = createSrv2D(DXGI_FORMAT_BC1_UNORM, enc.data(), (UINT)((kCourtyardVerifyTexRes / 4) * 8));
+                    }
+                    if (needMode[MODE_BC3]) {
+                        auto enc = EncodeImageBCn(MODE_BC3, albedo, kCourtyardVerifyTexRes, kCourtyardVerifyTexRes);
+                        ctDiff[mat][MODE_BC3] = createSrv2D(DXGI_FORMAT_BC3_UNORM, enc.data(), (UINT)((kCourtyardVerifyTexRes / 4) * 16));
+                    }
+                    if (needMode[MODE_BC5]) {
+                        auto enc = EncodeImageBCn(MODE_BC5, normal, kCourtyardVerifyTexRes, kCourtyardVerifyTexRes);
+                        ctNorm[mat][MODE_BC5] = createSrv2D(DXGI_FORMAT_BC5_UNORM, enc.data(), (UINT)((kCourtyardVerifyTexRes / 4) * 16));
+                    }
+                    if (needMode[MODE_BC7]) {
+                        auto enc = EncodeImageBCn(MODE_BC7, albedo, kCourtyardVerifyTexRes, kCourtyardVerifyTexRes);
+                        ctDiff[mat][MODE_BC7] = createSrv2D(DXGI_FORMAT_BC7_UNORM, enc.data(), (UINT)((kCourtyardVerifyTexRes / 4) * 16));
+                    }
+                }
+            }
+
+            auto renderDx11Courtyard = [&](TexMode mode, std::vector<float>* outRgba) -> bool {
+                if (!setupOk) return false;
+                for (int mat = 0; mat < MAT_COUNT; mat++) {
+                    if (mode == MODE_BC5) {
+                        if (!ctDiff[mat][MODE_RAW] || !ctNorm[mat][MODE_BC5]) return false;
+                    } else if (mode != MODE_RAW) {
+                        if (!ctDiff[mat][mode] || !ctNorm[mat][MODE_RAW]) return false;
+                    } else {
+                        if (!ctDiff[mat][MODE_RAW] || !ctNorm[mat][MODE_RAW]) return false;
+                    }
+                }
+
+                float eye[3], tgt[3], up[3];
+                EvaluateCourtyardCamera(kVerifyCameraTimeSec, eye, tgt, up);
+                float view[16], proj[16], vpMat[16];
+                MatLookAtLH({ eye[0], eye[1], eye[2] }, { tgt[0], tgt[1], tgt[2] }, { up[0], up[1], up[2] }, view);
+                MatPerspLH(0.82f, (float)kCourtyardVerifyW / (float)kCourtyardVerifyH, 0.15f, 90.0f, proj);
+                MatMul(view, proj, vpMat);
+
+                Vec3 sDir = V3Norm({ lights.sunDir[0], lights.sunDir[1], lights.sunDir[2] });
+                float lightView[16], lightProj[16], lightVP[16];
+                MatLookAtLH(V3Scale(sDir, 20.0f), { 0.0f, 1.0f, 0.0f }, { 0.0f, 1.0f, 0.0f }, lightView);
+                MatOrthoLH(22.0f, 22.0f, 1.0f, 45.0f, lightProj);
+                MatMul(lightView, lightProj, lightVP);
+
+                VfySceneCB scb{};
+                scb.camPosFog[0] = eye[0]; scb.camPosFog[1] = eye[1]; scb.camPosFog[2] = eye[2]; scb.camPosFog[3] = lights.fogDensity;
+                scb.sunDir[0] = lights.sunDir[0]; scb.sunDir[1] = lights.sunDir[1]; scb.sunDir[2] = lights.sunDir[2];
+                scb.sunCol[0] = lights.sunColor[0]; scb.sunCol[1] = lights.sunColor[1]; scb.sunCol[2] = lights.sunColor[2];
+                scb.pt0Pos[0] = lights.pt0Pos[0]; scb.pt0Pos[1] = lights.pt0Pos[1]; scb.pt0Pos[2] = lights.pt0Pos[2];
+                scb.pt0Col[0] = lights.pt0Color[0]; scb.pt0Col[1] = lights.pt0Color[1]; scb.pt0Col[2] = lights.pt0Color[2];
+                scb.pt1Pos[0] = lights.pt1Pos[0]; scb.pt1Pos[1] = lights.pt1Pos[1]; scb.pt1Pos[2] = lights.pt1Pos[2];
+                scb.pt1Col[0] = lights.pt1Color[0]; scb.pt1Col[1] = lights.pt1Color[1]; scb.pt1Col[2] = lights.pt1Color[2];
+                scb.fogCol[0] = lights.fogColor[0]; scb.fogCol[1] = lights.fogColor[1]; scb.fogCol[2] = lights.fogColor[2];
+                ctx->UpdateSubresource(ctSceneCb, 0, nullptr, &scb, 0, 0);
+
+                UINT stride = sizeof(SceneVertex), offset = 0;
+                ctx->IASetInputLayout(ctIl);
+                ctx->IASetVertexBuffers(0, 1, &ctVb, &stride, &offset);
+                ctx->IASetIndexBuffer(ctIb, DXGI_FORMAT_R16_UINT, 0);
+                ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                ctx->OMSetDepthStencilState(nullptr, 0);
+                ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
+
+                ID3D11ShaderResourceView* nullSrvs[3] = { nullptr, nullptr, nullptr };
+                ctx->PSSetShaderResources(0, 3, nullSrvs);
+
+                // Shadow Pass
+                D3D11_VIEWPORT svp{ 0.0f, 0.0f, (float)kCourtyardVerifyShadowRes, (float)kCourtyardVerifyShadowRes, 0.0f, 1.0f };
+                ctx->RSSetViewports(1, &svp);
+                ctx->RSSetState(ctRsShadow);
+                ctx->OMSetRenderTargets(0, nullptr, ctShadowDsv);
+                ctx->ClearDepthStencilView(ctShadowDsv, D3D11_CLEAR_DEPTH, 1.0f, 0);
+                ctx->VSSetShader(ctShadowVs, nullptr, 0);
+                ctx->VSSetConstantBuffers(1, 1, &ctObjCb);
+                ctx->PSSetShader(nullptr, nullptr, 0);
+                for (const auto& d : draws) {
+                    if (!d.castShadow) continue;
+                    float lmvp[16];
+                    MatMul(d.model, lightVP, lmvp);
+                    VfyObjCB ocb{};
+                    MatTranspose(lmvp, ocb.lightMvp);
+                    ctx->UpdateSubresource(ctObjCb, 0, nullptr, &ocb, 0, 0);
+                    ctx->DrawIndexed(d.indexCount, d.indexOffset, 0);
+                }
+
+                // Forward Pass
+                D3D11_VIEWPORT vp{ 0.0f, 0.0f, (float)kCourtyardVerifyW, (float)kCourtyardVerifyH, 0.0f, 1.0f };
+                ctx->RSSetViewports(1, &vp);
+                ctx->RSSetState(ctRsSolid);
+                ctx->OMSetRenderTargets(1, &ctRtv, ctDsv);
+                const float clearCol[4] = { 0.043f, 0.055f, 0.078f, 1.0f };
+                ctx->ClearRenderTargetView(ctRtv, clearCol);
+                ctx->ClearDepthStencilView(ctDsv, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
+
+                ctx->VSSetShader(ctVs, nullptr, 0);
+                ctx->VSSetConstantBuffers(0, 1, &ctSceneCb);
+                ctx->VSSetConstantBuffers(1, 1, &ctObjCb);
+                ctx->PSSetShader(ctPs, nullptr, 0);
+                ctx->PSSetConstantBuffers(0, 1, &ctSceneCb);
+                ctx->PSSetConstantBuffers(1, 1, &ctObjCb);
+                ID3D11SamplerState* samps[2] = { ctSampLin, ctSampPt };
+                ctx->PSSetSamplers(0, 2, samps);
+                ctx->PSSetShaderResources(2, 1, &ctShadowSrv);
+
+                for (const auto& d : draws) {
+                    float mvp[16], lmvp[16];
+                    MatMul(d.model, vpMat, mvp);
+                    MatMul(d.model, lightVP, lmvp);
+                    VfyObjCB ocb{};
+                    MatTranspose(mvp, ocb.mvp);
+                    MatTranspose(d.model, ocb.model);
+                    MatTranspose(lmvp, ocb.lightMvp);
+                    ocb.matParam[0] = d.roughness;
+                    ocb.matParam[1] = d.metallic;
+                    ocb.matParam[2] = (float)kCourtyardVerifyShadowRes;
+                    ocb.matParam[3] = 1.0f;
+                    ocb.tintEmissive[0] = d.tint[0];
+                    ocb.tintEmissive[1] = d.tint[1];
+                    ocb.tintEmissive[2] = d.tint[2];
+                    ocb.tintEmissive[3] = d.emissive;
+                    ctx->UpdateSubresource(ctObjCb, 0, nullptr, &ocb, 0, 0);
+
+                    ID3D11ShaderResourceView* diffSrv = (mode == MODE_BC5) ? ctDiff[d.mat][MODE_RAW] : ctDiff[d.mat][mode];
+                    ID3D11ShaderResourceView* normSrv = (mode == MODE_BC5) ? ctNorm[d.mat][MODE_BC5] : ctNorm[d.mat][MODE_RAW];
+                    ID3D11ShaderResourceView* pair[2] = { diffSrv, normSrv };
+                    ctx->PSSetShaderResources(0, 2, pair);
+                    ctx->DrawIndexed(d.indexCount, d.indexOffset, 0);
+                }
+
+                ctx->PSSetShaderResources(0, 3, nullSrvs);
+                ctx->OMSetRenderTargets(0, nullptr, nullptr);
+                ctx->CopyResource(ctStgTex, ctRtTex);
+
+                D3D11_MAPPED_SUBRESOURCE mapped{};
+                if (FAILED(ctx->Map(ctStgTex, 0, D3D11_MAP_READ, 0, &mapped)) || !mapped.pData) return false;
+                *outRgba = Rgba8BytesToFloatRgba(static_cast<const uint8_t*>(mapped.pData),
+                                                 kCourtyardVerifyW, kCourtyardVerifyH, (int)mapped.RowPitch);
+                ctx->Unmap(ctStgTex, 0);
+                return !outRgba->empty();
+            };
+
+            std::vector<float> refRgba;
+            bool refOk = renderDx11Courtyard(MODE_RAW, &refRgba);
+            for (const auto& sp : specs) {
+                if (!needMode[sp.texMode]) continue;
+                if (progress) progress->BeginCase(sp.caseName, sp.diagFmt, "courtyard");
+                contentHash = Fnv1aStr(contentHash, sp.caseName);
+                double t0 = CourtyardSteadyNowMs();
+                if (!refOk) {
+                    recordRow(MakeCourtyardFailedRow(sp, "courtyard_render_failed", (int)(CourtyardSteadyNowMs() - t0)), false);
+                    continue;
+                }
+                std::vector<float> gpuRgba;
+                bool gpuOk = renderDx11Courtyard(sp.texMode, &gpuRgba);
+                int ms = (int)(CourtyardSteadyNowMs() - t0);
+                if (!gpuOk) {
+                    recordRow(MakeCourtyardFailedRow(sp, "courtyard_render_failed", ms), false);
+                    continue;
+                }
+                ResultRow r = EvaluateCourtyardComparison(
+                    sp, refRgba.data(), gpuRgba.data(),
+                    kCourtyardVerifyW, kCourtyardVerifyH, ms,
+                    "dx11", VariantArchTag(), opt.dump_png);
+                if (!capOkMode[sp.texMode]) r.forced = true;
+                recordRow(r, false);
+            }
+
+            for (int m = 0; m < MAT_COUNT; m++) {
+                for (int i = 0; i < MODE_INTERACTIVE_COUNT; i++) {
+                    if (ctDiff[m][i]) ctDiff[m][i]->Release();
+                    if (ctNorm[m][i]) ctNorm[m][i]->Release();
+                }
+            }
+            if (ctShadowSrv) ctShadowSrv->Release();
+            if (ctShadowDsv) ctShadowDsv->Release();
+            if (ctShTex) ctShTex->Release();
+            if (ctDsv) ctDsv->Release();
+            if (ctDsTex) ctDsTex->Release();
+            if (ctStgTex) ctStgTex->Release();
+            if (ctRtv) ctRtv->Release();
+            if (ctRtTex) ctRtTex->Release();
+            if (ctRsShadow) ctRsShadow->Release();
+            if (ctRsSolid) ctRsSolid->Release();
+            if (ctSampPt) ctSampPt->Release();
+            if (ctSampLin) ctSampLin->Release();
+            if (ctObjCb) ctObjCb->Release();
+            if (ctSceneCb) ctSceneCb->Release();
+            if (ctIb) ctIb->Release();
+            if (ctVb) ctVb->Release();
+            if (ctIl) ctIl->Release();
+            if (ctShadowVs) ctShadowVs->Release();
+            if (ctPs) ctPs->Release();
+            if (ctVs) ctVs->Release();
+        }
+    }
 
     char metaBuf[128];
     std::snprintf(metaBuf, sizeof(metaBuf), "# content=fnv1a:%08x uploads=%d", (unsigned)contentHash, totalUploads);

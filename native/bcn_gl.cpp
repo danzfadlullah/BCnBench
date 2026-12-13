@@ -13,6 +13,7 @@
 #endif
 
 #include "bcn_bc6h.hpp"
+#include "bcn_courtyard_verify.hpp"
 #include "bcn_diag.hpp"
 #include "bcn_gl.hpp"
 #include "bcn_panprobe.hpp"
@@ -25,6 +26,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -1414,6 +1416,11 @@ static void GlComputeRawRange(const float* rgba, int w, int h, unsigned channels
     if (mx) *mx = hi;
 }
 
+static void RunGlCourtyardValidation(GlDispatch& d, const ApiCapabilities& probe,
+                                     const Options& opt, int* totalUploads,
+                                     const SimPhaseRecordFn& recordRow,
+                                     VerifyProgressTracker* progress);
+
 // RunVerificationGl Main Entry Point
 // ============================================================================
 int RunVerificationGl(const Options& opt, const char* out_path,
@@ -1901,6 +1908,7 @@ int RunVerificationGl(const Options& opt, const char* out_path,
                 emitAdvRow("capability", "GL_CAPS", true);
             }
         }
+        RunGlCourtyardValidation(d, probe, opt, &totalUploads, recordRow, progress);
     }
 
     // Clean up FBO resources
@@ -2508,9 +2516,11 @@ void GlBenchContext::Resize(int w, int h) {
     if (imp->d.glViewport) imp->d.glViewport(0, 0, w, h);
 }
 
-static void GlRenderSceneImpl(GlBenchImpl& imp, float angle, float sceneTimeSec, TexMode activeMode) {
+static void GlRenderSceneImpl(GlBenchImpl& imp, float angle, float sceneTimeSec, TexMode activeMode,
+                              GLuint targetFbo = 0, int targetW = 0, int targetH = 0) {
     auto& d = imp.d;
-    int w = std::max(1, imp.winW), h = std::max(1, imp.winH);
+    int w = std::max(1, targetW > 0 ? targetW : imp.winW);
+    int h = std::max(1, targetH > 0 ? targetH : imp.winH);
     if (imp.scene == SCENE_CUBE) {
         if (!imp.progCube) return;
         float aspect = (float)w / (float)h;
@@ -2523,6 +2533,7 @@ static void GlRenderSceneImpl(GlBenchImpl& imp, float angle, float sceneTimeSec,
         MatMul(rx, tr, tmp);
         MatMul(ry, tmp, model);
         MatMul(model, proj, mvp);
+        if (d.glBindFramebuffer) d.glBindFramebuffer(GL_FRAMEBUFFER, targetFbo);
         d.glViewport(0, 0, w, h);
         d.glClearColor(0.043f, 0.055f, 0.078f, 1.0f);
         d.glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -2535,7 +2546,7 @@ static void GlRenderSceneImpl(GlBenchImpl& imp, float angle, float sceneTimeSec,
         d.glBindTexture(GL_TEXTURE_2D, tex);
         if (imp.locCubeTex >= 0 && d.glGetUniformLocation) d.glUniform1i(imp.locCubeTex, 0);
         if (imp.locCubeMvp >= 0 && d.glUniformMatrix4fv) d.glUniformMatrix4fv(imp.locCubeMvp, 1, GL_FALSE, mvp);
-        d.glBindVertexArray(imp.vaoCube);
+        if (imp.vaoCube && d.glBindVertexArray) d.glBindVertexArray(imp.vaoCube);
         d.glDrawElements(GL_TRIANGLES, 36, GL_UNSIGNED_SHORT, (void*)0);
         if (std::getenv("BCNBENCH_GL_DEBUG")) {
             std::fprintf(stderr,
@@ -2544,7 +2555,7 @@ static void GlRenderSceneImpl(GlBenchImpl& imp, float angle, float sceneTimeSec,
                 (unsigned)imp.vaoCube, (unsigned)tex,
                 d.glGetError ? (unsigned)d.glGetError() : 0u);
         }
-        d.glBindVertexArray(0);
+        if (d.glBindVertexArray) d.glBindVertexArray(0);
         d.glUseProgram(0);
         return;
     }
@@ -2566,9 +2577,12 @@ static void GlRenderSceneImpl(GlBenchImpl& imp, float angle, float sceneTimeSec,
     MatMul(lightView, lightProj, lightVp);
 
     d.glEnable(GL_DEPTH_TEST);
+    if (d.glDepthFunc) d.glDepthFunc(GL_LESS);
+    if (d.glDepthMask) d.glDepthMask(GL_TRUE);
     d.glEnable(GL_CULL_FACE);
     d.glFrontFace(GL_CW);
     d.glCullFace(GL_BACK);
+    if (imp.vaoCourtyard && d.glBindVertexArray) d.glBindVertexArray(imp.vaoCourtyard);
     d.glBindBuffer(GL_ARRAY_BUFFER, imp.vboCourtyard);
     d.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, imp.eboCourtyard);
 
@@ -2595,9 +2609,9 @@ static void GlRenderSceneImpl(GlBenchImpl& imp, float angle, float sceneTimeSec,
         }
         d.glDisableVertexAttribArray(0);
         if (d.glPolygonOffset) d.glDisable(GL_POLYGON_OFFSET_FILL);
-        d.glBindFramebuffer(GL_FRAMEBUFFER, 0);
     }
 
+    if (d.glBindFramebuffer) d.glBindFramebuffer(GL_FRAMEBUFFER, targetFbo);
     d.glViewport(0, 0, w, h);
     d.glClearColor(imp.lights.fogColor[0], imp.lights.fogColor[1], imp.lights.fogColor[2], 1.0f);
     d.glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -2658,8 +2672,305 @@ static void GlRenderSceneImpl(GlBenchImpl& imp, float angle, float sceneTimeSec,
     d.glUseProgram(0);
     d.glBindBuffer(GL_ARRAY_BUFFER, 0);
     d.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+    if (d.glBindVertexArray) d.glBindVertexArray(0);
     d.glDisable(GL_CULL_FACE);
     d.glFrontFace(GL_CCW);
+}
+
+static void RunGlCourtyardValidation(GlDispatch& d, const ApiCapabilities& probe,
+                                     const Options& opt, int* totalUploads,
+                                     const SimPhaseRecordFn& recordRow,
+                                     VerifyProgressTracker* progress) {
+    if (!IsCourtyardVerifyEnabled(opt)) return;
+    const auto& specs = CourtyardVerifySpecs();
+
+    auto glModeSupported = [&](const CourtyardVerifySpec& sp) -> bool {
+        if (sp.texMode == MODE_BC1 || sp.texMode == MODE_BC3)
+            return probe.glS3tc && probe.fmtSupported[sp.diagFmt];
+        if (sp.texMode == MODE_BC5)
+            return probe.glRgtc && probe.fmtSupported[sp.diagFmt];
+        if (sp.texMode == MODE_BC7)
+            return probe.glBptc && probe.fmtSupported[sp.diagFmt];
+        return false;
+    };
+
+    bool anyRunnable = false;
+    for (const auto& sp : specs) {
+        if (IsCourtyardCaseEnabled(opt, sp.caseName) && glModeSupported(sp)) {
+            anyRunnable = true;
+            break;
+        }
+    }
+    if (!anyRunnable) {
+        for (const auto& sp : specs) {
+            if (!IsCourtyardCaseEnabled(opt, sp.caseName)) continue;
+            recordRow(MakeCourtyardSkippedRow(sp, "gl_unsupported_format"), false);
+        }
+        return;
+    }
+
+    auto failAllRunnable = [&](const char* reason) {
+        for (const auto& sp : specs) {
+            if (!IsCourtyardCaseEnabled(opt, sp.caseName)) continue;
+            if (!glModeSupported(sp)) {
+                recordRow(MakeCourtyardSkippedRow(sp, "gl_unsupported_format"), false);
+            } else {
+                recordRow(MakeCourtyardFailedRow(sp, reason), true);
+            }
+        }
+    };
+
+    GlBenchImpl imp;
+    imp.d = d;
+    imp.scene = SCENE_COURTYARD;
+    imp.preset = PRESET_MASONRY;
+    imp.resolution = kCourtyardVerifyTexRes;
+    imp.texSeed = 0u;
+    imp.winW = kCourtyardVerifyW;
+    imp.winH = kCourtyardVerifyH;
+
+    GLuint fboOut = 0, texOut = 0, rboOut = 0;
+
+    auto cleanupCourt = [&]() {
+        for (int m = 0; m < MODE_INTERACTIVE_COUNT; m++) {
+            for (int mat = 0; mat < MAT_COUNT; mat++) {
+                if (imp.ctDiff[mat][m] && d.glDeleteTextures) d.glDeleteTextures(1, &imp.ctDiff[mat][m]);
+                if (imp.ctNorm[mat][m] && d.glDeleteTextures) d.glDeleteTextures(1, &imp.ctNorm[mat][m]);
+            }
+        }
+        if (imp.texShadow && d.glDeleteTextures) d.glDeleteTextures(1, &imp.texShadow);
+        if (imp.fboShadow && d.glDeleteFramebuffers) d.glDeleteFramebuffers(1, &imp.fboShadow);
+        if (imp.vboCourtyard && d.glDeleteBuffers) d.glDeleteBuffers(1, &imp.vboCourtyard);
+        if (imp.eboCourtyard && d.glDeleteBuffers) d.glDeleteBuffers(1, &imp.eboCourtyard);
+        if (imp.vaoCourtyard && d.glDeleteVertexArrays) d.glDeleteVertexArrays(1, &imp.vaoCourtyard);
+        if (imp.progCourtyard && d.glDeleteProgram) d.glDeleteProgram(imp.progCourtyard);
+        if (imp.progShadow && d.glDeleteProgram) d.glDeleteProgram(imp.progShadow);
+        if (d.glBindFramebuffer) d.glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        if (fboOut && d.glDeleteFramebuffers) d.glDeleteFramebuffers(1, &fboOut);
+        if (texOut && d.glDeleteTextures) d.glDeleteTextures(1, &texOut);
+        if (rboOut && d.glDeleteRenderbuffers) d.glDeleteRenderbuffers(1, &rboOut);
+    };
+
+    if (d.glDisable) d.glDisable(GL_BLEND);
+    if (d.glDepthMask) d.glDepthMask(GL_TRUE);
+    if (d.glDepthFunc) d.glDepthFunc(GL_LESS);
+    if (d.glActiveTexture) d.glActiveTexture(GL_TEXTURE0);
+    if (d.glBindVertexArray) d.glBindVertexArray(0);
+    if (d.glGetError) while (d.glGetError() != 0) {}
+
+    std::string progErr;
+    imp.progCourtyard = CreateGlProgram(d, kBenchCourtyardVS, kBenchCourtyardFS, nullptr, nullptr, nullptr, &progErr);
+    if (!imp.progCourtyard) {
+        failAllRunnable("courtyard_render_failed");
+        cleanupCourt();
+        return;
+    }
+    imp.locMvp = d.glGetUniformLocation(imp.progCourtyard, "uMvp");
+    imp.locModel = d.glGetUniformLocation(imp.progCourtyard, "uModel");
+    imp.locLightMvp = d.glGetUniformLocation(imp.progCourtyard, "uLightMvp");
+    imp.locTexDiff = d.glGetUniformLocation(imp.progCourtyard, "uTexDiff");
+    imp.locTexNorm = d.glGetUniformLocation(imp.progCourtyard, "uTexNorm");
+    imp.locTexShadow = d.glGetUniformLocation(imp.progCourtyard, "uTexShadow");
+    imp.locCamPosFog = d.glGetUniformLocation(imp.progCourtyard, "uCamPosFog");
+    imp.locSunDir = d.glGetUniformLocation(imp.progCourtyard, "uSunDir");
+    imp.locSunCol = d.glGetUniformLocation(imp.progCourtyard, "uSunCol");
+    imp.locPt0Pos = d.glGetUniformLocation(imp.progCourtyard, "uPt0Pos");
+    imp.locPt0Col = d.glGetUniformLocation(imp.progCourtyard, "uPt0Col");
+    imp.locPt1Pos = d.glGetUniformLocation(imp.progCourtyard, "uPt1Pos");
+    imp.locPt1Col = d.glGetUniformLocation(imp.progCourtyard, "uPt1Col");
+    imp.locFogCol = d.glGetUniformLocation(imp.progCourtyard, "uFogCol");
+    imp.locMatParam = d.glGetUniformLocation(imp.progCourtyard, "uMatParam");
+    imp.locTintEmissive = d.glGetUniformLocation(imp.progCourtyard, "uTintEmissive");
+    imp.locShadowEnabled = d.glGetUniformLocation(imp.progCourtyard, "uShadowEnabled");
+
+    imp.progShadow = CreateGlProgram(d, kBenchShadowVS, kBenchShadowFS, nullptr, nullptr, nullptr, &progErr);
+    if (imp.progShadow && d.glGenFramebuffers && d.glCheckFramebufferStatus) {
+        imp.locShadowMvp = d.glGetUniformLocation(imp.progShadow, "uLightWorldMvp");
+        d.glGenTextures(1, &imp.texShadow);
+        d.glBindTexture(GL_TEXTURE_2D, imp.texShadow);
+        d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        d.glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24,
+                       kCourtyardVerifyShadowRes, kCourtyardVerifyShadowRes, 0,
+                       GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, nullptr);
+        d.glGenFramebuffers(1, &imp.fboShadow);
+        d.glBindFramebuffer(GL_FRAMEBUFFER, imp.fboShadow);
+        if (d.glDrawBuffer) d.glDrawBuffer(GL_NONE);
+        if (d.glReadBuffer) d.glReadBuffer(GL_NONE);
+        d.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, imp.texShadow, 0);
+        if (d.glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+            d.glDeleteFramebuffers(1, &imp.fboShadow); imp.fboShadow = 0;
+            d.glDeleteTextures(1, &imp.texShadow); imp.texShadow = 0;
+            d.glDeleteProgram(imp.progShadow); imp.progShadow = 0;
+        }
+        d.glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    }
+
+    if (!d.glGenFramebuffers || !d.glCheckFramebufferStatus || !d.glGenRenderbuffers) {
+        failAllRunnable("courtyard_render_failed");
+        cleanupCourt();
+        return;
+    }
+    d.glGenFramebuffers(1, &fboOut);
+    d.glBindFramebuffer(GL_FRAMEBUFFER, fboOut);
+    d.glGenTextures(1, &texOut);
+    d.glBindTexture(GL_TEXTURE_2D, texOut);
+    d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    d.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, kCourtyardVerifyW, kCourtyardVerifyH, 0,
+                   GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    d.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texOut, 0);
+    d.glGenRenderbuffers(1, &rboOut);
+    d.glBindRenderbuffer(GL_RENDERBUFFER, rboOut);
+    d.glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, kCourtyardVerifyW, kCourtyardVerifyH);
+    d.glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, rboOut);
+    bool fboOutOk = (d.glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+    d.glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    if (!fboOutOk) {
+        failAllRunnable("courtyard_render_failed");
+        cleanupCourt();
+        return;
+    }
+
+    imp.mesh = BuildCourtyardStaticGeometry(0u);
+    BuildCourtyardDrawList(imp.mesh, kVerifyCameraTimeSec, imp.draws, imp.lights);
+    if (d.glGenVertexArrays) {
+        d.glGenVertexArrays(1, &imp.vaoCourtyard);
+        d.glBindVertexArray(imp.vaoCourtyard);
+    }
+    d.glGenBuffers(1, &imp.vboCourtyard);
+    d.glBindBuffer(GL_ARRAY_BUFFER, imp.vboCourtyard);
+    d.glBufferData(GL_ARRAY_BUFFER, (ptrdiff_t)(imp.mesh.vertices.size() * sizeof(SceneVertex)),
+                   imp.mesh.vertices.data(), GL_STATIC_DRAW);
+    d.glGenBuffers(1, &imp.eboCourtyard);
+    d.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, imp.eboCourtyard);
+    d.glBufferData(GL_ELEMENT_ARRAY_BUFFER, (ptrdiff_t)(imp.mesh.indices.size() * sizeof(uint16_t)),
+                   imp.mesh.indices.data(), GL_STATIC_DRAW);
+    d.glEnableVertexAttribArray(0);
+    d.glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(SceneVertex), (void*)0);
+    d.glEnableVertexAttribArray(1);
+    d.glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(SceneVertex), (void*)12);
+    d.glEnableVertexAttribArray(2);
+    d.glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, sizeof(SceneVertex), (void*)24);
+    d.glEnableVertexAttribArray(3);
+    d.glVertexAttribPointer(3, 2, GL_FLOAT, GL_FALSE, sizeof(SceneVertex), (void*)36);
+    if (d.glBindVertexArray) d.glBindVertexArray(0);
+    d.glBindBuffer(GL_ARRAY_BUFFER, 0);
+    d.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+
+    const int sz = kCourtyardVerifyTexRes;
+    const bool aniso = probe.glMaxAniso > 1.0f;
+    auto uploadRgba = [&](const std::vector<uint8_t>& rgba) -> GLuint {
+        GLuint tid = 0;
+        d.glGenTextures(1, &tid);
+        d.glBindTexture(GL_TEXTURE_2D, tid);
+        d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+        d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+        if (aniso && d.glTexParameterf)
+            d.glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, std::min(8.0f, probe.glMaxAniso));
+        d.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, sz, sz, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+        if (d.glGenerateMipmap) d.glGenerateMipmap(GL_TEXTURE_2D);
+        if (totalUploads) (*totalUploads)++;
+        return tid;
+    };
+    auto uploadComp = [&](TexMode m, GLenum glFmt, const std::vector<uint8_t>& src) -> GLuint {
+        if (!d.glCompressedTexImage2D) return 0;
+        std::vector<uint8_t> enc = EncodeImageBCn(m, src, sz, sz);
+        GLuint tid = 0;
+        d.glGenTextures(1, &tid);
+        d.glBindTexture(GL_TEXTURE_2D, tid);
+        d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+        d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+        if (aniso && d.glTexParameterf)
+            d.glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, std::min(8.0f, probe.glMaxAniso));
+        d.glCompressedTexImage2D(GL_TEXTURE_2D, 0, glFmt, sz, sz, 0, (GLsizei)enc.size(), enc.data());
+        if (d.glGetError && d.glGetError() != 0) {
+            d.glDeleteTextures(1, &tid);
+            return 0;
+        }
+        if (d.glGenerateMipmap) d.glGenerateMipmap(GL_TEXTURE_2D);
+        if (totalUploads) (*totalUploads)++;
+        return tid;
+    };
+
+    bool needMode[MODE_INTERACTIVE_COUNT]{};
+    for (const auto& sp : specs) {
+        if (IsCourtyardCaseEnabled(opt, sp.caseName) && glModeSupported(sp))
+            needMode[sp.texMode] = true;
+    }
+    bool modeUploadFailed[MODE_INTERACTIVE_COUNT]{};
+
+    for (int mat = 0; mat < MAT_COUNT; mat++) {
+        std::vector<uint8_t> albedo, normal;
+        BuildCourtyardMaterialTextures((CourtyardMaterialId)mat, sz, 0u, albedo, normal);
+        imp.ctDiff[mat][MODE_RAW] = uploadRgba(albedo);
+        imp.ctNorm[mat][MODE_RAW] = uploadRgba(normal);
+        if (needMode[MODE_BC1]) {
+            imp.ctDiff[mat][MODE_BC1] = uploadComp(MODE_BC1, GL_COMPRESSED_RGBA_S3TC_DXT1_EXT, albedo);
+            if (!imp.ctDiff[mat][MODE_BC1]) modeUploadFailed[MODE_BC1] = true;
+        }
+        if (needMode[MODE_BC3]) {
+            imp.ctDiff[mat][MODE_BC3] = uploadComp(MODE_BC3, GL_COMPRESSED_RGBA_S3TC_DXT5_EXT, albedo);
+            if (!imp.ctDiff[mat][MODE_BC3]) modeUploadFailed[MODE_BC3] = true;
+        }
+        if (needMode[MODE_BC5]) {
+            imp.ctNorm[mat][MODE_BC5] = uploadComp(MODE_BC5, GL_COMPRESSED_RG_RGTC2, normal);
+            if (!imp.ctNorm[mat][MODE_BC5]) modeUploadFailed[MODE_BC5] = true;
+        }
+        if (needMode[MODE_BC7]) {
+            imp.ctDiff[mat][MODE_BC7] = uploadComp(MODE_BC7, GL_COMPRESSED_RGBA_BPTC_UNORM, albedo);
+            if (!imp.ctDiff[mat][MODE_BC7]) modeUploadFailed[MODE_BC7] = true;
+        }
+    }
+    d.glBindTexture(GL_TEXTURE_2D, 0);
+
+    if (progress) progress->SetActiveLabel("courtyard_ref", "render");
+    GlRenderSceneImpl(imp, 0.0f, kVerifyCameraTimeSec, MODE_RAW, fboOut, kCourtyardVerifyW, kCourtyardVerifyH);
+    if (d.glFinish) d.glFinish();
+    if (d.glBindFramebuffer) d.glBindFramebuffer(GL_FRAMEBUFFER, fboOut);
+    if (d.glPixelStorei) d.glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    if (d.glReadBuffer) d.glReadBuffer(GL_COLOR_ATTACHMENT0);
+    std::vector<uint8_t> rawBytes((size_t)kCourtyardVerifyW * (size_t)kCourtyardVerifyH * 4u, 0);
+    d.glReadPixels(0, 0, kCourtyardVerifyW, kCourtyardVerifyH, GL_RGBA, GL_UNSIGNED_BYTE, rawBytes.data());
+    std::vector<uint8_t> refFlipped = FlipRgba8Vertical(rawBytes.data(), kCourtyardVerifyW, kCourtyardVerifyH);
+    std::vector<float> refRgba = Rgba8BytesToFloatRgba(refFlipped.data(), kCourtyardVerifyW, kCourtyardVerifyH);
+
+    for (const auto& sp : specs) {
+        if (!IsCourtyardCaseEnabled(opt, sp.caseName)) continue;
+        if (!glModeSupported(sp)) {
+            recordRow(MakeCourtyardSkippedRow(sp, "gl_unsupported_format"), false);
+            continue;
+        }
+        if (progress) progress->BeginCase(sp.caseName, sp.diagFmt, "render");
+        if (modeUploadFailed[sp.texMode]) {
+            recordRow(MakeCourtyardFailedRow(sp, "courtyard_render_failed"), true);
+            continue;
+        }
+        double t0 = CourtyardSteadyNowMs();
+        GlRenderSceneImpl(imp, 0.0f, kVerifyCameraTimeSec, sp.texMode, fboOut, kCourtyardVerifyW, kCourtyardVerifyH);
+        if (d.glFinish) d.glFinish();
+        if (d.glBindFramebuffer) d.glBindFramebuffer(GL_FRAMEBUFFER, fboOut);
+        if (d.glPixelStorei) d.glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        if (d.glReadBuffer) d.glReadBuffer(GL_COLOR_ATTACHMENT0);
+        std::vector<uint8_t> gpuBytes((size_t)kCourtyardVerifyW * (size_t)kCourtyardVerifyH * 4u, 0);
+        d.glReadPixels(0, 0, kCourtyardVerifyW, kCourtyardVerifyH, GL_RGBA, GL_UNSIGNED_BYTE, gpuBytes.data());
+        int durMs = (int)std::round(CourtyardSteadyNowMs() - t0);
+        std::vector<uint8_t> gpuFlipped = FlipRgba8Vertical(gpuBytes.data(), kCourtyardVerifyW, kCourtyardVerifyH);
+        std::vector<float> gpuRgba = Rgba8BytesToFloatRgba(gpuFlipped.data(), kCourtyardVerifyW, kCourtyardVerifyH);
+        ResultRow r = EvaluateCourtyardComparison(
+            sp, refRgba.data(), gpuRgba.data(),
+            kCourtyardVerifyW, kCourtyardVerifyH, durMs,
+            "gl", VariantArchTag(), opt.dump_png);
+        recordRow(r, true);
+    }
+
+    cleanupCourt();
 }
 
 void GlBenchContext::RenderFrame(float dt, float angle, float sceneTimeSec, TexMode activeMode) {
