@@ -2862,18 +2862,22 @@ static void RunGlCourtyardValidation(GlDispatch& d, const ApiCapabilities& probe
 
     const int sz = kCourtyardVerifyTexRes;
     const bool aniso = probe.glMaxAniso > 1.0f;
+    // Level-0 sampling only (LINEAR min filter, no generated mipmaps): the
+    // classic GL path also verifies level 0 only, and driver-side mipmap
+    // generation from compressed textures proved unreliable through
+    // Zink/PanVK, which swamped the decode delta this scene comparison
+    // measures.  Both reference and BC renders share this setup.
     auto uploadRgba = [&](const std::vector<uint8_t>& rgba) -> GLuint {
         GLuint tid = 0;
         d.glGenTextures(1, &tid);
         d.glBindTexture(GL_TEXTURE_2D, tid);
-        d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
         d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
         if (aniso && d.glTexParameterf)
             d.glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, std::min(8.0f, probe.glMaxAniso));
         d.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, sz, sz, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
-        if (d.glGenerateMipmap) d.glGenerateMipmap(GL_TEXTURE_2D);
         if (totalUploads) (*totalUploads)++;
         return tid;
     };
@@ -2883,7 +2887,7 @@ static void RunGlCourtyardValidation(GlDispatch& d, const ApiCapabilities& probe
         GLuint tid = 0;
         d.glGenTextures(1, &tid);
         d.glBindTexture(GL_TEXTURE_2D, tid);
-        d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
         d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
@@ -2894,7 +2898,6 @@ static void RunGlCourtyardValidation(GlDispatch& d, const ApiCapabilities& probe
             d.glDeleteTextures(1, &tid);
             return 0;
         }
-        if (d.glGenerateMipmap) d.glGenerateMipmap(GL_TEXTURE_2D);
         if (totalUploads) (*totalUploads)++;
         return tid;
     };

@@ -13,6 +13,7 @@
 #include "bcn_png.hpp"
 #include "bcn_result.hpp"
 #include "bcn_unified_report.hpp"
+#include "bcdec.h"
 
 #include <algorithm>
 #include <cmath>
@@ -2340,13 +2341,83 @@ static void RunDx9CourtyardValidation(IDirect3D9* d3d, IDirect3DDevice9* dev, D3
         return !outRgba->empty();
     };
 
-    std::vector<float> refRgba;
-    bool refOk = renderDx9Courtyard(MODE_RAW, &refRgba);
+    // Reference renders use textures decoded on the CPU from the exact encoded
+    // bytes uploaded to the GPU, so the comparison isolates GPU BC decoding
+    // from encoder loss.  This matters most for BC5 normals: small xy errors
+    // change the normal-dependent shadow bias and flip lit/shadow regions,
+    // which swamped the DX9 BC5 scene delta even though BC5 quad sampling
+    // verified correctly.
+    auto decodeBcToRgba = [&](TexMode mode, const std::vector<uint8_t>& src) -> std::vector<uint8_t> {
+        const int sz = kCourtyardVerifyTexRes;
+        std::vector<uint8_t> enc = EncodeImageBCn(mode, src, sz, sz);
+        const int bpb = (mode == MODE_BC1) ? 8 : 16;
+        if ((int)enc.size() < ((sz / 4) * bpb) * (sz / 4)) return {};
+        std::vector<uint8_t> out((size_t)sz * sz * 4, 0);
+        for (int y = 0; y < sz; y += 4) {
+            for (int x = 0; x < sz; x += 4) {
+                const uint8_t* blk = enc.data() + (size_t)(y / 4) * ((sz / 4) * bpb) + (size_t)(x / 4) * bpb;
+                if (mode == MODE_BC5) {
+                    uint8_t rg[16 * 2];
+                    bcdec_bc5(blk, rg, 8);
+                    for (int i = 0; i < 16; i++) {
+                        uint8_t* px = &out[((size_t)(y + i / 4) * sz + (x + i % 4)) * 4];
+                        px[0] = rg[i * 2 + 0];
+                        px[1] = rg[i * 2 + 1];
+                        px[2] = 0;
+                        px[3] = 255;
+                    }
+                } else {
+                    uint8_t tmp[16 * 4];
+                    if (mode == MODE_BC1) bcdec_bc1(blk, tmp, 16);
+                    else if (mode == MODE_BC3) bcdec_bc3(blk, tmp, 16);
+                    else bcdec_bc7(blk, tmp, 16);
+                    for (int i = 0; i < 16; i++) {
+                        uint8_t* px = &out[((size_t)(y + i / 4) * sz + (x + i % 4)) * 4];
+                        std::memcpy(px, &tmp[i * 4], 4);
+                    }
+                }
+            }
+        }
+        return out;
+    };
+
+    auto renderDx9CourtyardDecodedRef = [&](TexMode mode, std::vector<float>* outRgba) -> bool {
+        IDirect3DTexture9* swappedDiff[MAT_COUNT] = {};
+        IDirect3DTexture9* swappedNorm[MAT_COUNT] = {};
+        IDirect3DTexture9* decodedTex[MAT_COUNT] = {};
+        bool ok = setupOk;
+        for (int mat = 0; ok && mat < MAT_COUNT; mat++) {
+            std::vector<uint8_t> albedo, normal;
+            BuildCourtyardMaterialTextures((CourtyardMaterialId)mat, kCourtyardVerifyTexRes, kDefaultTexSeed, albedo, normal);
+            std::vector<uint8_t> decoded = decodeBcToRgba(mode, (mode == MODE_BC5) ? normal : albedo);
+            if (decoded.empty() || !UploadDx9Rgba8Tex(dev, kCourtyardVerifyTexRes, decoded, &decodedTex[mat])) {
+                ok = false;
+                break;
+            }
+            if (mode == MODE_BC5) {
+                swappedNorm[mat] = m.ctNorm[mat][MODE_RAW];
+                m.ctNorm[mat][MODE_RAW] = decodedTex[mat];
+            } else {
+                swappedDiff[mat] = m.ctDiff[mat][MODE_RAW];
+                m.ctDiff[mat][MODE_RAW] = decodedTex[mat];
+            }
+        }
+        bool rendered = ok && renderDx9Courtyard(MODE_RAW, outRgba);
+        for (int mat = 0; mat < MAT_COUNT; mat++) {
+            if (swappedDiff[mat]) m.ctDiff[mat][MODE_RAW] = swappedDiff[mat];
+            if (swappedNorm[mat]) m.ctNorm[mat][MODE_RAW] = swappedNorm[mat];
+            if (decodedTex[mat]) decodedTex[mat]->Release();
+        }
+        return rendered;
+    };
+
     for (const auto& sp : specs) {
         if (!needMode[sp.texMode]) continue;
         if (progress) progress->BeginCase(sp.caseName, sp.diagFmt, "courtyard");
         if (contentHash) *contentHash = Dx9Fnv1aStr(*contentHash, sp.caseName);
         double t0 = CourtyardSteadyNowMs();
+        std::vector<float> refRgba;
+        bool refOk = renderDx9CourtyardDecodedRef(sp.texMode, &refRgba);
         if (!refOk) {
             recordRow(MakeCourtyardFailedRow(sp, "courtyard_render_failed", (int)(CourtyardSteadyNowMs() - t0)), false);
             continue;
