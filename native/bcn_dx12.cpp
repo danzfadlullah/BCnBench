@@ -960,7 +960,7 @@ int RunVerificationDx12(const Options& opt, const char* out_path,
         emitLine(FormatSummary(passCount, failCount, skippedCount, limitedCount,
                                totalUploads, requiredSkippedCount));
         writer.Close();
-        if (ownsProgress) progress->Finish();
+        if (progress) progress->Finish();
         int ec = ExitCode(failCount, requiredSkippedCount);
         if (ec == 0) ec = 2;
         if (summary_out) {
@@ -1863,7 +1863,7 @@ int RunVerificationDx12(const Options& opt, const char* out_path,
                                         totalUploads, requiredSkippedCount);
     emitLine(sumLine);
     writer.Close();
-    if (ownsProgress) progress->Finish();
+    if (progress) progress->Finish();
 
     int exitCode = ExitCode(failCount, requiredSkippedCount);
     if (summary_out) {

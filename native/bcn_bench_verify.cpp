@@ -533,7 +533,7 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
         emitLine(FormatSummary(passCount, failCount, skippedCount, limitedCount,
                                totalUploads, std::max(1, requiredSkippedCount)));
         writer.Close();
-        if (ownsProgress) progress->Finish();
+        if (progress) progress->Finish();
         int ec = ExitCode(failCount, std::max(1, requiredSkippedCount));
         if (summary_out) {
             *summary_out = VerifySummary{
@@ -1412,7 +1412,7 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
                                         totalUploads, requiredSkippedCount);
     emitLine(sumLine);
     writer.Close();
-    if (ownsProgress) progress->Finish();
+    if (progress) progress->Finish();
 
     int exitCode = ExitCode(failCount, requiredSkippedCount);
     if (summary_out) {
