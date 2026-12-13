@@ -119,6 +119,6 @@ g++ -O2 -std=c++17 native/*.cpp -o BCnBench_x64.exe -static -static-libgcc -stat
 cl /O2 /EHsc /std=c++17 native\*.cpp /Fe:BCnBench.exe user32.lib gdi32.lib d3d11.lib dxgi.lib /link /SUBSYSTEM:WINDOWS
 ```
 
-## 由 AI 协助构建
+## 许可证
 
-BCnBench 的构建得到了大量 AI 协助（AI 编程代理 Muse 系列，经 OpenCode，由项目所有者指导并在硬件上验证）。AI 生成的代码仍可能包含错误 — 请反馈任何问题。
+MIT。见 [LICENSE](LICENSE)。第三方部分（vendored 的 `bcdec.h` 解码器、npm 依赖、字体和平台库）仍适用其各自的许可证；见 [NOTICE.md](NOTICE.md)。

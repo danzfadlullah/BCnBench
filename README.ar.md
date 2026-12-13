@@ -119,6 +119,6 @@ Windows باستخدام MSVC ‏(Developer Command Prompt):
 cl /O2 /EHsc /std=c++17 native\*.cpp /Fe:BCnBench.exe user32.lib gdi32.lib d3d11.lib dxgi.lib /link /SUBSYSTEM:WINDOWS
 ```
 
-## بُني بمساعدة الذكاء الاصطناعي
+## الترخيص
 
-بُني BCnBench بمساعدة كبيرة من الذكاء الاصطناعي (وكيل برمجة بالذكاء الاصطناعي من عائلة Muse عبر OpenCode، بتوجيه من مالك المشروع وتم التحقق منه على الأجهزة). قد لا يزال الكود المُولّد بالذكاء الاصطناعي يحتوي على أخطاء — يُرجى الإبلاغ عن أي مشكلة.
+MIT. انظر [LICENSE](LICENSE). تبقى الأجزاء الخاصة بأطراف ثالثة (مُفكك `bcdec.h` المُضمّن وتبعيات npm والخطوط ومكتبات المنصة) خاضعة لتراخيصها الخاصة؛ انظر [NOTICE.md](NOTICE.md).

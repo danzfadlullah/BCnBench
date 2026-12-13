@@ -119,6 +119,6 @@ Windows dengan MSVC (Developer Command Prompt):
 cl /O2 /EHsc /std=c++17 native\*.cpp /Fe:BCnBench.exe user32.lib gdi32.lib d3d11.lib dxgi.lib /link /SUBSYSTEM:WINDOWS
 ```
 
-## Dibangun dengan bantuan AI
+## Lisensi
 
-BCnBench dibangun dengan bantuan AI yang besar (agen coding AI keluarga Muse via OpenCode, di bawah arahan pemilik proyek dan divalidasi di perangkat keras). Kode hasil AI tetap bisa mengandung kesalahan — laporkan masalah apa pun yang Anda temukan.
+MIT. Lihat [LICENSE](LICENSE). Bagian pihak ketiga (decoder `bcdec.h` hasil vendor, dependensi npm, font, dan library platform) tetap mengikuti lisensinya masing-masing; lihat [NOTICE.md](NOTICE.md).

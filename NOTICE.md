@@ -6,14 +6,15 @@ project license is never read as relicensing it.
 
 ## AI-assisted authorship
 
-Parts of this codebase were generated with AI assistance under the direction
-of the project owner, who reviewed, integrated, tested and maintains the
-result. The MIT license above applies to the project's own contributions on
-that basis; third-party portions below keep their own terms.
+BCnBench was built with AI assistance, under the direction of the project
+owner, who reviewed, integrated, tested and maintains the result.
+AI-generated code can still contain mistakes, so please report any problems
+you find. The MIT license above applies to the project's own contributions
+on that basis; third-party portions below keep their own terms.
 
 ## Vendored third-party code
 
-`native/bcdec.h` (v0.985) — BC block decompression library by Sergii
+`native/bcdec.h` (v0.985): BC block decompression library by Sergii
 "iOrange" Kudlai, <https://github.com/iOrange/bcdec>. It is distributed
 under a dual MIT / Unlicense grant; BCnBench uses it under the MIT
 alternative. Its license header and credits are retained in the file

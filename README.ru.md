@@ -119,6 +119,6 @@ Windows с MSVC (Developer Command Prompt):
 cl /O2 /EHsc /std=c++17 native\*.cpp /Fe:BCnBench.exe user32.lib gdi32.lib d3d11.lib dxgi.lib /link /SUBSYSTEM:WINDOWS
 ```
 
-## Создано с помощью ИИ
+## Лицензия
 
-BCnBench был создан при существенной помощи ИИ (агент программирования на базе ИИ семейства Muse через OpenCode под руководством владельца проекта с проверкой на оборудовании). Код, созданный ИИ, всё ещё может содержать ошибки — сообщайте о любых проблемах.
+MIT. См. [LICENSE](LICENSE). Части сторонних авторов (vendored-декодер `bcdec.h`, npm-зависимости, шрифты и платформенные библиотеки) сохраняют свои собственные лицензии; см. [NOTICE.md](NOTICE.md).
