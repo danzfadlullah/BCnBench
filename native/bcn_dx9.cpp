@@ -2301,7 +2301,15 @@ static void RunDx9CourtyardValidation(IDirect3D9* d3d, IDirect3DDevice9* dev, D3
             size_t sz = 0;
             if (needMode[MODE_BC1] && UploadDx9BcTex(dev, kCourtyardVerifyTexRes, MODE_BC1, D3DFMT_DXT1, albedo, 8,  &m.ctDiff[mat][MODE_BC1], &sz) && totalUploads) (*totalUploads)++;
             if (needMode[MODE_BC3] && UploadDx9BcTex(dev, kCourtyardVerifyTexRes, MODE_BC3, D3DFMT_DXT5, albedo, 16, &m.ctDiff[mat][MODE_BC3], &sz) && totalUploads) (*totalUploads)++;
-            if (needMode[MODE_BC5] && UploadDx9BcTex(dev, kCourtyardVerifyTexRes, MODE_BC5, D3DFMT_ATI2, normal, 16, &m.ctNorm[mat][MODE_BC5], &sz) && totalUploads) (*totalUploads)++;
+            if (needMode[MODE_BC5]) {
+                // DXVK's ATI2 view swizzles sampled channels to (G,R,1,1), so
+                // encode the normal with R/G pre-swapped for the courtyard
+                // shader to read (nx,ny) back via .xy.  This is the same
+                // compensation the classic verify shader applies for BC5.
+                std::vector<uint8_t> swapped = normal;
+                for (size_t i = 0; i + 1 < swapped.size(); i += 4) std::swap(swapped[i], swapped[i + 1]);
+                if (UploadDx9BcTex(dev, kCourtyardVerifyTexRes, MODE_BC5, D3DFMT_ATI2, swapped, 16, &m.ctNorm[mat][MODE_BC5], &sz) && totalUploads) (*totalUploads)++;
+            }
         }
     }
 
@@ -2349,7 +2357,16 @@ static void RunDx9CourtyardValidation(IDirect3D9* d3d, IDirect3DDevice9* dev, D3
     // verified correctly.
     auto decodeBcToRgba = [&](TexMode mode, const std::vector<uint8_t>& src) -> std::vector<uint8_t> {
         const int sz = kCourtyardVerifyTexRes;
-        std::vector<uint8_t> enc = EncodeImageBCn(mode, src, sz, sz);
+        // BC5 reference bytes must match the GPU upload, which pre-swaps R/G
+        // for DXVK's ATI2 view swizzle (see the validation upload below).
+        std::vector<uint8_t> swappedSrc;
+        const std::vector<uint8_t>* encSrc = &src;
+        if (mode == MODE_BC5) {
+            swappedSrc = src;
+            for (size_t i = 0; i + 1 < swappedSrc.size(); i += 4) std::swap(swappedSrc[i], swappedSrc[i + 1]);
+            encSrc = &swappedSrc;
+        }
+        std::vector<uint8_t> enc = EncodeImageBCn(mode, *encSrc, sz, sz);
         const int bpb = (mode == MODE_BC1) ? 8 : 16;
         if ((int)enc.size() < ((sz / 4) * bpb) * (sz / 4)) return {};
         std::vector<uint8_t> out((size_t)sz * sz * 4, 0);
@@ -2361,8 +2378,10 @@ static void RunDx9CourtyardValidation(IDirect3D9* d3d, IDirect3DDevice9* dev, D3
                     bcdec_bc5(blk, rg, 8);
                     for (int i = 0; i < 16; i++) {
                         uint8_t* px = &out[((size_t)(y + i / 4) * sz + (x + i % 4)) * 4];
-                        px[0] = rg[i * 2 + 0];
-                        px[1] = rg[i * 2 + 1];
+                        // Undo the R/G pre-swap so the reference texture holds
+                        // (nx,ny) in RG, matching the RAW normal layout.
+                        px[0] = rg[i * 2 + 1];
+                        px[1] = rg[i * 2 + 0];
                         px[2] = 0;
                         px[3] = 255;
                     }
@@ -2738,9 +2757,14 @@ bool Dx9BenchContext::BuildTextures(TexPreset preset, int resolution, uint32_t t
             UploadDx9BcTex(m->dev, resolution, MODE_BC3, D3DFMT_DXT5, albedo, 16, &m->ctDiff[mat][MODE_BC3], &sz)) {
             m->ctDiffVram[MODE_BC3] += sz;
         }
-        if (caps.fmtSupported[DIAG_BC5] &&
-            UploadDx9BcTex(m->dev, resolution, MODE_BC5, D3DFMT_ATI2, normal, 16, &m->ctNorm[mat][MODE_BC5], &sz)) {
-            m->ctNormVram[MODE_BC5] += sz;
+        if (caps.fmtSupported[DIAG_BC5]) {
+            // Pre-swap R/G for DXVK's ATI2 (G,R,1,1) view swizzle; see the
+            // courtyard validation upload for the full note.
+            std::vector<uint8_t> swapped = normal;
+            for (size_t i = 0; i + 1 < swapped.size(); i += 4) std::swap(swapped[i], swapped[i + 1]);
+            if (UploadDx9BcTex(m->dev, resolution, MODE_BC5, D3DFMT_ATI2, swapped, 16, &m->ctNorm[mat][MODE_BC5], &sz)) {
+                m->ctNormVram[MODE_BC5] += sz;
+            }
         }
     }
     if (m->ctDiffVram[MODE_BC1] > 0) m->ctNormVram[MODE_BC1] = m->ctNormVram[MODE_RAW];
