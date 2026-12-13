@@ -42,7 +42,6 @@ Temple Courtyard scene (Direct3D 11, BC1 texture).
 - Thresholds are ASTC-aware: BC4/BC5 UNORM 0.02, BC4/BC5 SNORM 0.04, and odd non-4px-aligned BC1 edge sizes 0.03.
 - The Linux build uses X11 and OpenGL/GLX only (`libX11`, `libGL`), with no toolkit dependencies.
 - GitHub Actions runs the C++ host test suite, builds Windows x64/x32 and Linux x64 on every push, publishes each build as a prerelease, and scans the binaries with VirusTotal (the release page links the scan verdict and reports).
-- DX12 phase 9e has an opt-in pipeline-library segment (Advanced option **Pipeline library (phase 9e)**, off by default; `--dx12-pipelib` on the CLI). vkd3d-proton's implementation crashes the process on the Wine + Mali/PanVK stack, so it only runs when explicitly enabled — toggling the option always asks for confirmation first. The case still passes without it via the direct-create fallback. The whole burst case is likewise opt-in (**PSO cache burst (phase 9e)**, `--dx12-pso-burst`) since cold compiles can block for over a minute on PanVK.
 
 ## Output files
 
@@ -93,7 +92,6 @@ Notes per API:
 
 - DX9 splits verification shaders into `VS`, `PS2D` and optional `PS3D` (`ps_3_0`) paths so 2D BC1 to BC5 runs avoid 3D sampling restrictions. BC6H, BC7, SNORM BCn, `Texture2DArray` and TYPELESS dual views report as `N/A (DX9)` with `skipped=1` (not required).
 - DX11 and DX12 report `BC1_RGB` (`*_maps_bc1_to_rgba`) and `BC3_subrect` (`*_no_subrect_update`) as non-required skips.
-- DX12 phase 9e (`sim_phase9_pso_cache_burst`) skips its `ID3D12PipelineLibrary` segment unless `--dx12-pipelib` is passed (or the Advanced **Pipeline library** option is ticked), because that segment crashes vkd3d-proton on affected stacks. The `# phase9e ...` breadcrumb lines in the RESULT file show which step completed.
 
 ## Building from source
 

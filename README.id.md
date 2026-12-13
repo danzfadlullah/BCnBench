@@ -42,7 +42,6 @@ Scene Temple Courtyard (Direct3D 11, tekstur BC1).
 - Threshold sadar ASTC: BC4/BC5 UNORM 0.02, BC4/BC5 SNORM 0.04, dan ukuran tepi BC1 ganjil yang tidak sejajar 4px sebesar 0.03.
 - Build Linux hanya memakai X11 dan OpenGL/GLX (`libX11`, `libGL`), tanpa dependensi toolkit.
 - GitHub Actions menjalankan pengujian host C++ dan membangun Windows x64/x32 serta Linux x64 pada setiap push.
-- Fase 9e DX12 memiliki segmen pustaka pipeline opt-in (opsi Advanced **Pustaka pipeline (fase 9e)**, mati secara default; `--dx12-pipelib` di CLI). Implementasi vkd3d-proton membuat proses crash di stack Wine + Mali/PanVK, jadi segmen ini hanya berjalan bila diaktifkan secara eksplisit — mengubah opsi ini selalu meminta konfirmasi terlebih dahulu. Kasus ini tetap lolos tanpanya lewat fallback create langsung. Seluruh kasus burst juga opt-in (**Burst cache PSO (fase 9e)**, `--dx12-pso-burst`) karena kompilasi dingin dapat memblokir lebih dari semenit di PanVK.
 
 ## File hasil
 
@@ -93,7 +92,6 @@ Catatan per API:
 
 - DX9 membagi shader verifikasi ke jalur `VS`, `PS2D` dan opsional `PS3D` (`ps_3_0`) agar run 2D BC1 sampai BC5 menghindari batasan sampling 3D. BC6H, BC7, SNORM BCn, `Texture2DArray` dan view ganda TYPELESS dilaporkan sebagai `N/A (DX9)` dengan `skipped=1` (tidak wajib).
 - DX11 dan DX12 melaporkan `BC1_RGB` (`*_maps_bc1_to_rgba`) dan `BC3_subrect` (`*_no_subrect_update`) sebagai skip yang tidak wajib.
-- Fase 9e DX12 (`sim_phase9_pso_cache_burst`) melewati segmen `ID3D12PipelineLibrary` kecuali `--dx12-pipelib` diberikan (atau opsi Advanced **Pustaka pipeline** dicentang), karena segmen itu membuat vkd3d-proton crash di stack yang terdampak. Baris breadcrumb `# phase9e ...` di file RESULT menunjukkan langkah mana yang selesai.
 
 ## Membangun dari source
 
