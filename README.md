@@ -126,6 +126,4 @@ MIT — see [LICENSE](LICENSE). Third-party portions (the vendored `bcdec.h`
 decoder, npm dependencies, fonts and platform libraries) keep their own
 licenses; see [NOTICE.md](NOTICE.md).
 
-## Built with AI assistance
-
-BCnBench was built with substantial AI assistance (an AI coding agent, Muse family via OpenCode, under the project owner's direction and validated on hardware). AI-generated code can still contain mistakes — please report any problems.
+BCnBench was built with the help of AI. AI-generated code can still contain mistakes — please report any problems.
