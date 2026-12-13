@@ -1,6 +1,7 @@
 // bcn_dx9.cpp — Direct3D 9 Capability Probe, Readback Verification & Child-HWND 3D Benchmark
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <chrono>
 #include <d3d9.h>
 #include <d3dcompiler.h>
 
@@ -381,10 +382,8 @@ float4 PSMain(VSOut input) : COLOR0 {
 )";
 
 static double Dx9NowMs() {
-    static LARGE_INTEGER freq = []() { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return f; }();
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return (double)t.QuadPart * 1000.0 / (double)freq.QuadPart;
+    return (double)std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
 static uint32_t Dx9Fnv1aUpdate(uint32_t h, const void* data, size_t len) {

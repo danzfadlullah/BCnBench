@@ -1,6 +1,7 @@
 // bcn_dxvk_d3d11.cpp — Direct3D 11 DXVK Feature Probe & Phase D11-0..D11-7 Simulation Suite
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <chrono>
 #include <d3d11.h>
 #include <dxgi.h>
 #include <d3dcompiler.h>
@@ -30,10 +31,8 @@ static PFN_D3DCompileD11 LoadD3DCompile11() {
 }
 
 static double NowMs11() {
-    static LARGE_INTEGER freq = []() { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return f; }();
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return (double)t.QuadPart * 1000.0 / (double)freq.QuadPart;
+    return (double)std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
 // Local mirror structs for CheckFeatureSupport to avoid MinGW-w64 SDK header version drift

@@ -1,6 +1,7 @@
 // bcn_dxvk_d3d9.cpp — Direct3D 9 / D3D9Ex DXVK Feature Probe & Phase D9-0..D9-5 Simulation Suite
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <chrono>
 #include <d3d9.h>
 #include <d3dcompiler.h>
 
@@ -43,10 +44,8 @@ static PFN_D3DCompileD9 LoadD3DCompileD9() {
 }
 
 static double NowMs9() {
-    static LARGE_INTEGER freq = []() { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return f; }();
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return (double)t.QuadPart * 1000.0 / (double)freq.QuadPart;
+    return (double)std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
 static bool CompileD3D9Shader(PFN_D3DCompileD9 comp, IDirect3DDevice9* dev,

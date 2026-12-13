@@ -12,7 +12,12 @@
 
 namespace bcn {
 
-static constexpr uint64_t kDefaultVerifyStallMs = 12000ull;
+// 45s (was 12s): a single cold pipeline compile on PanVK through
+// DXVM legitimately blocks one worker call for tens of seconds
+// (observed >30s in the DX12 PSO burst), which tripped the stall
+// banner while the case was progressing normally. True hangs
+// (e.g. the DX9 presenter stall) still surface within a minute.
+static constexpr uint64_t kDefaultVerifyStallMs = 45000ull;
 static constexpr int kProgressDiagCount = 7;
 
 inline uint64_t MonotonicNowMs() {

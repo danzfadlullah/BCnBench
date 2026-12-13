@@ -1,5 +1,6 @@
 // bcn_dx12_sim.cpp — DX12 Phase 0-10 real-game workload simulation & vkd3d-proton capability probe
 #include "bcn_dx12_sim.hpp"
+#include <chrono>
 #include "bcn_bench_verify.hpp"
 #include "bcn_core.hpp"
 #include "bcn_dx12_dxil.hpp"
@@ -734,10 +735,8 @@ static void SimUavBarrier(ID3D12GraphicsCommandList* cl, ID3D12Resource* res) {
 }
 
 static double SimNowMs() {
-    static LARGE_INTEGER freq = []() { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return f; }();
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return (double)t.QuadPart * 1000.0 / (double)freq.QuadPart;
+    return (double)std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
 constexpr DWORD kSimTimeoutMs = 5000;
