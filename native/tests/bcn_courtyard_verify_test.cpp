@@ -162,7 +162,43 @@ int main() {
 #endif
     }
 
-    // 6. Skipped & Failed row helpers
+    // 6. Percentile judging: a few outlier pixels pass, widespread error fails
+    {
+        const auto& specs = bcn::CourtyardVerifySpecs();
+        const int w = 256, h = 256;
+        std::vector<float> refImg((size_t)w * h * 4, 0.0f);
+        std::vector<float> img((size_t)w * h * 4, 0.0f);
+        for (int i = 0; i < w * h; i++) {
+            const float v = (i % 2 == 0) ? 0.10f : 0.85f;
+            for (int c = 0; c < 3; c++) {
+                refImg[i * 4 + c] = v;
+                img[i * 4 + c] = v + 0.02f;
+            }
+            img[i * 4 + 3] = refImg[i * 4 + 3] = 1.0f;
+        }
+
+        // 10 outlier pixels at +0.5 over the reference: judged delta stays at
+        // the common +0.02, and the true worst pixel is still reported.
+        std::vector<float> outlierImg = img;
+        for (int i = 0; i < 10; i++) outlierImg[i * 4 + 0] = refImg[i * 4 + 0] + 0.50f;
+        bcn::ResultRow outRow = bcn::EvaluateCourtyardComparison(
+            specs[3], refImg.data(), outlierImg.data(), w, h, 5, "vk", "x64", false);
+        assert(outRow.reason.empty());
+        assert(outRow.max_delta <= specs[3].limit);
+        assert(outRow.note.find("worst=0.5000") != std::string::npos);
+
+        // Widespread +0.20 error still fails the judged percentile.
+        std::vector<float> wideImg = img;
+        for (int i = 0; i < w * h; i++)
+            for (int c = 0; c < 3; c++)
+                wideImg[i * 4 + c] = refImg[i * 4 + c] + 0.20f;
+        bcn::ResultRow wideRow = bcn::EvaluateCourtyardComparison(
+            specs[3], refImg.data(), wideImg.data(), w, h, 5, "vk", "x64", false);
+        assert(wideRow.reason == "courtyard_delta_exceeded");
+        assert(wideRow.max_delta > specs[3].limit);
+    }
+
+    // 7. Skipped & Failed row helpers
     {
         const auto& specs = bcn::CourtyardVerifySpecs();
         bcn::ResultRow sk = bcn::MakeCourtyardSkippedRow(specs[3], "dx9_unsupported_format");
