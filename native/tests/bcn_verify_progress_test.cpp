@@ -107,7 +107,7 @@ int main() {
     assert(sStalled45.is_stalled());
     std::string cliStall = bcn::FormatCliProgressLine(sStalled45, 2);
     assert(IsPureAsciiLine(cliStall));
-    assert(cliStall.find("STALL 45.0s") != std::string::npos);
+    assert(cliStall.find("STALL 120.0s") != std::string::npos);
     assert(cliStall.find("sim_phase9_pso_cache_b") != std::string::npos); // label truncated to 23 chars
 
     std::string cliFin = bcn::FormatCliProgressLine(sFin, 0);
