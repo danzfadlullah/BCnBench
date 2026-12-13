@@ -42,6 +42,7 @@ Temple Courtyard 场景（Direct3D 11，BC1 纹理）。
 - 阈值针对 ASTC 做了调整：BC4/BC5 UNORM 0.02，BC4/BC5 SNORM 0.04，奇数且未按 4px 对齐的 BC1 边缘尺寸 0.03。
 - Linux 版本仅使用 X11 与 OpenGL/GLX（`libX11`、`libGL`），没有工具包依赖。
 - GitHub Actions 在每次推送时运行 C++ 主机测试套件，并构建 Windows x64/x32 与 Linux x64。
+- DX12 阶段 9e（`sim_phase9_pso_cache_burst`，24 次冷/热管道创建）为可选（高级选项 **PSO 缓存突发（阶段 9e）**，默认关闭；命令行使用 `--dx12-pso-burst`），因为冷编译在 PanVK 进程内可能阻塞超过一分钟。
 
 ## 输出文件
 

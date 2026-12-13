@@ -42,6 +42,7 @@ Temple Courtyard scene (Direct3D 11, BC1 texture).
 - Thresholds are ASTC-aware: BC4/BC5 UNORM 0.02, BC4/BC5 SNORM 0.04, and odd non-4px-aligned BC1 edge sizes 0.03.
 - The Linux build uses X11 and OpenGL/GLX only (`libX11`, `libGL`), with no toolkit dependencies.
 - GitHub Actions runs the C++ host test suite, builds Windows x64/x32 and Linux x64 on every push, publishes each build as a prerelease, and scans the binaries with VirusTotal (the release page links the scan verdict and reports).
+- DX12 phase 9e (`sim_phase9_pso_cache_burst`, 24 cold/warm pipeline creations) is opt-in (**PSO cache burst (phase 9e)** Advanced option, off by default; `--dx12-pso-burst` on the CLI) since cold compiles can block for over a minute on PanVK in-process.
 
 ## Output files
 

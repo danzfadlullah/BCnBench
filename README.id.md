@@ -42,6 +42,7 @@ Scene Temple Courtyard (Direct3D 11, tekstur BC1).
 - Threshold sadar ASTC: BC4/BC5 UNORM 0.02, BC4/BC5 SNORM 0.04, dan ukuran tepi BC1 ganjil yang tidak sejajar 4px sebesar 0.03.
 - Build Linux hanya memakai X11 dan OpenGL/GLX (`libX11`, `libGL`), tanpa dependensi toolkit.
 - GitHub Actions menjalankan pengujian host C++ dan membangun Windows x64/x32 serta Linux x64 pada setiap push.
+- Fase 9e DX12 (`sim_phase9_pso_cache_burst`, 24 pembuatan pipeline dingin/hangat) bersifat opt-in (opsi Advanced **Burst cache PSO (fase 9e)**, mati secara default; `--dx12-pso-burst` di CLI) karena kompilasi dingin dapat memblokir lebih dari semenit di PanVK dalam proses.
 
 ## File hasil
 
