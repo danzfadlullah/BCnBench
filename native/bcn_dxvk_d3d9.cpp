@@ -681,6 +681,11 @@ PSOut PSMain(VSOut i) {
                 dev->BeginScene();
                 for (int i = 0; i < maxIters; i++) {
                     if (i > 0 && (NowMs9() - pStart) >= capMs) break;
+                    if (progress) {
+                        char hb[32];
+                        std::snprintf(hb, sizeof(hb), "burst_%d", i);
+                        progress->Heartbeat(hb);
+                    }
                     dev->SetRenderState(D3DRS_ALPHABLENDENABLE, (i & 1) ? TRUE : FALSE);
                     dev->SetRenderState(D3DRS_SRCBLEND, (i & 2) ? D3DBLEND_SRCALPHA : D3DBLEND_ONE);
                     dev->SetRenderState(D3DRS_DESTBLEND, (i & 4) ? D3DBLEND_INVSRCALPHA : D3DBLEND_ZERO);

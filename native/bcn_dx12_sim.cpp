@@ -5390,6 +5390,11 @@ VSOut VSMain(uint vid : SV_VertexID) {
                 compileFn(kBurstVsHlsl, std::strlen(kBurstVsHlsl), nullptr, nullptr, nullptr, "VSMain", "vs_5_0", 0, 0, &vs, nullptr);
                 std::vector<ID3DBlob*> psBlobs(kMaxPsos, nullptr);
                 for (int i = 0; i < kMaxPsos; i++) {
+                    if (progress) {
+                        char hb[32];
+                        std::snprintf(hb, sizeof(hb), "pso_compile_%d", i);
+                        progress->Heartbeat(hb);
+                    }
                     char psSrc[256];
                     float cr = 0.1f + 0.03f * (float)i;
                     float cg = 0.8f - 0.02f * (float)i;
@@ -5436,6 +5441,12 @@ VSOut VSMain(uint vid : SV_VertexID) {
                     double coldStart = SimNowMs();
                     for (int i = 0; i < kMaxPsos; i++) {
                         if (builtCount > 0 && (SimNowMs() - coldStart) >= kBudgetMs) break;
+                        if (progress) {
+                            char hb[32];
+                            std::snprintf(hb, sizeof(hb), "pso_cold_%d", i);
+                            progress->Heartbeat(hb);
+                        }
+
                         if (!psBlobs[i]) continue;
                         D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
                         pd.pRootSignature = rs;
@@ -5508,6 +5519,11 @@ VSOut VSMain(uint vid : SV_VertexID) {
                     ID3D12PipelineState* lastWarmPso = nullptr;
                     int warmLoaded = 0;
                     for (int i = 0; i < builtCount; i++) {
+                        if (progress) {
+                            char hb[32];
+                            std::snprintf(hb, sizeof(hb), "pso_warm_%d", i);
+                            progress->Heartbeat(hb);
+                        }
                         if (!psBlobs[i]) continue;
                         D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
                         pd.pRootSignature = rs;

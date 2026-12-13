@@ -1342,6 +1342,11 @@ float4 PSMainAlt(VOut i) : SV_TARGET { return float4(uColor.bgra * 0.5f + 0.25f)
                     int count = 0;
                     bool hitBudget = false;
                     for (int p = 0; p < maxPerms; p++) {
+                        if (progress) {
+                            char hb[32];
+                            std::snprintf(hb, sizeof(hb), "burst_%d", p);
+                            progress->Heartbeat(hb);
+                        }
                         int bi = p % 4;
                         int di = (p / 4) % 3;
                         int ri = (p / 12) % 3;
