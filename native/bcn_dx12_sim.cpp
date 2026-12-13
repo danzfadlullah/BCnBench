@@ -5358,6 +5358,16 @@ float4 PSMain(VSOut i) : SV_TARGET { return tex0.Load(int3(0, 0, 0)); }
         }
 
         // 9e: PSO Compile Burst (Time-Boxed Cold vs Warm via PipelineLibrary + Explicit GPU Readback Sync)
+        // Opt-in (Advanced DX12 option, default off): cold compiles of
+        // 24 pipelines legitimately block the worker for tens of
+        // seconds on PanVK in-process; the case is timing/coverage,
+        // not a correctness gate for other DX12 paths.
+        if (!opt.dx12_pso_burst) {
+            ResultRow r = makeSimRow("sim_phase9_pso_cache_burst", "D3D12_PSO_CACHE", "ColdWarm+PipeLib", 64, 64, "vkd3d");
+            r.skipped = true;
+            r.reason = "pso_burst_opt_in_disabled";
+            recordRow(r, false);
+        } else {
         {
             ResultRow r = makeSimRow("sim_phase9_pso_cache_burst", "D3D12_PSO_CACHE", "ColdWarm+PipeLib", 64, 64, "vkd3d");
             double t0 = SimNowMs();
@@ -5602,6 +5612,7 @@ VSOut VSMain(uint vid : SV_VertexID) {
             }
             r.ms = (int)(SimNowMs() - t0);
             recordRow(r, false);
+        }
         }
     }
 

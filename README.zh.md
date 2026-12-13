@@ -42,7 +42,7 @@ Temple Courtyard 场景（Direct3D 11，BC1 纹理）。
 - 阈值针对 ASTC 做了调整：BC4/BC5 UNORM 0.02，BC4/BC5 SNORM 0.04，奇数且未按 4px 对齐的 BC1 边缘尺寸 0.03。
 - Linux 版本仅使用 X11 与 OpenGL/GLX（`libX11`、`libGL`），没有工具包依赖。
 - GitHub Actions 在每次推送时运行 C++ 主机测试套件，并构建 Windows x64/x32 与 Linux x64。
-- DX12 阶段 9e 包含一个可选的流水线库片段（高级选项 **流水线库（阶段 9e）**，默认关闭；命令行使用 `--dx12-pipelib`）。vkd3d-proton 的实现会在 Wine + Mali/PanVK 堆栈上导致进程崩溃，因此仅在明确启用时运行 — 切换此选项时总是先要求确认。禁用时该用例仍可通过直接创建回退路径通过。
+- DX12 阶段 9e 包含一个可选的流水线库片段（高级选项 **流水线库（阶段 9e）**，默认关闭；命令行使用 `--dx12-pipelib`）。vkd3d-proton 的实现会在 Wine + Mali/PanVK 堆栈上导致进程崩溃，因此仅在明确启用时运行 — 切换此选项时总是先要求确认。禁用时该用例仍可通过直接创建回退路径通过。 整个突发用例同样为可选（**PSO 缓存突发（阶段 9e）**，`--dx12-pso-burst`），因为冷编译在 PanVK 上可能阻塞超过一分钟。
 
 ## 输出文件
 

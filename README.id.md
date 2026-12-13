@@ -42,7 +42,7 @@ Scene Temple Courtyard (Direct3D 11, tekstur BC1).
 - Threshold sadar ASTC: BC4/BC5 UNORM 0.02, BC4/BC5 SNORM 0.04, dan ukuran tepi BC1 ganjil yang tidak sejajar 4px sebesar 0.03.
 - Build Linux hanya memakai X11 dan OpenGL/GLX (`libX11`, `libGL`), tanpa dependensi toolkit.
 - GitHub Actions menjalankan pengujian host C++ dan membangun Windows x64/x32 serta Linux x64 pada setiap push.
-- Fase 9e DX12 memiliki segmen pustaka pipeline opt-in (opsi Advanced **Pustaka pipeline (fase 9e)**, mati secara default; `--dx12-pipelib` di CLI). Implementasi vkd3d-proton membuat proses crash di stack Wine + Mali/PanVK, jadi segmen ini hanya berjalan bila diaktifkan secara eksplisit — mengubah opsi ini selalu meminta konfirmasi terlebih dahulu. Kasus ini tetap lolos tanpanya lewat fallback create langsung.
+- Fase 9e DX12 memiliki segmen pustaka pipeline opt-in (opsi Advanced **Pustaka pipeline (fase 9e)**, mati secara default; `--dx12-pipelib` di CLI). Implementasi vkd3d-proton membuat proses crash di stack Wine + Mali/PanVK, jadi segmen ini hanya berjalan bila diaktifkan secara eksplisit — mengubah opsi ini selalu meminta konfirmasi terlebih dahulu. Kasus ini tetap lolos tanpanya lewat fallback create langsung. Seluruh kasus burst juga opt-in (**Burst cache PSO (fase 9e)**, `--dx12-pso-burst`) karena kompilasi dingin dapat memblokir lebih dari semenit di PanVK.
 
 ## File hasil
 
