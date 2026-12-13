@@ -892,7 +892,7 @@ int RunVerificationDx12(const Options& opt, const char* out_path,
     auto recordRow = [&](ResultRow r, bool requiredIfSkipped) {
         if (progress && progress->TakeAbortRequest()) {
             r.skipped = true;
-            r.reason = "stall_timeout_30s";
+            r.reason = "stall_timeout_60s";
         }
         emitLine(FormatResult(r));
         if (r.not_run) {

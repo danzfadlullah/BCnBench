@@ -489,7 +489,7 @@ int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
     auto recordRow = [&](ResultRow r, bool requiredIfSkipped) {
         if (progress && progress->TakeAbortRequest()) {
             r.skipped = true;
-            r.reason = "stall_timeout_30s";
+            r.reason = "stall_timeout_60s";
         }
         emitLine(FormatResult(r));
         if (r.not_run) {

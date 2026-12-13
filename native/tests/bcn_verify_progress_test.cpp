@@ -173,9 +173,9 @@ int main() {
         bcn::VerifyProgressTracker t2;
         t2.Start(2, "DX12", 105, perFmt, 1000ull, false, 1, 1);
         t2.BeginCase("some_long_case", bcn::DIAG_BC1, "sub", 2000ull);
-        t2.MaybeRequestStallAbort(bcn::kVerifyStallSkipMs, 31999ull);
+        t2.MaybeRequestStallAbort(bcn::kVerifyStallSkipMs, 61999ull);
         assert(!t2.ShouldAbortCurrentCase());
-        t2.MaybeRequestStallAbort(bcn::kVerifyStallSkipMs, 32000ull);
+        t2.MaybeRequestStallAbort(bcn::kVerifyStallSkipMs, 62000ull);
         assert(t2.ShouldAbortCurrentCase());
         assert(t2.TakeAbortRequest());
         assert(!t2.TakeAbortRequest());

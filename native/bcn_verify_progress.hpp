@@ -24,11 +24,15 @@ static constexpr uint64_t kDefaultVerifyStallMs = 120000ull;
 // heartbeat for this long, the GUI watchdog requests an abort of
 // the active case; the worker stops at its next safe point (burst
 // loops, sliced fence waits) and the case is recorded as skipped
-// with reason=stall_timeout_30s instead of blocking the suite.
+// with reason=stall_timeout_60s instead of blocking the suite.
 // A single driver call that blocks longer than this cannot be
 // interrupted mid-call; the abort takes effect right after it
-// returns, at the next safe point or at record time.
-static constexpr uint64_t kVerifyStallSkipMs = 30000ull;
+// returns, at the next safe point or at record time. 60s rather
+// than 30s: a single cold PanVK pipeline compile legitimately
+// blocks for over 50s in-process (observed), while ordinary cases
+// finish in well under a second and bursts are timeboxed to 2.5s
+// by design, so 60s separates slow-but-healthy from truly stuck.
+static constexpr uint64_t kVerifyStallSkipMs = 60000ull;
 static constexpr int kProgressDiagCount = 7;
 
 inline uint64_t MonotonicNowMs() {
@@ -225,7 +229,7 @@ public:
             nowMs - snap_.last_activity_ms >= thresholdMs) {
             abort_requested_ = true;
             abort_case_ = snap_.active_case;
-            snap_.active_substep = "stall_timeout_30s (skipping...)";
+            snap_.active_substep = "stall_timeout_60s (skipping...)";
             snap_.now_ms = nowMs;
         }
     }

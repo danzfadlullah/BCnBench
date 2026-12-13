@@ -766,7 +766,7 @@ static SimWaitResult SimWaitFence(ID3D12Fence* fence, HANDLE ev, UINT64 val,
     while (waited < timeoutMs) {
         if (progress && progress->ShouldAbortCurrentCase()) {
             res.timedOut = true;
-            res.errReason = "stall_timeout_30s";
+            res.errReason = "stall_timeout_60s";
             return res;
         }
         DWORD slice = std::min<DWORD>(250, timeoutMs - waited);
