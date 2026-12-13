@@ -1063,8 +1063,8 @@ void ProbeCapabilitiesGl(ApiCapabilities* out) {
         d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
         d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         d.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        const uint8_t blk[16] = { 0x81, 0x81, 0,0,0,0,0,0,0,0,0,0,0,0,0,0 };
-        d.glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_SIGNED_RED_RGTC1, 4, 4, 0, 16, blk);
+        const uint8_t blk[8] = { 0x81, 0x81, 0,0,0,0,0,0 };
+        d.glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_SIGNED_RED_RGTC1, 4, 4, 0, 8, blk);
         if (d.glGetError() == 0) {
             static const char* sVs = "#version 120\nattribute vec2 aPos;\nattribute vec2 aUv;\nvarying vec2 vUv;\nvoid main(){ vUv=aUv; gl_Position=vec4(aPos,0.0,1.0); }\n";
             static const char* sFs = "#version 120\nuniform sampler2D uTex;\nvarying vec2 vUv;\nvoid main(){ gl_FragColor = texture2D(uTex, vUv); }\n";
