@@ -2070,6 +2070,12 @@ static DWORD WINAPI VerifyWorkerProc(LPVOID param) {
 
     VerifyWorkerResult* res = new VerifyWorkerResult{};
     res->api = args.api;
+    // Fresh tracker state for every single-API run. If a previous
+    // worker died or was abandoned mid-run (stalled driver call),
+    // its RUNNING snapshot would otherwise leak into this run:
+    // RunVerification* only Start()s when state != RUNNING, so the
+    // banner would inherit the old case label and activity time.
+    gVerifyProgress.Reset();
     const char* outPath = bcn::VariantResultFilename(args.api);
 
     if (args.api == bcn::API_DX9) {
