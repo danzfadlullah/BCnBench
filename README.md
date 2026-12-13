@@ -126,4 +126,5 @@ MIT — see [LICENSE](LICENSE). Third-party portions (the vendored `bcdec.h`
 decoder, npm dependencies, fonts and platform libraries) keep their own
 licenses; see [NOTICE.md](NOTICE.md).
 
+
 BCnBench was built with the help of AI. AI-generated code can still contain mistakes — please report any problems.
