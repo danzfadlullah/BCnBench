@@ -96,10 +96,19 @@ int main() {
     assert(cliActive.find("[/]") != std::string::npos);
     assert(cliActive.find("DX11") != std::string::npos);
 
-    std::string cliStall = bcn::FormatCliProgressLine(sStalled, 2);
+    // Default-threshold stall formatting: a single long driver call
+    // (cold PanVK pipeline compile) legitimately exceeds the old 12s
+    // threshold, so the default is now 45s (see bcn_verify_progress.hpp).
+    bcn::VerifyProgressTracker stallTracker;
+    stallTracker.Start(2, "DX12", 105, perFmt, 1000ull, false, 1, 1);
+    stallTracker.BeginCase("sim_phase9_pso_cache_burst", bcn::DIAG_BC5, "pso_cold_3", 2000ull);
+    bcn::VerifyProgressSnapshot sStalled45 =
+        stallTracker.Snapshot(2000ull + bcn::kDefaultVerifyStallMs);
+    assert(sStalled45.is_stalled());
+    std::string cliStall = bcn::FormatCliProgressLine(sStalled45, 2);
     assert(IsPureAsciiLine(cliStall));
-    assert(cliStall.find("STALL 12.0s") != std::string::npos);
-    assert(cliStall.find("BC1_mips9") != std::string::npos);
+    assert(cliStall.find("STALL 45.0s") != std::string::npos);
+    assert(cliStall.find("sim_phase9_pso_cache_b") != std::string::npos); // label truncated to 23 chars
 
     std::string cliFin = bcn::FormatCliProgressLine(sFin, 0);
     assert(IsPureAsciiLine(cliFin));
