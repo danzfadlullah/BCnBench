@@ -7,8 +7,8 @@
   "scripts": {
     "dev": "vite --port=3000 --host=0.0.0.0",
     "build": "vite build",
-    "build:exe:x64": "x86_64-w64-mingw32-g++ -O2 -std=c++17 native/*.cpp -o public/BCnBench_x64.exe -static -static-libgcc -static-libstdc++ -mwindows -ld3d11 -ldxgi -lgdi32 -luser32",
-    "build:exe:x32": "i686-w64-mingw32-g++ -O2 -std=c++17 native/*.cpp -o public/BCnBench_x32.exe -static -static-libgcc -static-libstdc++ -mwindows -ld3d11 -ldxgi -lgdi32 -luser32",
+    "build:exe:x64": "x86_64-w64-mingw32-g++ -O2 -std=c++17 native/*.cpp -o public/BCnBench_x64.exe -static -static-libgcc -static-libstdc++ -mwindows -ld3d11 -ldxgi -lgdi32 -luser32 -lopengl32",
+    "build:exe:x32": "i686-w64-mingw32-g++ -O2 -std=c++17 native/*.cpp -o public/BCnBench_x32.exe -static -static-libgcc -static-libstdc++ -mwindows -ld3d11 -ldxgi -lgdi32 -luser32 -lopengl32",
     "build:exe": "npm run build:exe:x64 && npm run build:exe:x32",
     "build:linux": "g++ -O2 -std=c++17 native/linux/BCnBenchLinux.cpp native/bcn_i18n.cpp -o public/BCnBench_linux_x64 -lX11 -lGL -ldl -lpthread",
     "build:native": "npm run build:exe && npm run build:linux",
