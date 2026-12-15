@@ -34,6 +34,24 @@ inline std::string CurrentExeLogPrefix() {
     return base;
 }
 
+// Clean-cache environment: never reuse shader/pipeline disk caches, so
+// every verification run starts from a cold cache. A stale or mismatched
+// disk cache (e.g. written under a different downstream driver identity)
+// otherwise silently poisons results - BC textures read back black with
+// no error anywhere, which looks exactly like a driver/transcode
+// regression. On by default (opt.clean_cache); --clean-cache=off opts out.
+inline void PrepareCleanCacheEnvironment(const Options& opt) {
+    if (!opt.clean_cache) return;
+    // Mesa (PanVK/Zink/llvmpipe): disable the shader disk cache entirely.
+    SetEnvironmentVariableA("MESA_SHADER_CACHE_DISABLE", "true");
+    // DXVK state cache: point at a dedicated empty directory under the
+    // exe so no state from earlier runs (different driver identities)
+    // can leak into this run.
+    SetEnvironmentVariableA("DXVK_STATE_CACHE_PATH", ".\\BCnBench_CleanStateCache");
+    // vkd3d-proton pipeline library disk cache: same treatment.
+    SetEnvironmentVariableA("VKD3D_SHADER_CACHE_PATH", ".\\BCnBench_CleanShaderCache");
+}
+
 // Configure DXVK_LOG_PATH / DXVK_LOG_LEVEL (always during verify) and
 // DXVK_CONFIG prefer-enable options (ONLY when opt.heavy / opt.dx12_heavy is set).
 // Must be invoked BEFORE creating the first Direct3D device.
@@ -62,23 +80,7 @@ inline std::string PrepareDxvkVerifyEnvironment(const Options& opt, GraphicsApi 
     SetEnvironmentVariableA("DXVK_LOG_LEVEL", "info");
     SetEnvironmentVariableA("DXVK_LOG_PATH", ".");
 
-    // Clean-cache mode: never reuse shader/pipeline disk caches, so every
-    // verification run starts from a cold cache. A stale or mismatched disk
-    // cache (e.g. written under a different downstream driver identity)
-    // otherwise silently poisons results - BC textures read back black
-    // with no error anywhere, which looks exactly like a driver/transcode
-    // regression. Opt in with --clean-cache (see bcn_options.hpp); the
-    // default behavior is unchanged.
-    if (opt.clean_cache) {
-        // Mesa (PanVK/Zink/llvmpipe): disable the shader disk cache entirely.
-        SetEnvironmentVariableA("MESA_SHADER_CACHE_DISABLE", "true");
-        // DXVK state cache: point at a dedicated empty directory under the
-        // exe so no state from earlier runs (different driver identities)
-        // can leak into this run.
-        SetEnvironmentVariableA("DXVK_STATE_CACHE_PATH", ".\\BCnBench_CleanStateCache");
-        // vkd3d-proton pipeline library disk cache: same treatment.
-        SetEnvironmentVariableA("VKD3D_SHADER_CACHE_PATH", ".\\BCnBench_CleanShaderCache");
-    }
+    PrepareCleanCacheEnvironment(opt);
     if (api == API_DX12) {
         SetEnvironmentVariableA("VKD3D_DEBUG", "info");
         SetEnvironmentVariableA("VKD3D_LOG_FILE", logFile.c_str());

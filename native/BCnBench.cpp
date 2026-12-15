@@ -2083,8 +2083,10 @@ static DWORD WINAPI VerifyWorkerProc(LPVOID param) {
     } else if (args.api == bcn::API_DX12) {
         res->exitCode = bcn::RunVerificationDx12(args.opt, outPath, &res->summary, &gVerifyProgress);
     } else if (args.api == bcn::API_GL) {
+        bcn::PrepareCleanCacheEnvironment(args.opt);
         res->exitCode = bcn::RunVerificationGl(args.opt, outPath, &res->summary, &gVerifyProgress, &gApp.caps[bcn::API_GL]);
     } else if (args.api == bcn::API_VK) {
+        bcn::PrepareCleanCacheEnvironment(args.opt);
         res->exitCode = bcn::RunVerificationVk(args.opt, outPath, &res->summary, &gVerifyProgress, &gApp.caps[bcn::API_VK]);
     } else {
         bcn::PrepareDxvkVerifyEnvironment(args.opt, bcn::API_DX11);
@@ -3971,8 +3973,10 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
             } else if (cliOpt.api == bcn::API_DX12) {
                 exitCode = bcn::RunVerificationDx12(cliOpt, outPath, nullptr, showCliProgress ? &gVerifyProgress : nullptr);
             } else if (cliOpt.api == bcn::API_GL) {
+                bcn::PrepareCleanCacheEnvironment(cliOpt);
                 exitCode = bcn::RunVerificationGl(cliOpt, outPath, nullptr, showCliProgress ? &gVerifyProgress : nullptr);
             } else if (cliOpt.api == bcn::API_VK) {
+                bcn::PrepareCleanCacheEnvironment(cliOpt);
                 exitCode = bcn::RunVerificationVk(cliOpt, outPath, nullptr, showCliProgress ? &gVerifyProgress : nullptr);
             } else {
                 bcn::PrepareDxvkVerifyEnvironment(cliOpt, bcn::API_DX11);
