@@ -92,7 +92,7 @@ struct Options {
     bool dx12_heavy = false;
     bool dx12_pso_burst = false; // Phase 9e PSO cache burst case (opt-in)
     bool heavy = false;
-    bool clean_cache = false; // disable disk shader caches for this run (--clean-cache)
+    bool clean_cache = true; // disk shader caches OFF by default; opt out with --clean-cache=off
     bool api_all = false;
     std::string formats;
     std::string sim;
@@ -174,9 +174,10 @@ inline Options ParseOptions(int argc, char** argv) {
             opt.clean_cache = true;
         } else if (std::strncmp(arg, "--clean-cache=", 14) == 0) {
             const char* val = arg + 14;
-            opt.clean_cache = EqualsIgnoreCaseAscii(val, "1") ||
-                              EqualsIgnoreCaseAscii(val, "true") ||
-                              EqualsIgnoreCaseAscii(val, "on");
+            opt.clean_cache = !(EqualsIgnoreCaseAscii(val, "0") ||
+                                EqualsIgnoreCaseAscii(val, "false") ||
+                                EqualsIgnoreCaseAscii(val, "off") ||
+                                EqualsIgnoreCaseAscii(val, "no"));
         } else if (std::strncmp(arg, "--scene=", 8) == 0) {
             const char* val = arg + 8;
             if (EqualsIgnoreCaseAscii(val, "cube")) {
