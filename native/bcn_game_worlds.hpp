@@ -17,11 +17,11 @@ static constexpr float kGameLoopSeconds = 16.0f;
 
 inline float GameVerifyCameraTime(GraphicsApi api) {
     switch (api) {
-        case API_DX9:  return 4.5f;  // NFS MW Rockport night rain shot
-        case API_DX11: return 5.0f;  // Naruto Storm 3 shinobi Rasengan duel shot
-        case API_DX12: return 6.0f;  // AAA Cyber-Plaza GPU-driven PBR shot
-        case API_VK:   return 7.0f;  // DOOM Eternal Foundry Argent citadel shot
-        case API_GL:   return 6.5f;  // DOOM 2016 UAC Hell-Gate AZDO shot
+        case API_DX9:  return 4.5f;  // Night-rain street shot
+        case API_DX11: return 5.0f;  // Arena duel shot
+        case API_DX12: return 6.0f;  // Deferred PBR plaza shot
+        case API_VK:   return 7.0f;  // Compute+cull citadel shot
+        case API_GL:   return 6.5f;  // AZDO industrial bay shot
         default:       return 5.0f;
     }
 }
@@ -149,13 +149,25 @@ struct GameVertex {
 
 // Material roles shared conceptually across the 5 real game architectures
 enum GameMaterialSlot {
-    GMAT_BASE_BC1   = 0, // Rockport road / Arena stone / AAA concrete / Citadel wall / UAC bulkhead
-    GMAT_ALPHA_BC3  = 1, // Vinyl+chainlink / Chakra VFX / Foliage decal / Grate stencil / UAC grille
-    GMAT_NORM_BC5   = 2, // Wet asphalt puddle / Shinobi cloth / G-Buffer normal / Foundry normal / Deck normal
-    GMAT_HDR_BC6H   = 3, // Twilight IBL / Argent plasma glow / Hell portal glow (empty for DX9/DX11)
-    GMAT_HERO_BC7   = 4, // Car lacquer / Naruto Cel Ramp+Hero / AAA PBR ORM / Eternal MegaTex / UAC MegaTex
+    GMAT_BASE_BC1   = 0, // Street asphalt / Arena stone / Plaza concrete / Citadel wall / Armored panel
+    GMAT_ALPHA_BC3  = 1, // Vinyl+chainlink / Energy VFX / Foliage decal / Grate stencil / Warning grille
+    GMAT_NORM_BC5   = 2, // Wet asphalt puddle / Cloth / G-Buffer normal / Wall normal / Deck normal
+    GMAT_HDR_BC6H   = 3, // Twilight IBL / Plasma glow / Portal glow (empty for DX9/DX11)
+    GMAT_HERO_BC7   = 4, // Car lacquer / Cel ramp LUT / PBR ORM / Clustered MegaTex / MegaTex PBR
     GMAT_SLOT_COUNT = 5
 };
+
+// Material slot that carries a given BC texture mode in the suite scenes; -1 when the mode has no slot.
+inline int GameMaterialSlotForMode(TexMode mode) {
+    switch (mode) {
+        case MODE_BC1:  return GMAT_BASE_BC1;
+        case MODE_BC3:  return GMAT_ALPHA_BC3;
+        case MODE_BC5:  return GMAT_NORM_BC5;
+        case MODE_BC6H: return GMAT_HDR_BC6H;
+        case MODE_BC7:  return GMAT_HERO_BC7;
+        default:        return -1;
+    }
+}
 
 struct GameDrawBatch {
     uint32_t firstIndex = 0;
@@ -166,8 +178,8 @@ struct GameDrawBatch {
     float boundsRadius = 1.0f;
     float tint[4]{ 1.0f, 1.0f, 1.0f, 1.0f };
     float param[4]{ 0.5f, 0.0f, 0.0f, 0.0f }; // x=roughness, y=metallic, z=emissive, w=flags(e.g. outline/fresnel/wet)
-    bool outlineHull = false; // Naruto Storm 3 inverted-hull outline extrusion pass
-    bool alphaCutout = false; // Transparent / alpha-tested pass (decals, chainlink, chakra, foliage)
+    bool outlineHull = false; // Inverted-hull outline extrusion pass
+    bool alphaCutout = false; // Transparent / alpha-tested pass (decals, chainlink, energy VFX, foliage)
     bool heroPass = false;
 };
 
@@ -211,10 +223,10 @@ void BuildGameMaterialTextures(GraphicsApi api,
                                std::vector<uint8_t>& outNormalRgba,
                                std::vector<float>* outHdrRgbaFloat = nullptr);
 
-// Procedural 6-face Rockport night environment cubemap (for NFS Most Wanted Fresnel reflection)
-void BuildNfsCubemapFace(int faceIdx, int size, std::vector<uint8_t>& outRgba);
+// Procedural 6-face night-street environment cubemap (for Fresnel reflection)
+void BuildNightStreetCubemapFace(int faceIdx, int size, std::vector<uint8_t>& outRgba);
 
-// Naruto Storm 3 2D cel-shading step ramp LUT (encoded via BC7 or RGBA8 reference)
-void BuildNarutoCelRampLut(int size, std::vector<uint8_t>& outRgba);
+// 2D cel-shading step ramp LUT (encoded via BC7 or RGBA8 reference)
+void BuildCelRampLut(int size, std::vector<uint8_t>& outRgba);
 
 } // namespace bcn

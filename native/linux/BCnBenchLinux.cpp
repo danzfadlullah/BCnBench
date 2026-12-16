@@ -1,4 +1,4 @@
-// BCnBenchLinux.cpp — Native Linux x64 Single-Button Real-Game BCnBench Console (OpenGL DOOM 2016 AZDO + Vulkan DOOM Eternal)
+// BCnBenchLinux.cpp - Native Linux x64 Single-Button Real-Game BCnBench Console (OpenGL AZDO + Vulkan)
 // Build:
 //   g++ -O2 -std=c++17 -pthread native/linux/BCnBenchLinux.cpp native/bcn_i18n.cpp \
 //     native/bcn_gl.cpp native/bcn_vk.cpp native/bcn_game_worlds.cpp native/bcn_game_suite.cpp \
@@ -148,7 +148,7 @@ struct LinuxAppState {
     int winW = 1200;
     int winH = 740;
 
-    int activeTab = 0; // 0=Overview, 1=OpenGL (DOOM 2016), 2=Vulkan (DOOM Eternal)
+    int activeTab = 0; // 0=Overview, 1=OpenGL, 2=Vulkan
     bool showTechDetails = false;
     bool showAdvanced = false;
     bool optForceBc = false;
@@ -591,8 +591,8 @@ static void CopyCapsToFile(bcn::GraphicsApi api) {
 static void CopyOverviewToFile() {
     EnsureProbed(bcn::API_VK);
     EnsureProbed(bcn::API_GL);
-    std::string text = "=== Vulkan (DOOM Eternal [id Tech 7]) ===\n" + gApp.capsVk.capsClipboardReport +
-                       "\n=== OpenGL (DOOM 2016 [id Tech 6 AZDO]) ===\n" + gApp.capsGl.capsClipboardReport;
+    std::string text = "=== Vulkan ===\n" + gApp.capsVk.capsClipboardReport +
+                       "\n=== OpenGL ===\n" + gApp.capsGl.capsClipboardReport;
     FILE* f = std::fopen("BCnBench_Overview_Info.txt", "wb");
     bool ok = false;
     if (f) {
@@ -964,7 +964,7 @@ static void DrawUI() {
 int main(int argc, char** argv) {
     for (int i = 1; i < argc; i++) {
         if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
-            std::cout << kLinuxAppTitle << " (DOOM 2016 AZDO GL + DOOM Eternal VK)\n"
+            std::cout << kLinuxAppTitle << " (OpenGL AZDO + Vulkan)\n"
                       << "Usage: " << argv[0] << " [--verify] [--api=gl|vk|all] [--quick|--full] "
                       << "[--formats=...] [--force-bc] [--dump-png|--no-dump-png] [--clean-cache=off] [--help]\n";
             return 0;

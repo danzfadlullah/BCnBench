@@ -178,6 +178,58 @@ bool DecodeReference(Fmt fmt, const uint8_t* blocks, size_t bytes,
     return true;
 }
 
+static Fmt BcModeToRefFmt(TexMode mode) {
+    switch (mode) {
+        case MODE_BC1:       return FMT_BC1;
+        case MODE_BC2:       return FMT_BC2;
+        case MODE_BC3:       return FMT_BC3;
+        case MODE_BC4:       return FMT_BC4U;
+        case MODE_BC4_SNORM: return FMT_BC4S;
+        case MODE_BC5:       return FMT_BC5U;
+        case MODE_BC5_SNORM: return FMT_BC5S;
+        case MODE_BC6H:      return FMT_BC6HU;
+        case MODE_BC7:       return FMT_BC7;
+        default:             return FMT_COUNT;
+    }
+}
+
+std::vector<uint8_t> DecodeBcBytesToRgba8(TexMode mode, const uint8_t* bytes, int w, int h) {
+    if (!bytes || w <= 0 || h <= 0) return {};
+    Fmt fmt = BcModeToRefFmt(mode);
+    if (fmt == FMT_COUNT || fmt == FMT_BC4S || fmt == FMT_BC5S || fmt == FMT_BC6HU) return {};
+
+    // DecodeReference validates the layout from w/h; pass the exact tight size the
+    // caller's block buffer holds so an undersized buffer fails the check.
+    int bxCount = std::max(1, (w + 3) / 4);
+    int byCount = std::max(1, (h + 3) / 4);
+    size_t tightBytes = (size_t)(byCount - 1) * (size_t)(bxCount * FmtBlockBytes(fmt))
+                      + (size_t)(bxCount * FmtBlockBytes(fmt));
+    RefImage img;
+    if (!DecodeReference(fmt, bytes, tightBytes, w, h, 0, &img)) return {};
+
+    std::vector<uint8_t> out(img.rgba.size());
+    for (size_t i = 0; i < img.rgba.size(); i++) {
+        float v = img.rgba[i];
+        v = v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+        out[i] = (uint8_t)(v * 255.0f + 0.5f);
+    }
+    return out;
+}
+
+std::vector<float> DecodeBcBytesToFloatRgba(TexMode mode, const uint8_t* bytes, int w, int h) {
+    if (!bytes || w <= 0 || h <= 0) return {};
+    Fmt fmt = BcModeToRefFmt(mode);
+    if (fmt != FMT_BC6HU && fmt != FMT_BC6HS) return {};
+
+    int bxCount = std::max(1, (w + 3) / 4);
+    int byCount = std::max(1, (h + 3) / 4);
+    size_t tightBytes = (size_t)(byCount - 1) * (size_t)(bxCount * FmtBlockBytes(fmt))
+                      + (size_t)(bxCount * FmtBlockBytes(fmt));
+    RefImage img;
+    if (!DecodeReference(fmt, bytes, tightBytes, w, h, 0, &img)) return {};
+    return img.rgba;
+}
+
 static float SrgbToLinearFloat(float c) {
     if (c <= 0.0f) return 0.0f;
     if (c >= 1.0f) return 1.0f;

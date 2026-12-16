@@ -88,12 +88,12 @@ int main() {
         eval.checksumToken = "avg_rgba=0.400,0.450,0.500,1.000#12345678";
 
         std::string rPass = bcn::FormatResult(bcn::MakeGamePassResultRow(dx12Cases[2], "DX12", eval, 17));
-        assert(rPass.find("case=aaa_concrete_bc1") != std::string::npos);
+        assert(rPass.find("case=dx12_albedo_bc1") != std::string::npos);
         assert(rPass.find("ok=1") != std::string::npos);
         assert(rPass.find("ms=17") != std::string::npos);
 
         std::string rFeat = bcn::FormatResult(bcn::MakeGameFeaturePassRow(dx12Cases[0], "DX12", "sm65_bindless_ok", 5));
-        assert(rFeat.find("case=aaa_sm65_bindless_cull") != std::string::npos);
+        assert(rFeat.find("case=dx12_feature_bindless") != std::string::npos);
         assert(rFeat.find("ok=1") != std::string::npos);
 
         std::string rSkip = bcn::FormatResult(bcn::MakeGameSkippedRow(dx12Cases[1], "DX12", "enhanced_barriers_unsupported"));
@@ -109,11 +109,11 @@ int main() {
         auto gpu = MakeGradientFrame(16, 16, 16);
         std::string gpuPath, refPath;
         bool ok = bcn::WriteGameFailPngPair(
-            "/tmp", bcn::API_GL, "linux_x64", "doom16_uac_pbr_bc7",
+            "/tmp", bcn::API_GL, "linux_x64", "gl_pbr_bc7",
             gpu.data(), ref.data(), 16, 16, &gpuPath, &refPath);
         assert(ok);
-        assert(gpuPath == "/tmp/GL_linux_x64_doom16_uac_pbr_bc7_gpu.png");
-        assert(refPath == "/tmp/GL_linux_x64_doom16_uac_pbr_bc7_ref.png");
+        assert(gpuPath == "/tmp/GL_linux_x64_gl_pbr_bc7_gpu.png");
+        assert(refPath == "/tmp/GL_linux_x64_gl_pbr_bc7_ref.png");
 
         FILE* f1 = std::fopen(gpuPath.c_str(), "rb");
         FILE* f2 = std::fopen(refPath.c_str(), "rb");

@@ -92,10 +92,10 @@ int main() {
         }
     }
 
-    // 4. NFS Most Wanted 6-face Rockport night cubemap
+    // 4. Night-street 6-face environment cubemap
     for (int face = 0; face < 6; face++) {
         std::vector<uint8_t> cube;
-        bcn::BuildNfsCubemapFace(face, 32, cube);
+        bcn::BuildNightStreetCubemapFace(face, 32, cube);
         assert(cube.size() == 32u * 32u * 4u);
         uint8_t mn = 255, mx = 0;
         for (size_t i = 0; i < 32u * 32u; i++) {
@@ -106,10 +106,10 @@ int main() {
         assert(mx > mn);
     }
 
-    // 5. Naruto Storm 3 stepped cel-shading ramp LUT
+    // 5. Stepped cel-shading ramp LUT
     {
         std::vector<uint8_t> lut;
-        bcn::BuildNarutoCelRampLut(64, lut);
+        bcn::BuildCelRampLut(64, lut);
         assert(lut.size() == 64u * 64u * 4u);
         // Shadow zone (x=4), midtone zone (x=32), highlight zone (x=60)
         assert(lut[(4) * 4 + 0] < lut[(32) * 4 + 0]);

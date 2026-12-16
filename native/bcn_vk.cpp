@@ -1,4 +1,4 @@
-// bcn_vk.cpp — Vulkan DOOM Eternal (id Tech 7) Probe, Compute-Cull + Indirect Suite & Live Viewport
+// bcn_vk.cpp - Vulkan Probe, Compute-Cull + Indirect Suite & Live Viewport
 // Uses vendored bcn_vulkan_abi.h (no Vulkan SDK required) and embedded SPIR-V 1.0 shaders.
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -20,6 +20,7 @@
 #include "bcn_png.hpp"
 #include "bcn_result.hpp"
 #include "bcn_unified_report.hpp"
+#include "bcn_verify.hpp"
 #include "bcn_vk.hpp"
 #include "bcn_vk_spirv.hpp"
 #include "bcn_vulkan_abi.h"
@@ -418,7 +419,7 @@ struct VkCtx {
         ai.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
         ai.pApplicationName = "BCnBench";
         ai.applicationVersion = 2;
-        ai.pEngineName = "DOOM_Eternal_idTech7_Sim";
+        ai.pEngineName = "BCnBench_Vk_Sim";
         ai.engineVersion = 7;
         ai.apiVersion = instanceApiVersion;
 
@@ -921,7 +922,7 @@ void ProbeCapabilitiesVk(ApiCapabilities* out) {
     {
         char lb[384];
         std::snprintf(lb, sizeof(lb),
-                      "DOOM Eternal idTech7 Tiers: Img2D=%u Aniso=%d Timeline=%d DescIdx=%d DynRender=%d",
+                      "Vulkan Tiers: Img2D=%u Aniso=%d Timeline=%d DescIdx=%d DynRender=%d",
                       vk.props.limits.maxImageDimension2D,
                       out->vkSamplerAniso ? 1 : 0,
                       out->vkTimelineSemaphores ? 1 : 0,
@@ -968,13 +969,13 @@ void ProbeCapabilitiesVk(ApiCapabilities* out) {
     setFam(DIAG_BC7, VK_FORMAT_BC7_UNORM_BLOCK);
 
     std::string rep;
-    rep += std::string(VariantAppTitle()) + " - Vulkan (DOOM Eternal) Capabilities\n";
+    rep += std::string(VariantAppTitle()) + " - Vulkan Capabilities\n";
     rep += "Adapter: " + out->gpuName + "\n";
     rep += "API Version: " + out->vkApiVersion + "  Driver: " + out->vkDriverName + "\n";
     char vbuf[160];
     std::snprintf(vbuf, sizeof(vbuf),
                   "Vendor/Device: 0x%04X / 0x%04X  VRAM: %llu MB\n"
-                  "idTech7: BC=%d Timeline=%d DescIdx=%d DynamicRendering=%d Aniso=%d\n",
+                  "Tiers: BC=%d Timeline=%d DescIdx=%d DynamicRendering=%d Aniso=%d\n",
                   out->vendorId, out->deviceId, out->vramMB,
                   out->vkTexCompBC ? 1 : 0,
                   out->vkTimelineSemaphores ? 1 : 0,
@@ -987,9 +988,9 @@ void ProbeCapabilitiesVk(ApiCapabilities* out) {
 }
 
 // =========================================================================
-// DOOM Eternal (id Tech 7) GPU-Driven Vulkan Renderer
+// GPU-Driven Vulkan Renderer (Compute Cull + Clustered Forward PBR)
 // =========================================================================
-struct alignas(16) DoomEtSceneUbo {
+struct alignas(16) VkSceneUbo {
     float viewProj[16];
     float camPosFog[4];
     float sunDir[4];
@@ -1001,18 +1002,18 @@ struct alignas(16) DoomEtSceneUbo {
     float fogColor[4];
     float cullPlane[4];
 };
-static_assert(sizeof(DoomEtSceneUbo) == 208, "DoomEtSceneUbo must match SPIR-V layout (208 bytes)");
+static_assert(sizeof(VkSceneUbo) == 208, "VkSceneUbo must match SPIR-V layout (208 bytes)");
 
-struct alignas(16) DoomEtBatchInfo {
+struct alignas(16) VkBatchInfo {
     float model[16];
     float bounds[4];
     float tint[4];
     float param[4];
     uint32_t drawMeta[4]; // x=indexCount, y=firstIndex, z=materialSlot, w=0
 };
-static_assert(sizeof(DoomEtBatchInfo) == 128, "DoomEtBatchInfo must match SPIR-V std140 layout (128 bytes)");
+static_assert(sizeof(VkBatchInfo) == 128, "VkBatchInfo must match SPIR-V std140 layout (128 bytes)");
 
-struct DoomEternalVkRenderer {
+struct VkRenderer {
     VkCtx vk;
     VkShaderModule csCull = VK_NULL_HANDLE;
     VkShaderModule vsScene = VK_NULL_HANDLE;
@@ -1029,6 +1030,9 @@ struct DoomEternalVkRenderer {
     VkDescriptorPool descPool = VK_NULL_HANDLE;
     VkDescriptorSet dsMode[MODE_COUNT]{};
     VkDescriptorSet dsAllBc = VK_NULL_HANDLE;
+    // Per-mode reference sets: CPU decode of the uploaded BC bytes in one slot,
+    // RAW in the rest; the reference frame for a BC case.
+    VkDescriptorSet dsRefMode[MODE_COUNT]{};
 
     VkSampler sampler = VK_NULL_HANDLE;
     VkBufferObj vb{}, ib{}, sceneUbo{}, batchBuf{}, indirectBuf{};
@@ -1037,6 +1041,7 @@ struct DoomEternalVkRenderer {
 
     VkImageObj imgRaw[GMAT_SLOT_COUNT]{};
     VkImageObj imgBc[GMAT_SLOT_COUNT]{};
+    VkImageObj imgRef[GMAT_SLOT_COUNT]{};
     bool hasMode[MODE_COUNT]{};
 
     GameWorldBundle staticWorld;
@@ -1063,7 +1068,7 @@ struct DoomEternalVkRenderer {
     int presentInterval = 0;
     bool rendererReady = false;
 
-    ~DoomEternalVkRenderer() { Shutdown(); }
+    ~VkRenderer() { Shutdown(); }
 
     void TeardownSwapchain() {
         auto& ldr = vk.ldr;
@@ -1088,6 +1093,7 @@ struct DoomEternalVkRenderer {
         for (int i = 0; i < GMAT_SLOT_COUNT; i++) {
             vk.DestroyImage(&imgRaw[i]);
             vk.DestroyImage(&imgBc[i]);
+            vk.DestroyImage(&imgRef[i]);
         }
         if (sceneUboMap && sceneUbo.mem && ldr.vkUnmapMemory) { ldr.vkUnmapMemory(vk.dev, sceneUbo.mem); sceneUboMap = nullptr; }
         if (batchMap && batchBuf.mem && ldr.vkUnmapMemory) { ldr.vkUnmapMemory(vk.dev, batchBuf.mem); batchMap = nullptr; }
@@ -1403,16 +1409,16 @@ struct DoomEternalVkRenderer {
             }
         }
 
-        csCull = vk.CreateShader(kSpvDoomEternalCullCS, sizeof(kSpvDoomEternalCullCS) / sizeof(uint32_t));
-        vsScene = vk.CreateShader(kSpvDoomEternalVS, sizeof(kSpvDoomEternalVS) / sizeof(uint32_t));
-        fsScene = vk.CreateShader(kSpvDoomEternalFS, sizeof(kSpvDoomEternalFS) / sizeof(uint32_t));
+        csCull = vk.CreateShader(kSpvVkCullCS, sizeof(kSpvVkCullCS) / sizeof(uint32_t));
+        vsScene = vk.CreateShader(kSpvVkSceneVS, sizeof(kSpvVkSceneVS) / sizeof(uint32_t));
+        fsScene = vk.CreateShader(kSpvVkSceneFS, sizeof(kSpvVkSceneFS) / sizeof(uint32_t));
         if (diag) {
-            diag->Record("vulkan", "compile_doom_eternal_spv", "spirv1.0",
+            diag->Record("vulkan", "compile_vk_spv", "spirv1.0",
                          (csCull && vsScene && fsScene) ? 0u : 1u, "vk",
                          (csCull && vsScene && fsScene) ? "" : "SPIR-V CreateShaderModule failed");
         }
         if (!csCull || !vsScene || !fsScene) {
-            if (errOut) *errOut = "DOOM Eternal SPIR-V shader creation failed";
+            if (errOut) *errOut = "Vulkan SPIR-V shader creation failed";
             return false;
         }
 
@@ -1460,7 +1466,7 @@ struct DoomEternalVkRenderer {
 
         // Graphics PSO (VkRenderPass path)
         if (!CreateGraphicsPso(surface ? rpScene : rpOffscreen, false, &psoScene)) {
-            if (errOut) *errOut = "DOOM Eternal graphics pipeline creation failed";
+            if (errOut) *errOut = "Vulkan graphics pipeline creation failed";
             return false;
         }
 
@@ -1498,17 +1504,17 @@ struct DoomEternalVkRenderer {
                              VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
                              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                              &ib, staticWorld.indices.data())) return false;
-        if (!vk.CreateBuffer(sizeof(DoomEtSceneUbo),
+        if (!vk.CreateBuffer(sizeof(VkSceneUbo),
                              VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
                              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                              &sceneUbo)) return false;
-        if (ldr.vkMapMemory(vk.dev, sceneUbo.mem, 0, sizeof(DoomEtSceneUbo), 0, &sceneUboMap) != VK_SUCCESS) return false;
+        if (ldr.vkMapMemory(vk.dev, sceneUbo.mem, 0, sizeof(VkSceneUbo), 0, &sceneUboMap) != VK_SUCCESS) return false;
 
-        if (!vk.CreateBuffer(sizeof(DoomEtBatchInfo) * 64u,
+        if (!vk.CreateBuffer(sizeof(VkBatchInfo) * 64u,
                              VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                              &batchBuf)) return false;
-        if (ldr.vkMapMemory(vk.dev, batchBuf.mem, 0, sizeof(DoomEtBatchInfo) * 64u, 0, &batchMap) != VK_SUCCESS) return false;
+        if (ldr.vkMapMemory(vk.dev, batchBuf.mem, 0, sizeof(VkBatchInfo) * 64u, 0, &batchMap) != VK_SUCCESS) return false;
 
         if (!vk.CreateBuffer(320u * sizeof(uint32_t),
                              VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
@@ -1520,7 +1526,7 @@ struct DoomEternalVkRenderer {
                                  &indirectBuf)) return false;
         }
 
-        // Upload DOOM Eternal textures (RAW RGBA8/RGBA16F + BC1, BC3, BC5, BC6H, BC7)
+        // Upload scene textures (RAW RGBA8/RGBA16F + BC1, BC3, BC5, BC6H, BC7)
         const int texSize = 128;
         std::vector<uint8_t> col, nrm;
         std::vector<float> hdrF;
@@ -1530,6 +1536,8 @@ struct DoomEternalVkRenderer {
         if (caps.fmtSupported[DIAG_BC1]) {
             auto enc = EncodeImageBCn(MODE_BC1, col, texSize, texSize);
             hasMode[MODE_BC1] = vk.UploadTex2D(VK_FORMAT_BC1_RGBA_UNORM_BLOCK, texSize, texSize, enc.data(), enc.size(), &imgBc[0]);
+            auto refDec = DecodeBcBytesToRgba8(MODE_BC1, enc.data(), texSize, texSize);
+            if (!refDec.empty()) vk.UploadTex2D(VK_FORMAT_R8G8B8A8_UNORM, texSize, texSize, refDec.data(), refDec.size(), &imgRef[0]);
         }
 
         BuildGameMaterialTextures(API_VK, GMAT_ALPHA_BC3, texSize, texSeed, col, nrm);
@@ -1537,6 +1545,8 @@ struct DoomEternalVkRenderer {
         if (caps.fmtSupported[DIAG_BC3]) {
             auto enc = EncodeImageBCn(MODE_BC3, col, texSize, texSize);
             hasMode[MODE_BC3] = vk.UploadTex2D(VK_FORMAT_BC3_UNORM_BLOCK, texSize, texSize, enc.data(), enc.size(), &imgBc[1]);
+            auto refDec = DecodeBcBytesToRgba8(MODE_BC3, enc.data(), texSize, texSize);
+            if (!refDec.empty()) vk.UploadTex2D(VK_FORMAT_R8G8B8A8_UNORM, texSize, texSize, refDec.data(), refDec.size(), &imgRef[1]);
         }
 
         BuildGameMaterialTextures(API_VK, GMAT_NORM_BC5, texSize, texSeed, col, nrm);
@@ -1544,6 +1554,8 @@ struct DoomEternalVkRenderer {
         if (caps.fmtSupported[DIAG_BC5]) {
             auto enc = EncodeImageBCn(MODE_BC5, nrm, texSize, texSize);
             hasMode[MODE_BC5] = vk.UploadTex2D(VK_FORMAT_BC5_UNORM_BLOCK, texSize, texSize, enc.data(), enc.size(), &imgBc[2]);
+            auto refDec = DecodeBcBytesToRgba8(MODE_BC5, enc.data(), texSize, texSize);
+            if (!refDec.empty()) vk.UploadTex2D(VK_FORMAT_R8G8B8A8_UNORM, texSize, texSize, refDec.data(), refDec.size(), &imgRef[2]);
         }
 
         BuildGameMaterialTextures(API_VK, GMAT_HDR_BC6H, texSize, texSeed, col, nrm, &hdrF);
@@ -1552,6 +1564,12 @@ struct DoomEternalVkRenderer {
         if (caps.fmtSupported[DIAG_BC6H]) {
             auto enc6 = EncodeImageBC6HUFloat(hdrF, texSize, texSize);
             hasMode[MODE_BC6H] = vk.UploadTex2D(VK_FORMAT_BC6H_UFLOAT_BLOCK, texSize, texSize, enc6.data(), enc6.size(), &imgBc[3]);
+            // BC6H decodes to HDR floats; keep them via the half-float path, not an RGBA8 clamp.
+            auto refF = DecodeBcBytesToFloatRgba(MODE_BC6H, enc6.data(), texSize, texSize);
+            if (!refF.empty()) {
+                auto refHalf = FloatRgbaToHalfRgba(refF, texSize, texSize);
+                vk.UploadTex2D(VK_FORMAT_R16G16B16A16_SFLOAT, texSize, texSize, refHalf.data(), refHalf.size() * 2u, &imgRef[3]);
+            }
         }
 
         BuildGameMaterialTextures(API_VK, GMAT_HERO_BC7, texSize, texSeed, col, nrm);
@@ -1559,6 +1577,8 @@ struct DoomEternalVkRenderer {
         if (caps.fmtSupported[DIAG_BC7]) {
             auto enc = EncodeImageBCn(MODE_BC7, col, texSize, texSize);
             hasMode[MODE_BC7] = vk.UploadTex2D(VK_FORMAT_BC7_UNORM_BLOCK, texSize, texSize, enc.data(), enc.size(), &imgBc[4]);
+            auto refDec = DecodeBcBytesToRgba8(MODE_BC7, enc.data(), texSize, texSize);
+            if (!refDec.empty()) vk.UploadTex2D(VK_FORMAT_R8G8B8A8_UNORM, texSize, texSize, refDec.data(), refDec.size(), &imgRef[4]);
         }
         hasMode[MODE_RAW] = true;
 
@@ -1575,7 +1595,8 @@ struct DoomEternalVkRenderer {
         dpci.pPoolSizes = psizes;
         if (ldr.vkCreateDescriptorPool(vk.dev, &dpci, nullptr, &descPool) != VK_SUCCESS) return false;
 
-        auto fillSet = [&](VkDescriptorSet* outDs, bool b1, bool b3, bool b5, bool b6h, bool b7) -> bool {
+        auto fillSet = [&](VkDescriptorSet* outDs, bool b1, bool b3, bool b5, bool b6h, bool b7,
+                           int refSlot = -1) -> bool {
             VkDescriptorSetAllocateInfo dsai{};
             dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
             dsai.descriptorPool = descPool;
@@ -1583,13 +1604,15 @@ struct DoomEternalVkRenderer {
             dsai.pSetLayouts = &dslScene;
             if (ldr.vkAllocateDescriptorSets(vk.dev, &dsai, outDs) != VK_SUCCESS) return false;
 
-            VkDescriptorBufferInfo bi0{ sceneUbo.buf, 0, sizeof(DoomEtSceneUbo) };
-            VkDescriptorBufferInfo bi1{ batchBuf.buf, 0, sizeof(DoomEtBatchInfo) * 64u };
+            VkDescriptorBufferInfo bi0{ sceneUbo.buf, 0, sizeof(VkSceneUbo) };
+            VkDescriptorBufferInfo bi1{ batchBuf.buf, 0, sizeof(VkBatchInfo) * 64u };
             VkDescriptorBufferInfo bi2{ indirectBuf.buf, 0, 320u * sizeof(uint32_t) };
             const bool want[GMAT_SLOT_COUNT] = { b1, b3, b5, b6h, b7 };
             VkDescriptorImageInfo ii[GMAT_SLOT_COUNT]{};
             for (int s = 0; s < GMAT_SLOT_COUNT; s++) {
-                VkImageView v = (want[s] && imgBc[s].view) ? imgBc[s].view : imgRaw[s].view;
+                VkImageView v = imgRaw[s].view;
+                if (refSlot == s && imgRef[s].view) v = imgRef[s].view;
+                else if (want[s] && imgBc[s].view) v = imgBc[s].view;
                 ii[s] = { sampler, v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
             }
             VkWriteDescriptorSet wr[8]{};
@@ -1623,6 +1646,23 @@ struct DoomEternalVkRenderer {
         if (!fillSet(&dsMode[MODE_BC6H], false, false, false, true,  false)) return false;
         if (!fillSet(&dsMode[MODE_BC7],  false, false, false, false, true))  return false;
         if (!fillSet(&dsAllBc,           true,  true,  true,  true,  true))  return false;
+
+        // Reference sets for BC cases: decoded BC bytes in the case slot, RAW elsewhere.
+        if (imgRef[GMAT_BASE_BC1].view) {
+            if (!fillSet(&dsRefMode[MODE_BC1], false, false, false, false, false, GMAT_BASE_BC1)) return false;
+        }
+        if (imgRef[GMAT_ALPHA_BC3].view) {
+            if (!fillSet(&dsRefMode[MODE_BC3], false, false, false, false, false, GMAT_ALPHA_BC3)) return false;
+        }
+        if (imgRef[GMAT_NORM_BC5].view) {
+            if (!fillSet(&dsRefMode[MODE_BC5], false, false, false, false, false, GMAT_NORM_BC5)) return false;
+        }
+        if (imgRef[GMAT_HDR_BC6H].view) {
+            if (!fillSet(&dsRefMode[MODE_BC6H], false, false, false, false, false, GMAT_HDR_BC6H)) return false;
+        }
+        if (imgRef[GMAT_HERO_BC7].view) {
+            if (!fillSet(&dsRefMode[MODE_BC7], false, false, false, false, false, GMAT_HERO_BC7)) return false;
+        }
 
         // Frame command buffer + sync
         VkCommandPoolCreateInfo cpci2{};
@@ -1670,7 +1710,7 @@ struct DoomEternalVkRenderer {
         Vec3 fwd = V3Norm(V3Sub({ cam.target[0], cam.target[1], cam.target[2] },
                                 { cam.eye[0], cam.eye[1], cam.eye[2] }));
 
-        auto* su = static_cast<DoomEtSceneUbo*>(sceneUboMap);
+        auto* su = static_cast<VkSceneUbo*>(sceneUboMap);
         std::memcpy(su->viewProj, vp, 64);
         su->camPosFog[0] = cam.eye[0]; su->camPosFog[1] = cam.eye[1]; su->camPosFog[2] = cam.eye[2]; su->camPosFog[3] = lgt.fogAndPost[0];
         su->sunDir[0] = lgt.sunDir[0]; su->sunDir[1] = lgt.sunDir[1]; su->sunDir[2] = lgt.sunDir[2]; su->sunDir[3] = lgt.fogAndPost[3];
@@ -1684,7 +1724,7 @@ struct DoomEternalVkRenderer {
 
         const uint32_t count = (uint32_t)std::min<size_t>(dynFrame.draws.size(), 64u);
         drawCalls = (int)count;
-        auto* bs = static_cast<DoomEtBatchInfo*>(batchMap);
+        auto* bs = static_cast<VkBatchInfo*>(batchMap);
         for (uint32_t i = 0; i < count; i++) {
             const GameDrawBatch& db = dynFrame.draws[i];
             std::memcpy(bs[i].model, db.model, 64);
@@ -1841,7 +1881,7 @@ struct DoomEternalVkRenderer {
 // VkGameContext (Live Child Viewport)
 // =========================================================================
 struct VkGameImpl {
-    DoomEternalVkRenderer r;
+    VkRenderer r;
     std::string label;
 };
 
@@ -1877,8 +1917,8 @@ bool VkGameContext::Init(void* renderHwnd, int w, int h, uint32_t texSeed,
         delete imp; return false;
     }
     imp->label = imp->r.vk.hasTimelineSemaphore
-        ? "DOOM Eternal (id Tech 7 Compute Cull + Timeline)"
-        : "DOOM Eternal (id Tech 7 Compute Cull + RenderPass)";
+        ? "Vulkan (Compute Cull + Timeline)"
+        : "Vulkan (Compute Cull + RenderPass)";
     impl = imp;
     return true;
 }
@@ -1907,8 +1947,8 @@ bool VkGameContext::InitX11(void* xDisplay, unsigned long xWindow, int w, int h,
         delete imp; return false;
     }
     imp->label = imp->r.vk.hasTimelineSemaphore
-        ? "DOOM Eternal (id Tech 7 Compute Cull + Timeline)"
-        : "DOOM Eternal (id Tech 7 Compute Cull + RenderPass)";
+        ? "Vulkan (Compute Cull + Timeline)"
+        : "Vulkan (Compute Cull + RenderPass)";
     impl = imp;
     return true;
 }
@@ -2006,7 +2046,7 @@ void VkGameContext::Shutdown() {
 }
 
 // =========================================================================
-// RunGameSuiteVk — Single-Button DOOM Eternal (Vulkan) Suite
+// RunGameSuiteVk: Single-Button Vulkan Suite
 // =========================================================================
 int RunGameSuiteVk(const Options& opt, const char* out_path,
                    VerifySummary* summary_out,
@@ -2033,8 +2073,8 @@ int RunGameSuiteVk(const Options& opt, const char* out_path,
     };
 
     char hdr[384];
-    std::snprintf(hdr, sizeof(hdr), "# api=vk adapter=\"%s\" game=\"DOOM Eternal [id Tech 7 Compute+Forward]\"",
-                  caps.gpuName.c_str());
+    std::snprintf(hdr, sizeof(hdr), "# api=vk adapter=\"%s\" game=\"%s\"",
+                  caps.gpuName.c_str(), GameTitleForApi(API_VK));
     emitLine(hdr);
 
     auto pushRow = [&](const ResultRow& r, int diagFmt, bool requiredIfSkipped) {
@@ -2072,7 +2112,7 @@ int RunGameSuiteVk(const Options& opt, const char* out_path,
         return sum.exit_code;
     }
 
-    DoomEternalVkRenderer ren;
+    VkRenderer ren;
     ShaderDiagLog diag{};
     std::string initErr;
     if (!ren.vk.InitInstance(false, nullptr, &initErr) ||
@@ -2102,7 +2142,7 @@ int RunGameSuiteVk(const Options& opt, const char* out_path,
         auto t0 = std::chrono::steady_clock::now();
 
         if (c.kind == GCASE_OPTIONAL_FEATURE) {
-            if (std::strcmp(c.caseName, "doom_et_timeline_bindless") == 0) {
+            if (std::strcmp(c.caseName, "vk_feature_timeline_bindless") == 0) {
                 if (!caps.vkTimelineSemaphores || !caps.vkDescriptorIndexing ||
                     !ren.vk.ldr.vkWaitSemaphores || !ren.vk.ldr.vkSignalSemaphore) {
                     pushRow(MakeGameSkippedRow(c, "vk", "optional_feature_unsupported", "fallback_binary_sem", 0), c.diagFmt, false);
@@ -2140,7 +2180,7 @@ int RunGameSuiteVk(const Options& opt, const char* out_path,
                 else pushRow(MakeGameFeaturePassRow(c, "vk", "timeline_sem_descriptor_idx_active", ms), c.diagFmt, false);
                 continue;
             }
-            if (std::strcmp(c.caseName, "doom_et_dynamic_rendering") == 0) {
+            if (std::strcmp(c.caseName, "vk_feature_dynamic_rendering") == 0) {
                 if (!caps.vkDynamicRendering || !ren.psoDyn || !ren.vk.ldr.vkCmdBeginRenderingKHR) {
                     pushRow(MakeGameSkippedRow(c, "vk", "optional_feature_unsupported", "fallback_vk_renderpass", 0), c.diagFmt, false);
                     continue;
@@ -2168,18 +2208,26 @@ int RunGameSuiteVk(const Options& opt, const char* out_path,
             continue;
         }
 
+        // Fair reference: CPU decode of the uploaded BC bytes for this case's slot,
+        // RAW for the other slots, so the delta isolates driver decode & sampling.
+        std::vector<uint8_t> caseRef;
+        VkDescriptorSet refDs = ren.dsRefMode[c.texMode] ? ren.dsRefMode[c.texMode] : ren.dsMode[MODE_RAW];
+        bool haveCaseRef = ren.RenderOffscreenReadback(refDs, false,
+                                                       kGameOffscreenSize, kGameOffscreenSize, camTime, caseRef);
+        const uint8_t* refData = (haveCaseRef && !caseRef.empty()) ? caseRef.data() : refFrame.data();
+
         std::vector<uint8_t> testFrame;
         const bool okRead = ren.RenderOffscreenReadback(ren.dsMode[c.texMode], false,
                                                       kGameOffscreenSize, kGameOffscreenSize, camTime, testFrame);
         int ms = (int)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
         totalMs += ms; timedCount++;
 
-        GamePassEval ev = EvaluateGamePassFrame(refFrame.data(),
+        GamePassEval ev = EvaluateGamePassFrame(refData,
                                                 okRead ? testFrame.data() : nullptr,
                                                 kGameOffscreenSize, kGameOffscreenSize, c.maxDeltaLimit);
         if (!ev.ok && !testFrame.empty() && !refFrame.empty()) {
             WriteGameFailPngPair(".", API_VK, VariantArchTag(), c.caseName,
-                                 testFrame.data(), refFrame.data(), kGameOffscreenSize, kGameOffscreenSize);
+                                 testFrame.data(), refData, kGameOffscreenSize, kGameOffscreenSize);
         }
         pushRow(MakeGamePassResultRow(c, "vk", ev, ms), c.diagFmt, false);
     }

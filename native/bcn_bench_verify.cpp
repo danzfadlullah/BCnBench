@@ -1,4 +1,4 @@
-// bcn_bench_verify.cpp — Direct3D 11 Naruto Storm 3 Full Burst [CC2 NUCC] Probe, Game Suite & Live Viewport
+// bcn_bench_verify.cpp - Direct3D 11 Cel-Shading Arena Probe, Game Suite & Live Viewport
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -16,6 +16,7 @@
 #include "bcn_png.hpp"
 #include "bcn_result.hpp"
 #include "bcn_unified_report.hpp"
+#include "bcn_verify.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -156,7 +157,7 @@ void ProbeCapabilitiesDx11(ApiCapabilities* out) {
     char hdr[512];
     std::snprintf(hdr, sizeof(hdr),
         "=== %s Hardware Capability Dump ===\r\n"
-        "Game Pipe  : Naruto Shippuden: Ultimate Ninja Storm 3 Full Burst [CC2 NUCC]\r\n"
+        "Game Pipe  : %s\r\n"
         "API        : %s\r\n"
         "Adapter    : %s\r\n"
         "Driver Ver : %s\r\n"
@@ -164,7 +165,7 @@ void ProbeCapabilitiesDx11(ApiCapabilities* out) {
         "VRAM       : %llu MB\r\n\r\n"
         "Format     | SupportMask | TEX2D | SAMPLE | MIP\r\n"
         "-----------+-------------+-------+--------+----\r\n",
-        VariantAppTitle(), det, out->gpuName.c_str(),
+        VariantAppTitle(), GameTitleForApi(API_DX11), det, out->gpuName.c_str(),
         out->driverVersion.empty() ? "Unknown" : out->driverVersion.c_str(),
         out->vendorId, out->deviceId, out->vramMB);
     rep += hdr;
@@ -194,10 +195,10 @@ void ProbeCapabilitiesDx11(ApiCapabilities* out) {
 }
 
 // =========================================================================
-// CyberConnect2 Naruto Storm 3 HLSL Shaders & Renderer
+// Direct3D 11 HLSL Shaders & Renderer
 // =========================================================================
 
-static const char* kNarutoVsHlsl = R"(
+static const char* kDx11VsHlsl = R"(
 cbuffer SceneCB : register(b0) {
     float4x4 uViewProj;
     float4x4 uLightVP;
@@ -252,7 +253,7 @@ VSOut VSMain(VSIn i) {
 }
 )";
 
-static const char* kNarutoPsHlsl = R"(
+static const char* kDx11PsHlsl = R"(
 cbuffer SceneCB : register(b0) {
     float4x4 uViewProj;
     float4x4 uLightVP;
@@ -274,7 +275,7 @@ cbuffer BatchCB : register(b1) {
 };
 
 Texture2D<float4> tArena  : register(t0);
-Texture2D<float4> tChakra : register(t1);
+Texture2D<float4> tVfx : register(t1);
 Texture2D<float4> tClothN : register(t2);
 Texture2D<float4> tCelLut : register(t3);
 Texture2D<float>  tShadow : register(t4);
@@ -311,13 +312,13 @@ float ShadowPcf4(float4 lp, float ndotl) {
 
 float4 PSMain(PSIn i) : SV_TARGET {
     if (uPass.z > 0.5f) {
-        // CC2 Inverted-Hull Anime Ink Outline
+        // Inverted-hull ink outline
         return float4(0.05f, 0.04f, 0.07f, 1.0f);
     }
 
     float slot = uParam.w;
     float4 sArena  = tArena.Sample(sWrap, i.uv);
-    float4 sChakra = tChakra.Sample(sWrap, i.uv);
+    float4 sVfx = tVfx.Sample(sWrap, i.uv);
     float4 sClothN = tClothN.Sample(sWrap, i.uv);
 
     float2 nxy = sClothN.rg * 2.0f - 1.0f;
@@ -334,16 +335,16 @@ float4 PSMain(PSIn i) : SV_TARGET {
     float ndotl = saturate(dot(N, L));
     float shadow = ShadowPcf4(i.lPos, ndotl);
 
-    // CyberConnect2 Anime Cel-Shading Ramp LUT + Vertex Custom Shadow Bias
+    // Cel-shading ramp LUT + vertex custom shadow bias
     float toonU = saturate(ndotl * shadow * 0.85f + 0.12f + (i.col.r - 0.5f) * 0.22f);
     float4 celSample = tCelLut.SampleLevel(sClamp, float2(toonU, 0.25f), 0);
 
     float3 albedo = sArena.rgb;
     float3 emissive = float3(0.0f, 0.0f, 0.0f);
     if (slot > 0.5f && slot < 1.5f) {
-        // BC3 Rasengan Chakra Alpha VFX
-        albedo = lerp(float3(0.06f, 0.20f, 0.45f), sChakra.rgb * 1.35f, sChakra.a);
-        emissive = sChakra.rgb * sChakra.a * max(0.75f, uParam.z);
+        // BC3 energy VFX alpha
+        albedo = lerp(float3(0.06f, 0.20f, 0.45f), sVfx.rgb * 1.35f, sVfx.a);
+        emissive = sVfx.rgb * sVfx.a * max(0.75f, uParam.z);
     } else if (slot >= 1.5f && slot < 2.5f) {
         albedo = lerp(sArena.rgb, float3(0.24f, 0.28f, 0.44f), 0.45f);
     } else if (slot >= 3.5f) {
@@ -371,7 +372,7 @@ float4 PSMain(PSIn i) : SV_TARGET {
 }
 )";
 
-struct alignas(16) NarutoSceneCB {
+struct alignas(16) Dx11SceneCB {
     float viewProj[16];
     float lightVP[16];
     float camPosFog[4];
@@ -384,7 +385,7 @@ struct alignas(16) NarutoSceneCB {
     float fogCol[4];
 };
 
-struct alignas(16) NarutoBatchCB {
+struct alignas(16) Dx11BatchCB {
     float world[16];
     float tint[4];
     float param[4];
@@ -417,7 +418,7 @@ static bool UploadDx11Tex2D(ID3D11Device* dev, int w, int h, DXGI_FORMAT fmt, in
     return true;
 }
 
-struct NarutoRenderer {
+struct Dx11Renderer {
     ID3D11VertexShader* vs = nullptr;
     ID3D11PixelShader* ps = nullptr;
     ID3D11InputLayout* il = nullptr;
@@ -439,6 +440,9 @@ struct NarutoRenderer {
     ID3D11ShaderResourceView* srvRaw[GMAT_SLOT_COUNT]{};
     ID3D11Texture2D* texBc[GMAT_SLOT_COUNT]{};
     ID3D11ShaderResourceView* srvBc[GMAT_SLOT_COUNT]{};
+    // CPU decode of the uploaded BC bytes per slot; reference frame for BC cases.
+    ID3D11Texture2D* texRef[GMAT_SLOT_COUNT]{};
+    ID3D11ShaderResourceView* srvRef[GMAT_SLOT_COUNT]{};
 
     bool hasMode[MODE_COUNT]{};
     bool fl11_1 = false;
@@ -452,6 +456,8 @@ struct NarutoRenderer {
             if (texRaw[i]) { texRaw[i]->Release(); texRaw[i] = nullptr; }
             if (srvBc[i])  { srvBc[i]->Release();  srvBc[i] = nullptr; }
             if (texBc[i])  { texBc[i]->Release();  texBc[i] = nullptr; }
+            if (srvRef[i]) { srvRef[i]->Release(); srvRef[i] = nullptr; }
+            if (texRef[i]) { texRef[i]->Release(); texRef[i] = nullptr; }
         }
         if (shadowSrv) { shadowSrv->Release(); shadowSrv = nullptr; }
         if (shadowDsv) { shadowDsv->Release(); shadowDsv = nullptr; }
@@ -480,19 +486,19 @@ struct NarutoRenderer {
         fl11_1 = caps.dx11Fl11_1;
 
         ID3DBlob* vsB = nullptr; ID3DBlob* psB = nullptr; ID3DBlob* errB = nullptr;
-        HRESULT hrV = pComp(kNarutoVsHlsl, std::strlen(kNarutoVsHlsl), nullptr, nullptr, nullptr, "VSMain", "vs_4_0", 0, 0, &vsB, &errB);
-        if (diag) diag->Record("dx11", "compile_naruto_vs", "vs_4_0", (uint32_t)hrV, "fl11", Dx11BlobMsg(errB));
+        HRESULT hrV = pComp(kDx11VsHlsl, std::strlen(kDx11VsHlsl), nullptr, nullptr, nullptr, "VSMain", "vs_4_0", 0, 0, &vsB, &errB);
+        if (diag) diag->Record("dx11", "compile_dx11_vs", "vs_4_0", (uint32_t)hrV, "fl11", Dx11BlobMsg(errB));
         if (errB) { errB->Release(); errB = nullptr; }
         if (FAILED(hrV) || !vsB) {
-            if (errOut) *errOut = "DX11 Naruto VS compile failed";
+            if (errOut) *errOut = "DX11 VS compile failed";
             return false;
         }
-        HRESULT hrP = pComp(kNarutoPsHlsl, std::strlen(kNarutoPsHlsl), nullptr, nullptr, nullptr, "PSMain", "ps_4_0", 0, 0, &psB, &errB);
-        if (diag) diag->Record("dx11", "compile_naruto_ps", "ps_4_0", (uint32_t)hrP, "fl11", Dx11BlobMsg(errB));
+        HRESULT hrP = pComp(kDx11PsHlsl, std::strlen(kDx11PsHlsl), nullptr, nullptr, nullptr, "PSMain", "ps_4_0", 0, 0, &psB, &errB);
+        if (diag) diag->Record("dx11", "compile_dx11_ps", "ps_4_0", (uint32_t)hrP, "fl11", Dx11BlobMsg(errB));
         if (errB) { errB->Release(); errB = nullptr; }
         if (FAILED(hrP) || !psB) {
             vsB->Release();
-            if (errOut) *errOut = "DX11 Naruto PS compile failed";
+            if (errOut) *errOut = "DX11 PS compile failed";
             return false;
         }
 
@@ -520,8 +526,8 @@ struct NarutoRenderer {
         D3D11_SUBRESOURCE_DATA isd{ staticWorld.indices.data(), 0, 0 };
         if (FAILED(dev->CreateBuffer(&vbd, &vsd, &vb)) || FAILED(dev->CreateBuffer(&ibd, &isd, &ib))) return false;
 
-        D3D11_BUFFER_DESC cbd0{ sizeof(NarutoSceneCB), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
-        D3D11_BUFFER_DESC cbd1{ sizeof(NarutoBatchCB), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
+        D3D11_BUFFER_DESC cbd0{ sizeof(Dx11SceneCB), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
+        D3D11_BUFFER_DESC cbd1{ sizeof(Dx11BatchCB), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
         if (FAILED(dev->CreateBuffer(&cbd0, nullptr, &cbScene)) || FAILED(dev->CreateBuffer(&cbd1, nullptr, &cbBatch))) return false;
 
         D3D11_SAMPLER_DESC sd{};
@@ -566,6 +572,8 @@ struct NarutoRenderer {
         if (caps.fmtSupported[DIAG_BC1]) {
             auto enc = EncodeImageBCn(MODE_BC1, col, texSize, texSize);
             UploadDx11Tex2D(dev, texSize, texSize, DXGI_FORMAT_BC1_UNORM, bx * 8, enc.data(), &texBc[GMAT_BASE_BC1], &srvBc[GMAT_BASE_BC1]);
+            auto refDec = DecodeBcBytesToRgba8(MODE_BC1, enc.data(), texSize, texSize);
+            if (!refDec.empty()) UploadDx11Tex2D(dev, texSize, texSize, DXGI_FORMAT_R8G8B8A8_UNORM, texSize * 4, refDec.data(), &texRef[GMAT_BASE_BC1], &srvRef[GMAT_BASE_BC1]);
             hasMode[MODE_BC1] = (srvBc[GMAT_BASE_BC1] != nullptr);
         }
 
@@ -574,6 +582,8 @@ struct NarutoRenderer {
         if (caps.fmtSupported[DIAG_BC3]) {
             auto enc = EncodeImageBCn(MODE_BC3, col, texSize, texSize);
             UploadDx11Tex2D(dev, texSize, texSize, DXGI_FORMAT_BC3_UNORM, bx * 16, enc.data(), &texBc[GMAT_ALPHA_BC3], &srvBc[GMAT_ALPHA_BC3]);
+            auto refDec = DecodeBcBytesToRgba8(MODE_BC3, enc.data(), texSize, texSize);
+            if (!refDec.empty()) UploadDx11Tex2D(dev, texSize, texSize, DXGI_FORMAT_R8G8B8A8_UNORM, texSize * 4, refDec.data(), &texRef[GMAT_ALPHA_BC3], &srvRef[GMAT_ALPHA_BC3]);
             hasMode[MODE_BC3] = (srvBc[GMAT_ALPHA_BC3] != nullptr);
         }
 
@@ -582,14 +592,18 @@ struct NarutoRenderer {
         if (caps.fmtSupported[DIAG_BC5]) {
             auto enc = EncodeImageBCn(MODE_BC5, nrm, texSize, texSize);
             UploadDx11Tex2D(dev, texSize, texSize, DXGI_FORMAT_BC5_UNORM, bx * 16, enc.data(), &texBc[GMAT_NORM_BC5], &srvBc[GMAT_NORM_BC5]);
+            auto refDec = DecodeBcBytesToRgba8(MODE_BC5, enc.data(), texSize, texSize);
+            if (!refDec.empty()) UploadDx11Tex2D(dev, texSize, texSize, DXGI_FORMAT_R8G8B8A8_UNORM, texSize * 4, refDec.data(), &texRef[GMAT_NORM_BC5], &srvRef[GMAT_NORM_BC5]);
             hasMode[MODE_BC5] = (srvBc[GMAT_NORM_BC5] != nullptr);
         }
 
-        BuildNarutoCelRampLut(texSize, lut);
+        BuildCelRampLut(texSize, lut);
         UploadDx11Tex2D(dev, texSize, texSize, DXGI_FORMAT_R8G8B8A8_UNORM, texSize * 4, lut.data(), &texRaw[GMAT_HERO_BC7], &srvRaw[GMAT_HERO_BC7]);
         if (caps.fmtSupported[DIAG_BC7]) {
             auto enc = EncodeImageBCn(MODE_BC7, lut, texSize, texSize);
             UploadDx11Tex2D(dev, texSize, texSize, DXGI_FORMAT_BC7_UNORM, bx * 16, enc.data(), &texBc[GMAT_HERO_BC7], &srvBc[GMAT_HERO_BC7]);
+            auto refDec = DecodeBcBytesToRgba8(MODE_BC7, enc.data(), texSize, texSize);
+            if (!refDec.empty()) UploadDx11Tex2D(dev, texSize, texSize, DXGI_FORMAT_R8G8B8A8_UNORM, texSize * 4, refDec.data(), &texRef[GMAT_HERO_BC7], &srvRef[GMAT_HERO_BC7]);
             hasMode[MODE_BC7] = (srvBc[GMAT_HERO_BC7] != nullptr);
         }
 
@@ -597,9 +611,11 @@ struct NarutoRenderer {
         return true;
     }
 
+    // refSlot >= 0 binds the CPU-decoded reference texture of that material slot
+    // (reference frame for a BC case); -1 renders the plain RAW/BC selection.
     void RenderScene(ID3D11DeviceContext* ctx, ID3D11RenderTargetView* targetRtv, ID3D11DepthStencilView* targetDsv,
                      int w, int h, float sceneTimeSec,
-                     bool useBc1, bool useBc3, bool useBc5, bool useBc7) {
+                     bool useBc1, bool useBc3, bool useBc5, bool useBc7, int refSlot = -1) {
         if (!ctx || !targetRtv || !vs || !ps || !vb || !ib) return;
 
         GameWorldBundle dynamicFrame = BuildGameWorldGeometry(API_DX11, sceneTimeSec, kDefaultGameSeed);
@@ -620,7 +636,7 @@ struct NarutoRenderer {
         MatOrthoLH(28.0f, 28.0f, 1.0f, 48.0f, lProj);
         MatMul(lView, lProj, lVp);
 
-        NarutoSceneCB scb{};
+        Dx11SceneCB scb{};
         MatTranspose(vp, scb.viewProj);
         MatTranspose(lVp, scb.lightVP);
         scb.camPosFog[0] = cam.eye[0]; scb.camPosFog[1] = cam.eye[1]; scb.camPosFog[2] = cam.eye[2]; scb.camPosFog[3] = lgt.fogAndPost[0];
@@ -655,7 +671,7 @@ struct NarutoRenderer {
             ctx->ClearDepthStencilView(shadowDsv, D3D11_CLEAR_DEPTH, 1.0f, 0);
             for (const auto& db : dynamicFrame.draws) {
                 if (db.outlineHull) continue;
-                NarutoBatchCB bcb{};
+                Dx11BatchCB bcb{};
                 MatTranspose(db.model, bcb.world);
                 std::memcpy(bcb.tint, db.tint, 16);
                 bcb.param[0] = db.param[0]; bcb.param[1] = db.param[1];
@@ -666,7 +682,7 @@ struct NarutoRenderer {
             }
         }
 
-        // Pass 2: Main Cel-Shaded Arena + Rasengan VFX + Inverted-Hull Outlines
+        // Pass 2: Main Cel-Shaded Arena + Energy VFX + Inverted-Hull Outlines
         D3D11_VIEWPORT vpMain{ 0.0f, 0.0f, (float)std::max(1, w), (float)std::max(1, h), 0.0f, 1.0f };
         ctx->RSSetViewports(1, &vpMain);
         ctx->OMSetRenderTargets(1, &targetRtv, targetDsv);
@@ -679,18 +695,22 @@ struct NarutoRenderer {
         ctx->PSSetConstantBuffers(1, 1, &cbBatch);
         ID3D11SamplerState* samps[2] = { sWrap, sClamp };
         ctx->PSSetSamplers(0, 2, samps);
+        auto pickSrv = [&](int slot, bool useBc) -> ID3D11ShaderResourceView* {
+            if (refSlot == slot && srvRef[slot]) return srvRef[slot];
+            return (useBc && srvBc[slot]) ? srvBc[slot] : srvRaw[slot];
+        };
         ID3D11ShaderResourceView* srvs[5] = {
-            (useBc1 && srvBc[GMAT_BASE_BC1])   ? srvBc[GMAT_BASE_BC1]   : srvRaw[GMAT_BASE_BC1],
-            (useBc3 && srvBc[GMAT_ALPHA_BC3])  ? srvBc[GMAT_ALPHA_BC3]  : srvRaw[GMAT_ALPHA_BC3],
-            (useBc5 && srvBc[GMAT_NORM_BC5])   ? srvBc[GMAT_NORM_BC5]   : srvRaw[GMAT_NORM_BC5],
-            (useBc7 && srvBc[GMAT_HERO_BC7])   ? srvBc[GMAT_HERO_BC7]   : srvRaw[GMAT_HERO_BC7],
+            pickSrv(GMAT_BASE_BC1, useBc1),
+            pickSrv(GMAT_ALPHA_BC3, useBc3),
+            pickSrv(GMAT_NORM_BC5, useBc5),
+            pickSrv(GMAT_HERO_BC7, useBc7),
             shadowSrv
         };
         ctx->PSSetShaderResources(0, 5, srvs);
 
         for (const auto& db : dynamicFrame.draws) {
             ctx->RSSetState(db.outlineHull ? rsCullFront : rsNormal);
-            NarutoBatchCB bcb{};
+            Dx11BatchCB bcb{};
             MatTranspose(db.model, bcb.world);
             std::memcpy(bcb.tint, db.tint, 16);
             bcb.param[0] = db.param[0]; bcb.param[1] = db.param[1];
@@ -717,7 +737,7 @@ struct Dx11GameImpl {
     ID3D11RenderTargetView* rtv = nullptr;
     ID3D11Texture2D* dsTex = nullptr;
     ID3D11DepthStencilView* dsv = nullptr;
-    NarutoRenderer naruto;
+    Dx11Renderer renderer;
     int w = 640, h = 480;
     std::string label;
 
@@ -769,8 +789,8 @@ bool Dx11GameContext::Init(void* renderHwnd, int w, int h, uint32_t texSeed,
     auto* p = new Dx11GameImpl();
     p->dev = dev; p->ctx = ctx; p->sc = sc; p->w = vw; p->h = vh;
     p->CreateTargets(vw, vh);
-    if (!p->naruto.InitResources(dev, texSeed, caps, errOut, diagOut)) {
-        p->naruto.Release();
+    if (!p->renderer.InitResources(dev, texSeed, caps, errOut, diagOut)) {
+        p->renderer.Release();
         if (p->dsv) p->dsv->Release();
         if (p->dsTex) p->dsTex->Release();
         if (p->rtv) p->rtv->Release();
@@ -778,14 +798,14 @@ bool Dx11GameContext::Init(void* renderHwnd, int w, int h, uint32_t texSeed,
         delete p;
         return false;
     }
-    p->label = p->naruto.fl11_1 ? "Naruto Storm 3 (FL11.1 + Outlines + PCF)" : "Naruto Storm 3 (FL11.0 Fallback)";
+    p->label = p->renderer.fl11_1 ? "Cel Arena (FL11.1 + Outlines + PCF)" : "Cel Arena (FL11.0 Fallback)";
     impl = p;
     return true;
 }
 
 bool Dx11GameContext::HasMode(TexMode mode) const {
     auto* p = static_cast<Dx11GameImpl*>(impl);
-    return p && (unsigned)mode < MODE_COUNT && p->naruto.hasMode[mode];
+    return p && (unsigned)mode < MODE_COUNT && p->renderer.hasMode[mode];
 }
 
 const char* Dx11GameContext::ActivePipelineLabel() const {
@@ -795,12 +815,12 @@ const char* Dx11GameContext::ActivePipelineLabel() const {
 
 int Dx11GameContext::DrawCallsPerFrame() const {
     auto* p = static_cast<Dx11GameImpl*>(impl);
-    return p ? p->naruto.drawCalls : 0;
+    return p ? p->renderer.drawCalls : 0;
 }
 
 int Dx11GameContext::TriangleCount() const {
     auto* p = static_cast<Dx11GameImpl*>(impl);
-    return p ? p->naruto.triCount : 0;
+    return p ? p->renderer.triCount : 0;
 }
 
 void Dx11GameContext::Resize(int w, int h) {
@@ -818,18 +838,18 @@ void Dx11GameContext::RenderFrame(float /*dt*/, float sceneTimeSec, TexMode acti
     auto* p = static_cast<Dx11GameImpl*>(impl);
     if (!p || !p->ctx || !p->rtv) return;
     bool useBc = (activeMode != MODE_RAW);
-    p->naruto.RenderScene(p->ctx, p->rtv, p->dsv, p->w, p->h, sceneTimeSec,
-                          useBc && p->naruto.hasMode[MODE_BC1],
-                          useBc && p->naruto.hasMode[MODE_BC3],
-                          useBc && p->naruto.hasMode[MODE_BC5],
-                          useBc && p->naruto.hasMode[MODE_BC7]);
+    p->renderer.RenderScene(p->ctx, p->rtv, p->dsv, p->w, p->h, sceneTimeSec,
+                            useBc && p->renderer.hasMode[MODE_BC1],
+                            useBc && p->renderer.hasMode[MODE_BC3],
+                            useBc && p->renderer.hasMode[MODE_BC5],
+                            useBc && p->renderer.hasMode[MODE_BC7]);
     p->sc->Present(0, 0);
 }
 
 void Dx11GameContext::Shutdown() {
     auto* p = static_cast<Dx11GameImpl*>(impl);
     if (!p) return;
-    p->naruto.Release();
+    p->renderer.Release();
     if (p->dsv) p->dsv->Release();
     if (p->dsTex) p->dsTex->Release();
     if (p->rtv) p->rtv->Release();
@@ -841,7 +861,7 @@ void Dx11GameContext::Shutdown() {
 }
 
 // =========================================================================
-// Automated Real-Game Suite Runner (Naruto Storm 3 Full Burst)
+// Automated Real-Game Suite Runner
 // =========================================================================
 
 static bool ReadbackDx11Offscreen(ID3D11DeviceContext* ctx, ID3D11Texture2D* rtTex,
@@ -942,10 +962,10 @@ int RunGameSuiteDx11(ID3D11Device* extDev, ID3D11DeviceContext* extCtx,
     }
 
     ShaderDiagLog diag{};
-    NarutoRenderer naruto;
-    if (!naruto.InitResources(dev, kDefaultGameSeed, caps, nullptr, &diag)) {
+    Dx11Renderer renderer;
+    if (!renderer.InitResources(dev, kDefaultGameSeed, caps, nullptr, &diag)) {
         if (ownsDev) { ctx->Release(); dev->Release(); }
-        for (const auto& c : cases) pushRow(MakeGameFailedRow(c, "dx11", "naruto_init_failed", 0), c.diagFmt, false);
+        for (const auto& c : cases) pushRow(MakeGameFailedRow(c, "dx11", "dx11_init_failed", 0), c.diagFmt, false);
         emitLine(FormatEngageResultComment("dx11", CollectDxvkEngageInfo(API_DX11)));
         emitLine(FormatSummary(sum.pass, sum.fail, sum.skipped, sum.limited, sum.uploads, sum.required_skipped));
         writer.Close();
@@ -977,7 +997,7 @@ int RunGameSuiteDx11(ID3D11Device* extDev, ID3D11DeviceContext* extCtx,
 
     const float camTime = GameVerifyCameraTime(API_DX11);
     std::vector<uint8_t> refFrame;
-    naruto.RenderScene(ctx, rtv, dsv, kGameOffscreenSize, kGameOffscreenSize, camTime, false, false, false, false);
+    renderer.RenderScene(ctx, rtv, dsv, kGameOffscreenSize, kGameOffscreenSize, camTime, false, false, false, false);
     bool haveRef = (rtTex && stgTex) && ReadbackDx11Offscreen(ctx, rtTex, stgTex, kGameOffscreenSize, kGameOffscreenSize, refFrame);
     sum.uploads = 4;
 
@@ -1002,27 +1022,35 @@ int RunGameSuiteDx11(ID3D11Device* extDev, ID3D11DeviceContext* extCtx,
             continue;
         }
 
-        if (!naruto.hasMode[c.texMode] || !haveRef) {
+        if (!renderer.hasMode[c.texMode] || !haveRef) {
             pushRow(MakeGameFailedRow(c, "dx11", haveRef ? "texture_upload_failed" : "ref_readback_failed", 0), c.diagFmt, false);
             continue;
         }
 
+        // Fair reference: CPU decode of the uploaded BC bytes for this case's slot,
+        // RAW for the other slots, so the delta isolates driver decode & sampling.
+        std::vector<uint8_t> caseRef;
+        renderer.RenderScene(ctx, rtv, dsv, kGameOffscreenSize, kGameOffscreenSize, camTime,
+                             false, false, false, false, GameMaterialSlotForMode(c.texMode));
+        bool haveCaseRef = ReadbackDx11Offscreen(ctx, rtTex, stgTex, kGameOffscreenSize, kGameOffscreenSize, caseRef);
+        const uint8_t* refData = (haveCaseRef && !caseRef.empty()) ? caseRef.data() : refFrame.data();
+
         std::vector<uint8_t> testFrame;
-        naruto.RenderScene(ctx, rtv, dsv, kGameOffscreenSize, kGameOffscreenSize, camTime,
-                           c.texMode == MODE_BC1,
-                           c.texMode == MODE_BC3,
-                           c.texMode == MODE_BC5,
-                           c.texMode == MODE_BC7);
+        renderer.RenderScene(ctx, rtv, dsv, kGameOffscreenSize, kGameOffscreenSize, camTime,
+                             c.texMode == MODE_BC1,
+                             c.texMode == MODE_BC3,
+                             c.texMode == MODE_BC5,
+                             c.texMode == MODE_BC7);
         bool okRead = ReadbackDx11Offscreen(ctx, rtTex, stgTex, kGameOffscreenSize, kGameOffscreenSize, testFrame);
         int ms = (int)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
         totalMs += ms; timedCount++;
 
-        GamePassEval ev = EvaluateGamePassFrame(refFrame.data(),
+        GamePassEval ev = EvaluateGamePassFrame(refData,
                                                 okRead ? testFrame.data() : nullptr,
                                                 kGameOffscreenSize, kGameOffscreenSize, c.maxDeltaLimit);
         if (!ev.ok && !testFrame.empty() && !refFrame.empty()) {
             WriteGameFailPngPair(".", API_DX11, VariantArchTag(), c.caseName,
-                                 testFrame.data(), refFrame.data(), kGameOffscreenSize, kGameOffscreenSize);
+                                 testFrame.data(), refData, kGameOffscreenSize, kGameOffscreenSize);
         }
         pushRow(MakeGamePassResultRow(c, "dx11", ev, ms), c.diagFmt, false);
     }
@@ -1035,7 +1063,7 @@ int RunGameSuiteDx11(ID3D11Device* extDev, ID3D11DeviceContext* extCtx,
     if (dsTex) dsTex->Release();
     if (rtv) rtv->Release();
     if (rtTex) rtTex->Release();
-    naruto.Release();
+    renderer.Release();
     if (ownsDev) { ctx->Release(); dev->Release(); }
 
     emitLine(FormatEngageResultComment("dx11", CollectDxvkEngageInfo(API_DX11)));

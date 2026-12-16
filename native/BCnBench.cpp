@@ -530,7 +530,7 @@ static void CopyOverviewInfoToClipboard() {
     if (!vk.capsClipboardReport.empty()) {
         text += vk.capsClipboardReport;
     } else if (vk.available) {
-        text += "Vulkan (DOOM Eternal)\r\n" + vk.gpuName + " | Vulkan " + vk.vkApiVersion + "\r\n";
+        text += "Vulkan\r\n" + vk.gpuName + " | Vulkan " + vk.vkApiVersion + "\r\n";
     } else {
         text += "Vulkan unavailable: " + vk.unavailableReason + "\r\n";
     }
@@ -538,7 +538,7 @@ static void CopyOverviewInfoToClipboard() {
     if (!gl.capsClipboardReport.empty()) {
         text += gl.capsClipboardReport;
     } else if (gl.available) {
-        text += "OpenGL (DOOM 2016 AZDO)\r\n" + gl.glVendor + " | " + gl.glRenderer + " | " + gl.glVersion + "\r\n";
+        text += "OpenGL\r\n" + gl.glVendor + " | " + gl.glRenderer + " | " + gl.glVersion + "\r\n";
     } else {
         text += "OpenGL: " + (gl.probed ? gl.unavailableReason : std::string("probing")) + "\r\n";
     }
@@ -1499,12 +1499,12 @@ static void DrawOverviewCards(HDC hdc, int cw, int ch, bcn::UiLanguage lang, boo
         }
     };
 
-    // Vulkan Card (DOOM Eternal)
+    // Vulkan Card
     DrawSolidBorderRect(hdc, cardAx, yCards, cardW, cardH, RGB(255, 255, 255), RGB(203, 213, 225));
     SelectObject(hdc, gApp.titleFont);
     SetTextColor(hdc, RGB(15, 23, 42));
     RECT vtR{ cardAx + 16, yCards + 12, cardAx + cardW - 16, yCards + 36 };
-    DrawTextW(hdc, (bcn::TrW(bcn::STR_OVERVIEW_VK_CARD, lang) + L" - DOOM Eternal [id Tech 7]").c_str(), -1, &vtR, txtAlign | DT_SINGLELINE);
+    DrawTextW(hdc, bcn::TrW(bcn::STR_OVERVIEW_VK_CARD, lang).c_str(), -1, &vtR, txtAlign | DT_SINGLELINE);
     const bcn::ApiCapabilities& vk = gApp.caps[bcn::API_VK];
     std::wstring body;
     if (!vk.probed) {
@@ -1542,12 +1542,12 @@ static void DrawOverviewCards(HDC hdc, int cw, int ch, bcn::UiLanguage lang, boo
     SetTextColor(hdc, RGB(30, 41, 59));
     drawScrollBody(body, cardAx, gApp.ovVkView, gApp.ovVkTrack, gApp.ovVkThumb, gApp.ovScrollVk, gApp.ovVkMaxScroll, gApp.ovVkViewH);
 
-    // OpenGL Card (DOOM 2016 AZDO)
+    // OpenGL Card
     DrawSolidBorderRect(hdc, cardBx, yCards, cardW, cardH, RGB(255, 255, 255), RGB(203, 213, 225));
     SelectObject(hdc, gApp.titleFont);
     SetTextColor(hdc, RGB(15, 23, 42));
     RECT gtR{ cardBx + 16, yCards + 12, cardBx + cardW - 16, yCards + 36 };
-    DrawTextW(hdc, (bcn::TrW(bcn::STR_OVERVIEW_GL_CARD, lang) + L" - DOOM 2016 AZDO").c_str(), -1, &gtR, txtAlign | DT_SINGLELINE);
+    DrawTextW(hdc, bcn::TrW(bcn::STR_OVERVIEW_GL_CARD, lang).c_str(), -1, &gtR, txtAlign | DT_SINGLELINE);
     const bcn::ApiCapabilities& gl = gApp.caps[bcn::API_GL];
     body.clear();
     if (gApp.glProbePending) {

@@ -54,10 +54,10 @@ int main() {
     assert(sRecover.is_stalled(12000ull) == false);
 
     // 2. RecordCaseResult counts PASS, FAIL, SKIP, and ignores notRun
-    tracker.RecordCaseResult("naruto_arena_bc1", bcn::DIAG_BC1, true, false, false, false, 15000ull);
-    tracker.RecordCaseResult("nfsmw_vinyl_alpha_bc3", bcn::DIAG_BC2, false, true, false, false, 15200ull);
-    tracker.RecordCaseResult("aaa_foliage_decal_bc3", bcn::DIAG_BC3, false, false, true, false, 15400ull);
-    tracker.RecordCaseResult("aaa_sm65_bindless_cull", -1, false, false, false, true, 15600ull);
+    tracker.RecordCaseResult("dx11_albedo_bc1", bcn::DIAG_BC1, true, false, false, false, 15000ull);
+    tracker.RecordCaseResult("dx9_alpha_bc3", bcn::DIAG_BC2, false, true, false, false, 15200ull);
+    tracker.RecordCaseResult("dx12_alpha_bc3", bcn::DIAG_BC3, false, false, true, false, 15400ull);
+    tracker.RecordCaseResult("dx12_feature_bindless", -1, false, false, false, true, 15600ull);
 
     bcn::VerifyProgressSnapshot sCounts = tracker.Snapshot(16000ull);
     assert(sCounts.completed_cases == 3);
@@ -101,14 +101,14 @@ int main() {
     // cleanly exceeds short thresholds so default stall handling is verified.
     bcn::VerifyProgressTracker stallTracker;
     stallTracker.Start(2, "DX12", 105, perFmt, 1000ull, false, 1, 1);
-    stallTracker.BeginCase("aaa_sm65_bindless_cull_pass", bcn::DIAG_BC5, "pso_cold_3", 2000ull);
+    stallTracker.BeginCase("dx12_feature_bindless_pass", bcn::DIAG_BC5, "pso_cold_3", 2000ull);
     bcn::VerifyProgressSnapshot sStalled45 =
         stallTracker.Snapshot(2000ull + bcn::kDefaultVerifyStallMs);
     assert(sStalled45.is_stalled());
     std::string cliStall = bcn::FormatCliProgressLine(sStalled45, 2);
     assert(IsPureAsciiLine(cliStall));
     assert(cliStall.find("STALL 120.0s") != std::string::npos);
-    assert(cliStall.find("aaa_sm65_bindless_cull_") != std::string::npos); // label truncated to 23 chars
+    assert(cliStall.find("dx12_feature_bindless_p") != std::string::npos); // label truncated to 23 chars
 
     std::string cliFin = bcn::FormatCliProgressLine(sFin, 0);
     assert(IsPureAsciiLine(cliFin));
@@ -119,19 +119,19 @@ int main() {
     std::string cname, fmtStr;
     bool ok = false, failed = false, skipped = false, notRun = false;
     assert(bcn::ParseIncrementalResultLine(
-        "RESULT case=naruto_arena_bc1 fmt=BC1_UNORM vke=BC1_RGBA_UNORM_BLOCK w=256 h=256 mips=1 layers=1 mode=DX11 raw_min=0.0000 raw_max=1.0000 max_delta=0.0118 limit=0.0600 ok=1 ms=4",
+        "RESULT case=dx11_albedo_bc1 fmt=BC1_UNORM vke=BC1_RGBA_UNORM_BLOCK w=256 h=256 mips=1 layers=1 mode=DX11 raw_min=0.0000 raw_max=1.0000 max_delta=0.0118 limit=0.0600 ok=1 ms=4",
         &cname, &fmtStr, &ok, &failed, &skipped, &notRun));
-    assert(cname == "naruto_arena_bc1" && fmtStr == "BC1_UNORM");
+    assert(cname == "dx11_albedo_bc1" && fmtStr == "BC1_UNORM");
     assert(ok && !failed && !skipped && !notRun);
     assert(bcn::MapDiagFamilyFromFmtStr(fmtStr) == bcn::DIAG_BC1);
 
     assert(bcn::ParseIncrementalResultLine(
-        "RESULT case=doom_et_dynamic_rendering fmt=VK_DYNAMIC_RENDERING ok=0 skipped=1 reason=fallback_vk_renderpass",
+        "RESULT case=vk_feature_dynamic_rendering fmt=VK_DYNAMIC_RENDERING ok=0 skipped=1 reason=fallback_vk_renderpass",
         &cname, &fmtStr, &ok, &failed, &skipped, &notRun));
-    assert(cname == "doom_et_dynamic_rendering" && skipped && !ok && !failed && !notRun);
+    assert(cname == "vk_feature_dynamic_rendering" && skipped && !ok && !failed && !notRun);
 
     assert(bcn::ParseIncrementalResultLine(
-        "RESULT case=aaa_enhanced_barriers fmt=DX12_ENHANCED_BARRIERS ok=0 not_run=1 reason=dx12_prereq_pending",
+        "RESULT case=dx12_feature_barriers fmt=DX12_ENHANCED_BARRIERS ok=0 not_run=1 reason=dx12_prereq_pending",
         &cname, &fmtStr, &ok, &failed, &skipped, &notRun));
     assert(notRun && !ok && !failed && !skipped);
 

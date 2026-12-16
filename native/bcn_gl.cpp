@@ -1,4 +1,4 @@
-// bcn_gl.cpp — OpenGL DOOM (2016) id Tech 6 AZDO Engine, Capability Probe & Live Viewport
+// bcn_gl.cpp - OpenGL AZDO Engine, Capability Probe & Live Viewport
 // Supports Windows (WGL + dynamic opengl32.dll) and Linux (EGL surfaceless + GLX).
 // Zero legacy PanProbe / Cube / Courtyard code.
 
@@ -22,6 +22,7 @@
 #include "bcn_png.hpp"
 #include "bcn_result.hpp"
 #include "bcn_unified_report.hpp"
+#include "bcn_verify.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -217,7 +218,7 @@ typedef void   (APIENTRY* PFN_glBindRenderbuffer)(GLenum target, GLuint renderbu
 typedef void   (APIENTRY* PFN_glRenderbufferStorage)(GLenum target, GLenum internalformat, GLsizei width, GLsizei height);
 typedef void   (APIENTRY* PFN_glFramebufferRenderbuffer)(GLenum target, GLenum attachment, GLenum renderbuffertarget, GLuint renderbuffer);
 
-// DOOM (2016) AZDO Extension PFNs
+// AZDO Extension PFNs
 typedef void      (APIENTRY* PFN_glCreateBuffers)(GLsizei n, GLuint* buffers);
 typedef void      (APIENTRY* PFN_glNamedBufferStorage)(GLuint buffer, GLsizeiptr size, const void* data, GLbitfield flags);
 typedef void*     (APIENTRY* PFN_glMapNamedBufferRange)(GLuint buffer, GLintptr offset, GLsizeiptr length, GLbitfield access);
@@ -794,14 +795,14 @@ void ProbeCapabilitiesGl(ApiCapabilities* out) {
 #if !defined(_WIN32)
     out->glIsSurfaceless = ctx.isEgl;
 #endif
-    out->apiDetail = "DOOM (2016) OpenGL " + std::to_string(glMajor) + "." + std::to_string(glMinor) +
+    out->apiDetail = "OpenGL " + std::to_string(glMajor) + "." + std::to_string(glMinor) +
                      (out->glAzdoMultiDrawIndirect ? " [AZDO DSA+MDI]" : " [GL3.3 Core Fallback]");
     out->available = true;
 
     char rep[2048];
     std::snprintf(rep, sizeof(rep),
         "================================================================================\n"
-        "BCnBench OpenGL (DOOM 2016 id Tech 6 AZDO) Capability Report\n"
+        "BCnBench OpenGL Capability Report\n"
         "================================================================================\n"
         "Renderer:         %s\nVendor:           %s\nOpenGL Version:   %s\nGLSL Version:     %s\n"
         "Max Anisotropy:   %.1fx\nSurfaceless EGL:  %s\n"
@@ -819,9 +820,9 @@ void ProbeCapabilitiesGl(ApiCapabilities* out) {
 }
 
 // ============================================================================
-// DOOM (2016) id Tech 6 AZDO Shaders & Renderer
+// OpenGL AZDO Shaders & Renderer
 // ============================================================================
-static const char* kDoom16Vs = R"(#version 330 core
+static const char* kGlVs = R"(#version 330 core
 layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec3 aNorm;
 layout(location = 2) in vec3 aTan;
@@ -864,11 +865,11 @@ void main() {
 }
 )";
 
-static const char* kDoom16Fs = R"(#version 330 core
-uniform sampler2D uTexBc1Bulkhead;
+static const char* kGlFs = R"(#version 330 core
+uniform sampler2D uTexBc1Panel;
 uniform sampler2D uTexBc3Grille;
 uniform sampler2D uTexBc5DeckNorm;
-uniform sampler2D uTexBc6HellHdr;
+uniform sampler2D uTexBc6PortalHdr;
 uniform sampler2D uTexBc7Hero;
 
 uniform vec4 uCamPosFog;
@@ -896,11 +897,11 @@ vec3 AcesTonemap(vec3 x) {
 
 void main() {
     float slot = vParam.w;
-    vec4 sWall  = texture(uTexBc1Bulkhead, vUv);
-    vec4 sGrill = texture(uTexBc3Grille,   vUv);
-    vec4 sNorm  = texture(uTexBc5DeckNorm, vUv);
-    vec4 sHdr   = texture(uTexBc6HellHdr,  vUv);
-    vec4 sHero  = texture(uTexBc7Hero,     vUv);
+    vec4 sWall  = texture(uTexBc1Panel,     vUv);
+    vec4 sGrill = texture(uTexBc3Grille,    vUv);
+    vec4 sNorm  = texture(uTexBc5DeckNorm,  vUv);
+    vec4 sHdr   = texture(uTexBc6PortalHdr, vUv);
+    vec4 sHero  = texture(uTexBc7Hero,      vUv);
 
     vec3 albedo = sWall.rgb;
     vec3 emissive = vec3(0.0);
@@ -974,7 +975,7 @@ struct GlDrawElementsIndirectCmd {
     GLuint baseInstance;
 };
 
-struct Doom16GlRenderer {
+struct GlRenderer {
     GLuint prog = 0;
     GLuint vao = 0;
     GLuint vbo = 0;
@@ -990,6 +991,8 @@ struct Doom16GlRenderer {
 
     GLuint texRaw[GMAT_SLOT_COUNT]{};
     GLuint texBc[GMAT_SLOT_COUNT]{};
+    // CPU decode of the uploaded BC bytes per slot; reference frame for BC cases.
+    GLuint texRef[GMAT_SLOT_COUNT]{};
     bool hasMode[MODE_COUNT]{};
 
     // Uniform locations
@@ -1016,6 +1019,7 @@ struct Doom16GlRenderer {
         for (int i = 0; i < GMAT_SLOT_COUNT; i++) {
             if (texRaw[i] && d.glDeleteTextures) { d.glDeleteTextures(1, &texRaw[i]); texRaw[i] = 0; }
             if (texBc[i]  && d.glDeleteTextures) { d.glDeleteTextures(1, &texBc[i]);  texBc[i] = 0; }
+            if (texRef[i] && d.glDeleteTextures) { d.glDeleteTextures(1, &texRef[i]); texRef[i] = 0; }
         }
         if (ebo && d.glDeleteBuffers) { d.glDeleteBuffers(1, &ebo); ebo = 0; }
         if (vbo && d.glDeleteBuffers) { d.glDeleteBuffers(1, &vbo); vbo = 0; }
@@ -1070,8 +1074,8 @@ struct Doom16GlRenderer {
 
     bool Init(const GlDispatch& d, uint32_t seed, const ApiCapabilities& caps, ShaderDiagLog* diag) {
         std::string shErr;
-        prog = CreateGlProgram(d, kDoom16Vs, kDoom16Fs, &shErr);
-        if (diag) diag->Record("gl", "compile_doom16_azdo", "glsl330", prog ? 0u : 1u, "gl", shErr);
+        prog = CreateGlProgram(d, kGlVs, kGlFs, &shErr);
+        if (diag) diag->Record("gl", "compile_gl_azdo", "glsl330", prog ? 0u : 1u, "gl", shErr);
         if (!prog) return false;
 
         locViewProj = d.glGetUniformLocation(prog, "uViewProj");
@@ -1079,10 +1083,10 @@ struct Doom16GlRenderer {
         locModel = d.glGetUniformLocation(prog, "uModel");
         locTint = d.glGetUniformLocation(prog, "uTint");
         locParam = d.glGetUniformLocation(prog, "uParam");
-        locTex[0] = d.glGetUniformLocation(prog, "uTexBc1Bulkhead");
+        locTex[0] = d.glGetUniformLocation(prog, "uTexBc1Panel");
         locTex[1] = d.glGetUniformLocation(prog, "uTexBc3Grille");
         locTex[2] = d.glGetUniformLocation(prog, "uTexBc5DeckNorm");
-        locTex[3] = d.glGetUniformLocation(prog, "uTexBc6HellHdr");
+        locTex[3] = d.glGetUniformLocation(prog, "uTexBc6PortalHdr");
         locTex[4] = d.glGetUniformLocation(prog, "uTexBc7Hero");
         locCamPosFog = d.glGetUniformLocation(prog, "uCamPosFog");
         locSunDir = d.glGetUniformLocation(prog, "uSunDir");
@@ -1155,6 +1159,8 @@ struct Doom16GlRenderer {
         if (caps.fmtSupported[DIAG_BC1]) {
             auto enc = EncodeImageBCn(MODE_BC1, col, texSize, texSize);
             texBc[0] = UploadComp2D(d, texSize, GL_COMPRESSED_RGBA_S3TC_DXT1_EXT, enc, caps.glMaxAniso);
+            auto refDec = DecodeBcBytesToRgba8(MODE_BC1, enc.data(), texSize, texSize);
+            if (!refDec.empty()) texRef[0] = UploadRaw2D(d, texSize, false, refDec.data(), caps.glMaxAniso);
             hasMode[MODE_BC1] = (texBc[0] != 0);
         }
 
@@ -1163,6 +1169,8 @@ struct Doom16GlRenderer {
         if (caps.fmtSupported[DIAG_BC3]) {
             auto enc = EncodeImageBCn(MODE_BC3, col, texSize, texSize);
             texBc[1] = UploadComp2D(d, texSize, GL_COMPRESSED_RGBA_S3TC_DXT5_EXT, enc, caps.glMaxAniso);
+            auto refDec = DecodeBcBytesToRgba8(MODE_BC3, enc.data(), texSize, texSize);
+            if (!refDec.empty()) texRef[1] = UploadRaw2D(d, texSize, false, refDec.data(), caps.glMaxAniso);
             hasMode[MODE_BC3] = (texBc[1] != 0);
         }
 
@@ -1171,6 +1179,8 @@ struct Doom16GlRenderer {
         if (caps.fmtSupported[DIAG_BC5]) {
             auto enc = EncodeImageBCn(MODE_BC5, nrm, texSize, texSize);
             texBc[2] = UploadComp2D(d, texSize, GL_COMPRESSED_RG_RGTC2, enc, caps.glMaxAniso);
+            auto refDec = DecodeBcBytesToRgba8(MODE_BC5, enc.data(), texSize, texSize);
+            if (!refDec.empty()) texRef[2] = UploadRaw2D(d, texSize, false, refDec.data(), caps.glMaxAniso);
             hasMode[MODE_BC5] = (texBc[2] != 0);
         }
 
@@ -1180,6 +1190,12 @@ struct Doom16GlRenderer {
         if (caps.fmtSupported[DIAG_BC6H]) {
             auto enc6 = EncodeImageBC6HUFloat(hdrF, texSize, texSize);
             texBc[3] = UploadComp2D(d, texSize, GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT, enc6, caps.glMaxAniso);
+            // BC6H decodes to HDR floats; keep them via the half-float path, not an RGBA8 clamp.
+            auto refF = DecodeBcBytesToFloatRgba(MODE_BC6H, enc6.data(), texSize, texSize);
+            if (!refF.empty()) {
+                auto refHalf = FloatRgbaToHalfRgba(refF, texSize, texSize);
+                texRef[3] = UploadRaw2D(d, texSize, true, refHalf.data(), caps.glMaxAniso);
+            }
             hasMode[MODE_BC6H] = (texBc[3] != 0);
         }
 
@@ -1188,6 +1204,8 @@ struct Doom16GlRenderer {
         if (caps.fmtSupported[DIAG_BC7]) {
             auto enc = EncodeImageBCn(MODE_BC7, col, texSize, texSize);
             texBc[4] = UploadComp2D(d, texSize, GL_COMPRESSED_RGBA_BPTC_UNORM, enc, caps.glMaxAniso);
+            auto refDec = DecodeBcBytesToRgba8(MODE_BC7, enc.data(), texSize, texSize);
+            if (!refDec.empty()) texRef[4] = UploadRaw2D(d, texSize, false, refDec.data(), caps.glMaxAniso);
             hasMode[MODE_BC7] = (texBc[4] != 0);
         }
 
@@ -1195,8 +1213,10 @@ struct Doom16GlRenderer {
         return hasMode[MODE_RAW];
     }
 
+    // refSlot >= 0 binds the CPU-decoded reference texture of that material slot
+    // (reference frame for a BC case); -1 renders the plain RAW/BC selection.
     void Render(const GlDispatch& d, GLuint targetFbo, int w, int h, float sceneTimeSec,
-                bool useBc1, bool useBc3, bool useBc5, bool useBc6h, bool useBc7) {
+                bool useBc1, bool useBc3, bool useBc5, bool useBc6h, bool useBc7, int refSlot = -1) {
         if (!prog || !vao) return;
         w = std::max(1, w); h = std::max(1, h);
 
@@ -1233,7 +1253,9 @@ struct Doom16GlRenderer {
 
         const bool wantBc[GMAT_SLOT_COUNT] = { useBc1, useBc3, useBc5, useBc6h, useBc7 };
         for (int s = 0; s < GMAT_SLOT_COUNT; s++) {
-            GLuint t = (wantBc[s] && texBc[s] != 0) ? texBc[s] : texRaw[s];
+            GLuint t = texRaw[s];
+            if (refSlot == s && texRef[s] != 0) t = texRef[s];
+            else if (wantBc[s] && texBc[s] != 0) t = texBc[s];
             d.glActiveTexture(GL_TEXTURE0 + s);
             d.glBindTexture(GL_TEXTURE_2D, t);
             if (locTex[s] >= 0) d.glUniform1i(locTex[s], s);
@@ -1298,7 +1320,7 @@ static std::vector<uint8_t> FlipRgbaVerticalGl(const uint8_t* src, int w, int h)
 struct GlGameImpl {
     GlContextScope ctx;
     GlDispatch d;
-    Doom16GlRenderer r;
+    GlRenderer r;
     int winW = 640, winH = 480;
     std::string label;
 };
@@ -1332,11 +1354,11 @@ bool GlGameContext::Init(void* renderHwnd, int w, int h, uint32_t texSeed,
     (void)renderHwnd;
 #endif
     if (!InitGlDispatch(&imp->d) || !imp->r.Init(imp->d, texSeed, caps, diagOut)) {
-        if (errOut) *errOut = "Failed to initialize DOOM (2016) OpenGL renderer";
+        if (errOut) *errOut = "Failed to initialize OpenGL renderer";
         imp->r.Shutdown(imp->d);
         delete imp; return false;
     }
-    imp->label = imp->r.useAzdo ? "DOOM (2016) AZDO (GL4.5 DSA + MDI)" : "DOOM (2016) Fallback (GL3.3 Core)";
+    imp->label = imp->r.useAzdo ? "OpenGL AZDO (GL4.5 DSA + MDI)" : "OpenGL Fallback (GL3.3 Core)";
     impl = imp;
     return true;
 }
@@ -1354,11 +1376,11 @@ bool GlGameContext::InitX11(void* xDisplay, unsigned long xWindow, int w, int h,
     (void)xDisplay; (void)xWindow;
 #endif
     if (!InitGlDispatch(&imp->d) || !imp->r.Init(imp->d, texSeed, caps, diagOut)) {
-        if (errOut) *errOut = "Failed to initialize DOOM (2016) OpenGL X11 renderer";
+        if (errOut) *errOut = "Failed to initialize OpenGL X11 renderer";
         imp->r.Shutdown(imp->d);
         delete imp; return false;
     }
-    imp->label = imp->r.useAzdo ? "DOOM (2016) AZDO (GL4.5 DSA + MDI)" : "DOOM (2016) Fallback (GL3.3 Core)";
+    imp->label = imp->r.useAzdo ? "OpenGL AZDO (GL4.5 DSA + MDI)" : "OpenGL Fallback (GL3.3 Core)";
     impl = imp;
     return true;
 }
@@ -1435,8 +1457,8 @@ int RunGameSuiteGl(const Options& opt, const char* out_path,
     };
 
     char hdr[384];
-    std::snprintf(hdr, sizeof(hdr), "# api=gl adapter=\"%s\" game=\"DOOM (2016) [id Tech 6 AZDO]\"",
-                  caps.gpuName.c_str());
+    std::snprintf(hdr, sizeof(hdr), "# api=gl adapter=\"%s\" game=\"%s\"",
+                  caps.gpuName.c_str(), GameTitleForApi(API_GL));
     emitLine(hdr);
 
     auto pushRow = [&](const ResultRow& r, int diagFmt, bool requiredIfSkipped) {
@@ -1489,10 +1511,10 @@ int RunGameSuiteGl(const Options& opt, const char* out_path,
     }
 
     ShaderDiagLog diag{};
-    Doom16GlRenderer ren;
+    GlRenderer ren;
     if (!ren.Init(d, kDefaultGameSeed, caps, &diag)) {
         ren.Shutdown(d);
-        for (const auto& c : cases) pushRow(MakeGameFailedRow(c, "gl", "doom16_renderer_init_failed", 0), c.diagFmt, false);
+        for (const auto& c : cases) pushRow(MakeGameFailedRow(c, "gl", "gl_renderer_init_failed", 0), c.diagFmt, false);
         emitLine(FormatEngageResultComment("gl", CollectDxvkEngageInfo(API_GL)));
         emitLine(FormatSummary(sum.pass, sum.fail, sum.skipped, sum.limited, sum.uploads, sum.required_skipped));
         writer.Close();
@@ -1518,9 +1540,10 @@ int RunGameSuiteGl(const Options& opt, const char* out_path,
     const bool fboComplete = (d.glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
 
     const float camTime = GameVerifyCameraTime(API_GL);
-    auto renderModeAndReadback = [&](bool b1, bool b3, bool b5, bool b6h, bool b7, std::vector<uint8_t>& out) -> bool {
+    auto renderModeAndReadback = [&](bool b1, bool b3, bool b5, bool b6h, bool b7,
+                                     std::vector<uint8_t>& out, int refSlot = -1) -> bool {
         if (!fboComplete) return false;
-        ren.Render(d, fbo, kGameOffscreenSize, kGameOffscreenSize, camTime, b1, b3, b5, b6h, b7);
+        ren.Render(d, fbo, kGameOffscreenSize, kGameOffscreenSize, camTime, b1, b3, b5, b6h, b7, refSlot);
         if (d.glFinish) d.glFinish();
         d.glBindFramebuffer(GL_FRAMEBUFFER, fbo);
         if (d.glReadBuffer) d.glReadBuffer(GL_COLOR_ATTACHMENT0);
@@ -1566,6 +1589,13 @@ int RunGameSuiteGl(const Options& opt, const char* out_path,
             continue;
         }
 
+        // Fair reference: CPU decode of the uploaded BC bytes for this case's slot,
+        // RAW for the other slots, so the delta isolates driver decode & sampling.
+        std::vector<uint8_t> caseRef;
+        bool haveCaseRef = renderModeAndReadback(false, false, false, false, false,
+                                                 caseRef, GameMaterialSlotForMode(c.texMode));
+        const uint8_t* refData = (haveCaseRef && !caseRef.empty()) ? caseRef.data() : refFrame.data();
+
         std::vector<uint8_t> testFrame;
         bool okRead = renderModeAndReadback(c.texMode == MODE_BC1, c.texMode == MODE_BC3,
                                             c.texMode == MODE_BC5, c.texMode == MODE_BC6H,
@@ -1573,12 +1603,12 @@ int RunGameSuiteGl(const Options& opt, const char* out_path,
         int ms = (int)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
         totalMs += ms; timedCount++;
 
-        GamePassEval ev = EvaluateGamePassFrame(refFrame.data(),
+        GamePassEval ev = EvaluateGamePassFrame(refData,
                                                 okRead ? testFrame.data() : nullptr,
                                                 kGameOffscreenSize, kGameOffscreenSize, c.maxDeltaLimit);
         if (!ev.ok && !testFrame.empty() && !refFrame.empty()) {
             WriteGameFailPngPair(".", API_GL, VariantArchTag(), c.caseName,
-                                 testFrame.data(), refFrame.data(), kGameOffscreenSize, kGameOffscreenSize);
+                                 testFrame.data(), refData, kGameOffscreenSize, kGameOffscreenSize);
         }
         pushRow(MakeGamePassResultRow(c, "gl", ev, ms), c.diagFmt, false);
     }

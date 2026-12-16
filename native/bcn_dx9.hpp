@@ -1,4 +1,4 @@
-// bcn_dx9.hpp — Direct3D 9 NFS: Most Wanted (2005) [EAGL / Speed] Real-Game Suite & Viewport
+// bcn_dx9.hpp - Direct3D 9 Night-Street Real-Game Suite & Viewport
 #pragma once
 
 #ifndef NOMINMAX

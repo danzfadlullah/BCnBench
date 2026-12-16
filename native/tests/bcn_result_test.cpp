@@ -100,7 +100,7 @@ int main() {
     }
     {
         bcn::ResultRow r{};
-        r.case_name = "aaa_sm65_bindless_cull";
+        r.case_name = "dx12_feature_bindless";
         r.fmt = "SM65_BINDLESS_CULL";
         r.vke = "ExecuteIndirect_AsyncCompute";
         r.mode = "DX12";

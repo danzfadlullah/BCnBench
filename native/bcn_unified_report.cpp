@@ -283,13 +283,8 @@ static std::string MapGameTitle(const std::string& apiTag) {
 }
 
 static bool IsOptionalFeatureCaseName(const std::string& cname) {
-    return cname.find("_sm3_") != std::string::npos ||
-           cname.find("_fl11_1_") != std::string::npos ||
-           cname.find("_sm65_") != std::string::npos ||
-           cname.find("_enhanced_barriers") != std::string::npos ||
-           cname.find("_timeline_bindless") != std::string::npos ||
-           cname.find("_dynamic_rendering") != std::string::npos ||
-           cname.find("_azdo_dsa_mdi") != std::string::npos;
+    // Optional feature cases carry the _feature_ role segment.
+    return cname.find("_feature_") != std::string::npos;
 }
 
 ParsedApiResult ParseApiResultText(const std::string& apiTag,

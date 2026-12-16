@@ -1,4 +1,4 @@
-// bcn_vk.hpp — Vulkan DOOM Eternal (id Tech 7) Capability Probe, Game Suite & Live Viewport
+// bcn_vk.hpp - Vulkan Capability Probe, Game Suite & Live Viewport
 // Header-free of <windows.h>, <vulkan/vulkan.h>, and <X11/Xlib.h> for portable Windows & Linux builds.
 #pragma once
 

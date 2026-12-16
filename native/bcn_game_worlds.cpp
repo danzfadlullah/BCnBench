@@ -183,7 +183,7 @@ GameWorldBundle BuildGameWorldGeometry(GraphicsApi api, float timeSec, uint32_t 
     uint32_t fIdx = 0, iCnt = 0;
 
     if (api == API_DX9) {
-        // Need for Speed: Most Wanted (2005) — Rockport Wet Night Street + Tuner Coupe
+        // Night-rain street + tuner coupe
         AppendQuad(b, { -5.0f, 0.0f, -12.0f }, { -5.0f, 0.0f, 12.0f },
                       {  5.0f, 0.0f,  12.0f }, {  5.0f, 0.0f, -12.0f },
                       { 0.0f, 1.0f, 0.0f }, { 1.0f, 0.0f, 0.0f }, 2.0f, 6.0f,
@@ -203,7 +203,7 @@ GameWorldBundle BuildGameWorldGeometry(GraphicsApi api, float timeSec, uint32_t 
                                     0.95f, 0.92f, 0.85f, 1.0f,
                                     0.12f, 0.25f, 0.0f, 1.0f)); // Wet puddle
 
-        // Rockport side barriers + streetlamps (4 lamp poles)
+        // Side barriers + streetlamps (4 lamp poles)
         AppendBox(b, 0, 0.38f, 0, 0.28f, 0.38f, 11.5f, 1.0f, 8.0f,
                   0.85f, 0.82f, 0.75f, 1.0f, &fIdx, &iCnt);
         b.draws.push_back(MakeBatch(fIdx, iCnt, GMAT_BASE_BC1, -4.6f, 0, 0, 0, 0, 0, 1, 1, 1, 12.0f,
@@ -221,7 +221,7 @@ GameWorldBundle BuildGameWorldGeometry(GraphicsApi api, float timeSec, uint32_t 
                                     1.0f, 0.96f, 0.88f, 1.0f, 0.35f, 0.45f, 0.15f, 0.0f,
                                     false, true, false));
 
-        // Hero M3-inspired Street Racer Coupe: lower chassis + cabin + rear GT wing + glowing taillights
+        // Hero street racer coupe: lower chassis + cabin + rear GT wing + glowing taillights
         const float driftYaw = std::sin(timeSec * 0.7f) * 0.08f;
         AppendBox(b, 0, 0.55f, 0, 0.95f, 0.35f, 2.05f, 1.0f, 1.0f,
                   1.0f, 1.0f, 1.0f, 1.0f, &fIdx, &iCnt);
@@ -239,7 +239,7 @@ GameWorldBundle BuildGameWorldGeometry(GraphicsApi api, float timeSec, uint32_t 
                                     0.06f, 0.95f, 0.18f, 1.0f,
                                     false, false, true)); // Vinyl stripes + tinted glass + gloss
 
-        // Spoiler & golden Rockport streetlamps
+        // Spoiler & golden streetlamps
         AppendBox(b, 0, 1.08f, -1.85f, 0.98f, 0.06f, 0.22f, 1.0f, 1.0f,
                   1.0f, 0.9f, 0.7f, 1.0f, &fIdx, &iCnt);
         b.draws.push_back(MakeBatch(fIdx, iCnt, GMAT_BASE_BC1,
@@ -257,7 +257,7 @@ GameWorldBundle BuildGameWorldGeometry(GraphicsApi api, float timeSec, uint32_t 
                                         1.0f, 0.78f, 0.35f, 1.0f, 0.2f, 0.1f, 2.2f, 0.0f));
         }
     } else if (api == API_DX11) {
-        // Naruto Shippuden: Ultimate Ninja Storm 3 Full Burst — CC2 Arena + Shinobi + Inverted-Hull Outline + Rasengan
+        // Cel-shaded arena duel + inverted-hull outline + energy VFX
         AppendQuad(b, { -7.0f, 0.0f, -7.0f }, { -7.0f, 0.0f, 7.0f },
                       {  7.0f, 0.0f,  7.0f }, {  7.0f, 0.0f, -7.0f },
                       { 0.0f, 1.0f, 0.0f }, { 1.0f, 0.0f, 0.0f }, 3.0f, 3.0f,
@@ -265,7 +265,7 @@ GameWorldBundle BuildGameWorldGeometry(GraphicsApi api, float timeSec, uint32_t 
         b.draws.push_back(MakeBatch(fIdx, iCnt, GMAT_BASE_BC1,
                                     0, 0, 0, 0, 0, 0, 1, 1, 1, 10.0f,
                                     0.92f, 0.88f, 0.78f, 1.0f,
-                                    0.65f, 0.05f, 0.0f, 0.0f)); // Valley of the End arena stone
+                                    0.65f, 0.05f, 0.0f, 0.0f)); // Arena stone
 
         // Cracked arena monolith pillars
         AppendBox(b, 0, 1.8f, 0, 0.65f, 1.8f, 0.65f, 1.0f, 2.0f,
@@ -278,10 +278,10 @@ GameWorldBundle BuildGameWorldGeometry(GraphicsApi api, float timeSec, uint32_t 
                                         0.85f, 0.82f, 0.78f, 1.0f, 0.75f, 0.0f, 0.0f, 0.0f));
         }
 
-        // Shinobi hero body (torso + flowing cloak + head) -> normal pass + inverted-hull ink outline pass!
+        // Hero body (torso + flowing cloak + head) -> normal pass + inverted-hull ink outline pass
         const float sway = std::sin(timeSec * 1.4f) * 0.12f;
         AppendSphere(b, 0.0f, 1.35f, 0.0f, 0.68f, 14, 10,
-                     1.0f, 0.65f, 0.20f, 1.0f, &fIdx, &iCnt); // stylized shinobi form (smoothed normals!)
+                     1.0f, 0.65f, 0.20f, 1.0f, &fIdx, &iCnt); // Stylized hero form (smoothed normals)
         b.draws.push_back(MakeBatch(fIdx, iCnt, GMAT_HERO_BC7,
                                     0, 0, 0, 0, sway, 0, 1.0f, 1.45f, 0.92f, 1.3f,
                                     1.0f, 0.56f, 0.16f, 1.0f,
@@ -306,7 +306,7 @@ GameWorldBundle BuildGameWorldGeometry(GraphicsApi api, float timeSec, uint32_t 
                                     0.0f, 0.0f, 0.0f, 1.0f,
                                     true, false, false));
 
-        // Rasengan chakra orb + alpha wind slash cards (BC3 VFX + bloom emissive)
+        // Energy VFX orb + alpha slash cards (BC3 VFX + bloom emissive)
         AppendSphere(b, 0.85f, 1.38f, 0.65f, 0.42f, 12, 8,
                      0.35f, 0.85f, 1.0f, 1.0f, &fIdx, &iCnt);
         b.draws.push_back(MakeBatch(fIdx, iCnt, GMAT_ALPHA_BC3,
@@ -315,7 +315,7 @@ GameWorldBundle BuildGameWorldGeometry(GraphicsApi api, float timeSec, uint32_t 
                                     0.15f, 0.0f, 2.4f, 1.0f,
                                     false, true, true));
 
-        // Swirling chakra ground ring card
+        // Swirling energy ground ring card
         AppendQuad(b, { -1.9f, 0.05f, -1.9f }, { -1.9f, 0.05f, 1.9f },
                       {  1.9f, 0.05f,  1.9f }, {  1.9f, 0.05f, -1.9f },
                       { 0.0f, 1.0f, 0.0f }, { 1.0f, 0.0f, 0.0f }, 1.0f, 1.0f,
@@ -326,7 +326,7 @@ GameWorldBundle BuildGameWorldGeometry(GraphicsApi api, float timeSec, uint32_t 
                                     0.2f, 0.0f, 1.8f, 1.0f,
                                     false, true, false));
     } else if (api == API_DX12) {
-        // Modern AAA Engine (UE5/Cyberpunk/Frostbite) — Cyber-Megastructure Plaza (42 instances for GPU culling)
+        // Modern AAA engine: megastructure plaza (instanced for GPU culling)
         AppendQuad(b, { -9.0f, 0.0f, -9.0f }, { -9.0f, 0.0f, 9.0f },
                       {  9.0f, 0.0f,  9.0f }, {  9.0f, 0.0f, -9.0f },
                       { 0.0f, 1.0f, 0.0f }, { 1.0f, 0.0f, 0.0f }, 4.0f, 4.0f,
@@ -336,7 +336,7 @@ GameWorldBundle BuildGameWorldGeometry(GraphicsApi api, float timeSec, uint32_t 
                                     0.78f, 0.82f, 0.88f, 1.0f,
                                     0.24f, 0.65f, 0.0f, 0.0f));
 
-        // Central AAA Chrome & PBR Hero Artifact (BC7 ORM + BC6H IBL reflections)
+        // Central chrome & PBR hero artifact (BC7 ORM + BC6H IBL reflections)
         AppendSphere(b, 0.0f, 1.65f, 0.0f, 1.15f, 18, 12,
                      1.0f, 1.0f, 1.0f, 1.0f, &fIdx, &iCnt);
         b.draws.push_back(MakeBatch(fIdx, iCnt, GMAT_HERO_BC7,
@@ -353,7 +353,7 @@ GameWorldBundle BuildGameWorldGeometry(GraphicsApi api, float timeSec, uint32_t 
                                     1.0f, 0.95f, 0.92f, 1.0f,
                                     0.12f, 0.85f, 1.85f, 1.0f));
 
-        // Grid of 24 instanced brutalist megastructure pylons (BC1 + BC7) -> genuine GPU culling fodder
+        // Grid of instanced brutalist megastructure pylons (BC1 + BC7) -> GPU culling workload
         AppendBox(b, 0, 1.6f, 0, 0.42f, 1.6f, 0.42f, 1.0f, 3.0f,
                   0.9f, 0.92f, 0.96f, 1.0f, &fIdx, &iCnt);
         for (int iz = -2; iz <= 2; iz++) {
@@ -382,7 +382,7 @@ GameWorldBundle BuildGameWorldGeometry(GraphicsApi api, float timeSec, uint32_t 
                                         false, true, false));
         }
     } else if (api == API_VK) {
-        // DOOM Eternal (id Tech 7) — Hell-Forged Foundry Citadel (Clustered Forward PBR + MegaTexture)
+        // Industrial citadel (Clustered Forward PBR + MegaTexture)
         AppendQuad(b, { -8.5f, 0.0f, -8.5f }, { -8.5f, 0.0f, 8.5f },
                       {  8.5f, 0.0f,  8.5f }, {  8.5f, 0.0f, -8.5f },
                       { 0.0f, 1.0f, 0.0f }, { 1.0f, 0.0f, 0.0f }, 4.0f, 4.0f,
@@ -392,7 +392,7 @@ GameWorldBundle BuildGameWorldGeometry(GraphicsApi api, float timeSec, uint32_t 
                                     0.85f, 0.82f, 0.80f, 1.0f,
                                     0.32f, 0.60f, 0.08f, 0.0f));
 
-        // Central Argent Crux Reactor Core (BC6H HDR plasma + BC7 forged MegaTexture ring)
+        // Central plasma reactor core (BC6H HDR plasma + BC7 MegaTexture ring)
         AppendSphere(b, 0.0f, 1.55f, 0.0f, 0.88f, 16, 12,
                      1.0f, 0.45f, 0.20f, 1.0f, &fIdx, &iCnt);
         b.draws.push_back(MakeBatch(fIdx, iCnt, GMAT_HDR_BC6H,
@@ -409,7 +409,7 @@ GameWorldBundle BuildGameWorldGeometry(GraphicsApi api, float timeSec, uint32_t 
                                     0.28f, 0.80f, 0.22f, 0.0f,
                                     false, false, true));
 
-        // Obsidian Forge Pillars (8 radial columns, BC1 citadel wall tiles)
+        // Obsidian pillars (8 radial columns, BC1 citadel wall tiles)
         AppendBox(b, 0, 2.1f, 0, 0.52f, 2.1f, 0.52f, 1.0f, 3.0f,
                   0.8f, 0.78f, 0.78f, 1.0f, &fIdx, &iCnt);
         for (int k = 0; k < 8; k++) {
@@ -421,7 +421,7 @@ GameWorldBundle BuildGameWorldGeometry(GraphicsApi api, float timeSec, uint32_t 
                                         0.52f, 0.45f, 0.15f, 0.0f));
         }
 
-        // Industrial Forge Catwalk Grates (BC3 alpha)
+        // Industrial catwalk grates (BC3 alpha)
         AppendBox(b, 0, 1.15f, 0, 1.25f, 0.75f, 0.06f, 2.0f, 1.5f,
                   0.95f, 0.90f, 0.85f, 1.0f, &fIdx, &iCnt);
         for (int k = 0; k < 4; k++) {
@@ -434,7 +434,7 @@ GameWorldBundle BuildGameWorldGeometry(GraphicsApi api, float timeSec, uint32_t 
                                         false, true, false));
         }
     } else {
-        // DOOM (2016) (id Tech 6 AZDO) — UAC Mars Hell-Gate Industrial Bay (Multi-Draw Indirect + MegaTexture)
+        // Industrial bay (Multi-Draw Indirect + MegaTexture)
         AppendQuad(b, { -8.0f, 0.0f, -8.0f }, { -8.0f, 0.0f, 8.0f },
                       {  8.0f, 0.0f,  8.0f }, {  8.0f, 0.0f, -8.0f },
                       { 0.0f, 1.0f, 0.0f }, { 1.0f, 0.0f, 0.0f }, 4.0f, 4.0f,
@@ -444,7 +444,7 @@ GameWorldBundle BuildGameWorldGeometry(GraphicsApi api, float timeSec, uint32_t 
                                     0.86f, 0.88f, 0.92f, 1.0f,
                                     0.30f, 0.75f, 0.05f, 0.0f));
 
-        // UAC Gore-Nest Pedestal + Armor Vault (BC7 BPTC MegaTexture page)
+        // Pedestal + armor vault (BC7 BPTC MegaTexture page)
         AppendBox(b, 0, 0.75f, 0, 1.45f, 0.75f, 1.45f, 1.5f, 1.0f,
                   0.92f, 0.95f, 0.95f, 1.0f, &fIdx, &iCnt);
         b.draws.push_back(MakeBatch(fIdx, iCnt, GMAT_HERO_BC7,
@@ -453,7 +453,7 @@ GameWorldBundle BuildGameWorldGeometry(GraphicsApi api, float timeSec, uint32_t 
                                     0.22f, 0.88f, 0.12f, 0.0f,
                                     false, false, true));
 
-        // Mars Hell-Portal HDR Core (BC6H BPTC_UF16)
+        // Portal HDR core (BC6H BPTC_UF16)
         AppendSphere(b, 0.0f, 2.05f, 0.0f, 0.82f, 16, 12,
                      1.0f, 0.55f, 0.25f, 1.0f, &fIdx, &iCnt);
         b.draws.push_back(MakeBatch(fIdx, iCnt, GMAT_HDR_BC6H,
@@ -462,7 +462,7 @@ GameWorldBundle BuildGameWorldGeometry(GraphicsApi api, float timeSec, uint32_t 
                                     0.12f, 0.15f, 2.6f, 1.0f,
                                     false, false, true));
 
-        // 12 Armored UAC Bulkheads (BC1 S3TC)
+        // 12 armored panels (BC1 S3TC)
         AppendBox(b, 0, 1.75f, 0, 0.60f, 1.75f, 0.45f, 1.0f, 2.0f,
                   0.85f, 0.88f, 0.92f, 1.0f, &fIdx, &iCnt);
         for (int k = 0; k < 12; k++) {
@@ -474,7 +474,7 @@ GameWorldBundle BuildGameWorldGeometry(GraphicsApi api, float timeSec, uint32_t 
                                         0.42f, 0.70f, 0.04f, 0.0f));
         }
 
-        // UAC Laser Warning Grilles (BC3 S3TC DXT5)
+        // Laser warning grilles (BC3 S3TC DXT5)
         AppendBox(b, 0, 1.05f, 0, 1.15f, 0.80f, 0.06f, 2.0f, 1.5f,
                   1.0f, 0.92f, 0.82f, 1.0f, &fIdx, &iCnt);
         for (int k = 0; k < 4; k++) {
@@ -493,7 +493,7 @@ GameWorldBundle BuildGameWorldGeometry(GraphicsApi api, float timeSec, uint32_t 
 void EvaluateGameCameraAndLights(GraphicsApi api, float timeSec, GameWorldCamera& outCam, GameWorldLights& outLights) {
     float orbitAng = (timeSec / kGameLoopSeconds) * 2.0f * 3.14159265f;
     if (api == API_DX9) {
-        // Low dramatic NFS Most Wanted chase-quarter cam capturing wet asphalt reflections & car lacquer
+        // Low chase-quarter cam capturing wet asphalt reflections & car lacquer
         outCam.eye[0] = std::sin(orbitAng) * 4.1f;
         outCam.eye[1] = 1.65f + 0.25f * std::cos(orbitAng * 2.0f);
         outCam.eye[2] = -std::cos(orbitAng) * 4.4f;
@@ -501,7 +501,7 @@ void EvaluateGameCameraAndLights(GraphicsApi api, float timeSec, GameWorldCamera
         outCam.fovY = 0.92f;
 
         outLights.sunDir[0] = -0.35f; outLights.sunDir[1] = 0.65f; outLights.sunDir[2] = 0.55f; outLights.sunDir[3] = 0.0f;
-        outLights.sunCol[0] = 1.25f;  outLights.sunCol[1] = 0.94f; outLights.sunCol[2] = 0.52f; outLights.sunCol[3] = 1.0f; // Golden Rockport sepia tint
+        outLights.sunCol[0] = 1.25f;  outLights.sunCol[1] = 0.94f; outLights.sunCol[2] = 0.52f; outLights.sunCol[3] = 1.0f; // Golden sepia tint
         outLights.keyLightPos[0] = 3.2f; outLights.keyLightPos[1] = 3.6f; outLights.keyLightPos[2] = 3.2f; outLights.keyLightPos[3] = 1.0f;
         outLights.keyLightCol[0] = 1.60f; outLights.keyLightCol[1] = 1.15f; outLights.keyLightCol[2] = 0.55f; outLights.keyLightCol[3] = 1.0f;
         outLights.rimLightPos[0] = -3.4f; outLights.rimLightPos[1] = 2.8f; outLights.rimLightPos[2] = -3.6f; outLights.rimLightPos[3] = 1.0f;
@@ -509,7 +509,7 @@ void EvaluateGameCameraAndLights(GraphicsApi api, float timeSec, GameWorldCamera
         outLights.fogAndPost[0] = 0.045f; outLights.fogAndPost[1] = 0.42f; outLights.fogAndPost[2] = 0.65f; outLights.fogAndPost[3] = 1.15f;
         outLights.fogColor[0] = 0.18f; outLights.fogColor[1] = 0.14f; outLights.fogColor[2] = 0.08f; outLights.fogColor[3] = 1.0f;
     } else if (api == API_DX11) {
-        // Naruto Storm 3 heroic low anime action camera
+        // Heroic low action camera
         outCam.eye[0] = std::sin(orbitAng) * 4.5f;
         outCam.eye[1] = 1.95f;
         outCam.eye[2] = -std::cos(orbitAng) * 4.5f;
@@ -519,13 +519,13 @@ void EvaluateGameCameraAndLights(GraphicsApi api, float timeSec, GameWorldCamera
         outLights.sunDir[0] = 0.45f; outLights.sunDir[1] = 0.80f; outLights.sunDir[2] = -0.38f; outLights.sunDir[3] = 0.0f;
         outLights.sunCol[0] = 1.25f; outLights.sunCol[1] = 1.18f; outLights.sunCol[2] = 1.05f; outLights.sunCol[3] = 1.0f;
         outLights.keyLightPos[0] = 0.85f; outLights.keyLightPos[1] = 1.45f; outLights.keyLightPos[2] = 0.85f; outLights.keyLightPos[3] = 1.0f;
-        outLights.keyLightCol[0] = 0.40f; outLights.keyLightCol[1] = 1.25f; outLights.keyLightCol[2] = 1.85f; outLights.keyLightCol[3] = 1.0f; // Rasengan cyan bounce
+        outLights.keyLightCol[0] = 0.40f; outLights.keyLightCol[1] = 1.25f; outLights.keyLightCol[2] = 1.85f; outLights.keyLightCol[3] = 1.0f; // Energy VFX cyan bounce
         outLights.rimLightPos[0] = -2.5f; outLights.rimLightPos[1] = 2.6f; outLights.rimLightPos[2] = 2.8f; outLights.rimLightPos[3] = 1.0f;
         outLights.rimLightCol[0] = 1.45f; outLights.rimLightCol[1] = 0.85f; outLights.rimLightCol[2] = 0.40f; outLights.rimLightCol[3] = 1.0f;
         outLights.fogAndPost[0] = 0.025f; outLights.fogAndPost[1] = 0.36f; outLights.fogAndPost[2] = 0.40f; outLights.fogAndPost[3] = 1.10f;
         outLights.fogColor[0] = 0.22f; outLights.fogColor[1] = 0.30f; outLights.fogColor[2] = 0.42f; outLights.fogColor[3] = 1.0f;
     } else if (api == API_DX12) {
-        // AAA Cyber-Plaza wide architectural sweep
+        // Plaza wide architectural sweep
         outCam.eye[0] = std::sin(orbitAng) * 5.6f;
         outCam.eye[1] = 2.55f + 0.35f * std::sin(orbitAng);
         outCam.eye[2] = -std::cos(orbitAng) * 5.6f;
@@ -541,7 +541,7 @@ void EvaluateGameCameraAndLights(GraphicsApi api, float timeSec, GameWorldCamera
         outLights.fogAndPost[0] = 0.032f; outLights.fogAndPost[1] = 0.45f; outLights.fogAndPost[2] = 0.55f; outLights.fogAndPost[3] = 1.20f;
         outLights.fogColor[0] = 0.08f; outLights.fogColor[1] = 0.11f; outLights.fogColor[2] = 0.18f; outLights.fogColor[3] = 1.0f;
     } else if (api == API_VK) {
-        // DOOM Eternal id Tech 7 high-contrast Argent Foundry camera
+        // High-contrast industrial camera
         outCam.eye[0] = std::sin(orbitAng) * 5.2f;
         outCam.eye[1] = 2.35f;
         outCam.eye[2] = -std::cos(orbitAng) * 5.2f;
@@ -557,7 +557,7 @@ void EvaluateGameCameraAndLights(GraphicsApi api, float timeSec, GameWorldCamera
         outLights.fogAndPost[0] = 0.040f; outLights.fogAndPost[1] = 0.50f; outLights.fogAndPost[2] = 0.55f; outLights.fogAndPost[3] = 1.25f;
         outLights.fogColor[0] = 0.14f; outLights.fogColor[1] = 0.06f; outLights.fogColor[2] = 0.05f; outLights.fogColor[3] = 1.0f;
     } else {
-        // DOOM (2016) UAC Mars Hell-Gate camera
+        // Industrial bay camera
         outCam.eye[0] = std::sin(orbitAng) * 5.0f;
         outCam.eye[1] = 2.40f;
         outCam.eye[2] = -std::cos(orbitAng) * 5.0f;
@@ -603,7 +603,7 @@ void BuildGameMaterialTextures(GraphicsApi api,
 
             if (slot == GMAT_BASE_BC1) {
                 if (api == API_DX9) {
-                    // Wet asphalt grain + Rockport yellow/white lane stripe
+                    // Wet asphalt grain + yellow/white lane stripe
                     bool stripe = (std::fabs(u - 0.5f) < 0.045f) && (std::fmod(v * 4.0f, 1.0f) < 0.65f);
                     float asp = 38.0f + fbm * 42.0f;
                     r = stripe ? 232.0f : asp;
@@ -611,14 +611,14 @@ void BuildGameMaterialTextures(GraphicsApi api,
                     b = stripe ? 44.0f  : asp * 1.04f;
                     h = stripe ? 0.68f  : (0.25f + fbm * 0.50f);
                 } else if (api == API_DX11) {
-                    // Valley of the End chiseled stone masonry
+                    // Chiseled stone masonry
                     float tx = std::fmod(u * 4.0f, 1.0f), ty = std::fmod(v * 4.0f, 1.0f);
                     bool crack = std::min(std::min(tx, 1.0f - tx), std::min(ty, 1.0f - ty)) < 0.055f;
                     float base = crack ? 64.0f : (132.0f + fbm * 48.0f);
                     r = base * 1.04f; g = base * 0.99f; b = base * 0.88f;
                     h = crack ? 0.15f : (0.55f + fbm * 0.35f);
                 } else {
-                    // Brutalist / Obsidian Citadel / UAC Armored Panels
+                    // Brutalist / citadel / armored panels
                     float gx = std::fmod(u * 4.0f, 1.0f), gy = std::fmod(v * 4.0f, 1.0f);
                     bool seam = std::min(std::min(gx, 1.0f - gx), std::min(gy, 1.0f - gy)) < 0.04f;
                     float plate = seam ? 32.0f : (82.0f + fbm * 46.0f);
@@ -640,7 +640,7 @@ void BuildGameMaterialTextures(GraphicsApi api,
                     a = (wire || racingStripe) ? 242.0f : 36.0f;
                     h = wire ? 0.85f : 0.25f;
                 } else if (api == API_DX11) {
-                    // Naruto Rasengan chakra spiral & alpha slash
+                    // Energy VFX spiral & alpha slash
                     float cx = u - 0.5f, cy = v - 0.5f;
                     float dist = std::sqrt(cx * cx + cy * cy);
                     float ang = std::atan2(cy, cx);
@@ -672,7 +672,7 @@ void BuildGameMaterialTextures(GraphicsApi api,
                 g = 90.0f + h * 105.0f;
                 b = 98.0f + h * 100.0f;
             } else if (slot == GMAT_HDR_BC6H) {
-                // HDR Sky / Argent Plasma / Hell-Gate Emissive Radiance (0.05 .. 4.5 HDR range for BC6H_UF16)
+                // HDR sky / plasma / portal emissive radiance (0.05 .. 4.5 HDR range for BC6H_UF16)
                 float cx = u - 0.5f, cy = v - 0.5f;
                 float dist = std::sqrt(cx * cx + cy * cy);
                 float core = std::exp(-dist * dist * 14.0f);
@@ -682,7 +682,7 @@ void BuildGameMaterialTextures(GraphicsApi api,
                     hdrG = 0.55f + core * 2.4f + wave * 0.45f;
                     hdrB = 0.95f + core * 4.2f;
                 } else {
-                    // Argent Crimson / Orange Plasma
+                    // Crimson / orange plasma
                     hdrR = 0.35f + core * 4.2f + wave * 0.55f;
                     hdrG = 0.14f + core * 1.9f + wave * 0.20f;
                     hdrB = 0.08f + core * 0.8f;
@@ -695,7 +695,7 @@ void BuildGameMaterialTextures(GraphicsApi api,
             } else {
                 // GMAT_HERO_BC7: High-precision Albedo + ORM / Cel Palette / MegaTexture Tile Atlas
                 if (api == API_DX11) {
-                    // Naruto Storm 3 stepped cel-shaded orange/black shinobi textile + headband sheen
+                    // Stepped cel-shaded orange/black textile + trim sheen
                     bool trim = (v > 0.38f && v < 0.62f);
                     bool emblem = (std::abs(u - 0.5f) < 0.12f && std::abs(v - 0.5f) < 0.12f);
                     r = emblem ? 225.0f : (trim ? 38.0f : (232.0f - fbm * 24.0f));
@@ -757,7 +757,7 @@ void BuildGameMaterialTextures(GraphicsApi api,
     }
 }
 
-void BuildNfsCubemapFace(int faceIdx, int size, std::vector<uint8_t>& outRgba) {
+void BuildNightStreetCubemapFace(int faceIdx, int size, std::vector<uint8_t>& outRgba) {
     const int n = std::max(16, size);
     outRgba.resize((size_t)n * n * 4);
     for (int y = 0; y < n; y++) {
@@ -775,7 +775,7 @@ void BuildNfsCubemapFace(int faceIdx, int size, std::vector<uint8_t>& outRgba) {
             }
             float len = std::sqrt(dx * dx + dy * dy + dz * dz);
             dx /= len; dy /= len; dz /= len;
-            // Rockport golden horizon + streetlamp specular spots + night indigo zenith
+            // Golden horizon + streetlamp specular spots + night indigo zenith
             float horizon = std::exp(-std::abs(dy) * 5.2f);
             float lamp = std::pow(std::max(0.0f, std::abs(dx) * 0.7f + dy * 0.6f), 14.0f);
             float r = (18.0f + horizon * 178.0f + lamp * 240.0f);
@@ -790,14 +790,14 @@ void BuildNfsCubemapFace(int faceIdx, int size, std::vector<uint8_t>& outRgba) {
     }
 }
 
-void BuildNarutoCelRampLut(int size, std::vector<uint8_t>& outRgba) {
+void BuildCelRampLut(int size, std::vector<uint8_t>& outRgba) {
     const int n = std::max(16, size);
     outRgba.resize((size_t)n * n * 4);
     for (int y = 0; y < n; y++) {
         float rowTint = (float)y / (float)n;
         for (int x = 0; x < n; x++) {
             float ndl = (float)x / (float)n;
-            // CyberConnect2 3-step anime cel curve with warm shadow shift
+            // 3-step cel curve with warm shadow shift
             float r = 0, g = 0, b = 0;
             if (ndl < 0.34f) {
                 r = 96.0f + rowTint * 20.0f; g = 74.0f; b = 104.0f;

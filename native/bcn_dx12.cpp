@@ -16,6 +16,7 @@
 #include "bcn_png.hpp"
 #include "bcn_result.hpp"
 #include "bcn_unified_report.hpp"
+#include "bcn_verify.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -247,7 +248,7 @@ void ProbeCapabilitiesDx12(ApiCapabilities* out) {
     char hdr[640];
     std::snprintf(hdr, sizeof(hdr),
         "=== %s Hardware Capability Dump ===\r\n"
-        "Game Pipe  : Modern AAA GPU-Driven Deferred PBR (UE5 / Cyberpunk / Frostbite)\r\n"
+        "Game Pipe  : %s\r\n"
         "API        : %s\r\n"
         "Adapter    : %s\r\n"
         "Driver Ver : %s\r\n"
@@ -256,7 +257,7 @@ void ProbeCapabilitiesDx12(ApiCapabilities* out) {
         "VRAM       : %llu MB\r\n\r\n"
         "Format     | Support1   | TEX2D+SAMPLE\r\n"
         "-----------+------------+-------------\r\n",
-        VariantAppTitle(), det, out->gpuName.c_str(),
+        VariantAppTitle(), GameTitleForApi(API_DX12), det, out->gpuName.c_str(),
         out->driverVersion.empty() ? "Unknown" : out->driverVersion.c_str(),
         out->vendorId, out->deviceId, (int)opts0.ResourceBindingTier, (unsigned)sm.HighestShaderModel,
         out->dx12AsyncCompute ? 1 : 0, out->dx12EnhancedBarriers ? 1 : 0,
@@ -669,10 +670,11 @@ struct AaaDx12Renderer {
     ID3D12RootSignature* rsLight = nullptr;
     ID3D12PipelineState* psoLight = nullptr;
 
-    ID3D12DescriptorHeap* srvHeap = nullptr; // [0..4]=raw mats, [5..9]=bc mats, [10]=batchesSRV, [11]=indirectUAV, [12..14]=gbuf SRVs
+    ID3D12DescriptorHeap* srvHeap = nullptr; // [0..4]=raw mats, [5..9]=bc mats, [10]=batchesSRV, [11]=indirectUAV, [12..14]=gbuf SRVs, [15..19]=active table
     ID3D12DescriptorHeap* rtvHeap = nullptr; // [0..2]=gbuf RTVs, [3]=backbuf/offscreen RTV
     ID3D12DescriptorHeap* dsvHeap = nullptr; // [0]=depth DSV
-    ID3D12DescriptorHeap* cpuMatHeap = nullptr; // Non-shader-visible [0..4]=Raw, [5..9]=BCn source SRVs
+    // Non-shader-visible [0..4]=Raw, [5..9]=BCn source SRVs, [10..14]=decoded BC reference SRVs
+    ID3D12DescriptorHeap* cpuMatHeap = nullptr;
     UINT srvInc = 0, rtvInc = 0;
 
     ID3D12Resource* vb = nullptr;
@@ -691,6 +693,8 @@ struct AaaDx12Renderer {
 
     ID3D12Resource* texRaw[GMAT_SLOT_COUNT]{};
     ID3D12Resource* texBc[GMAT_SLOT_COUNT]{};
+    // CPU decode of the uploaded BC bytes per slot; reference frame for BC cases.
+    ID3D12Resource* texRef[GMAT_SLOT_COUNT]{};
     bool hasMode[MODE_COUNT]{};
     int drawCalls = 0, triCount = 0;
     GameWorldBundle staticWorld;
@@ -708,6 +712,7 @@ struct AaaDx12Renderer {
         for (int i = 0; i < GMAT_SLOT_COUNT; i++) {
             if (texRaw[i]) { texRaw[i]->Release(); texRaw[i] = nullptr; }
             if (texBc[i])  { texBc[i]->Release();  texBc[i] = nullptr; }
+            if (texRef[i]) { texRef[i]->Release(); texRef[i] = nullptr; }
         }
         if (indirectBuf) { indirectBuf->Release(); indirectBuf = nullptr; }
         if (batchBuf) { if (batchPtr) batchBuf->Unmap(0, nullptr); batchBuf->Release(); batchBuf = nullptr; batchPtr = nullptr; }
@@ -789,7 +794,7 @@ struct AaaDx12Renderer {
         finalRtFmt = outRtFmt;
 
         D3D12_DESCRIPTOR_HEAP_DESC shd{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 24, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
-        D3D12_DESCRIPTOR_HEAP_DESC chd{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 10, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+        D3D12_DESCRIPTOR_HEAP_DESC chd{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 15, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
         D3D12_DESCRIPTOR_HEAP_DESC rhd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 8, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
         D3D12_DESCRIPTOR_HEAP_DESC dhd{ D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
         if (FAILED(dev->CreateDescriptorHeap(&shd, __uuidof(ID3D12DescriptorHeap), (void**)&srvHeap))) return false;
@@ -817,7 +822,7 @@ struct AaaDx12Renderer {
 
             ID3DBlob* csB = nullptr;
             HRESULT hrC = ldr.compile(kAaaCullCsHlsl, std::strlen(kAaaCullCsHlsl), nullptr, nullptr, nullptr, "CSMain", "cs_5_0", 0, 0, &csB, &err);
-            if (diag) diag->Record("dx12", "compile_aaa_cull_cs", "cs_5_0", (uint32_t)hrC, "dx12", Dx12BlobMsg(err));
+            if (diag) diag->Record("dx12", "compile_dx12_cull_cs", "cs_5_0", (uint32_t)hrC, "dx12", Dx12BlobMsg(err));
             if (err) { err->Release(); err = nullptr; }
             if (FAILED(hrC) || !csB) return false;
             D3D12_COMPUTE_PIPELINE_STATE_DESC cpd{ rsCull, { csB->GetBufferPointer(), csB->GetBufferSize() }, 0, { nullptr, 0 }, D3D12_PIPELINE_STATE_FLAG_NONE };
@@ -982,6 +987,8 @@ struct AaaDx12Renderer {
         if (caps.fmtSupported[DIAG_BC1]) {
             auto enc = EncodeImageBCn(MODE_BC1, col, texSize, texSize);
             texBc[0] = UploadDx12Tex2D(dev, upCmd, stagingHolders, texSize, texSize, DXGI_FORMAT_BC1_UNORM, bx * 8, enc.data(), CpuMat(5));
+            auto refDec = DecodeBcBytesToRgba8(MODE_BC1, enc.data(), texSize, texSize);
+            if (!refDec.empty()) texRef[0] = UploadDx12Tex2D(dev, upCmd, stagingHolders, texSize, texSize, DXGI_FORMAT_R8G8B8A8_UNORM, texSize * 4, refDec.data(), CpuMat(10));
             hasMode[MODE_BC1] = (texBc[0] != nullptr);
         }
 
@@ -990,6 +997,8 @@ struct AaaDx12Renderer {
         if (caps.fmtSupported[DIAG_BC3]) {
             auto enc = EncodeImageBCn(MODE_BC3, col, texSize, texSize);
             texBc[1] = UploadDx12Tex2D(dev, upCmd, stagingHolders, texSize, texSize, DXGI_FORMAT_BC3_UNORM, bx * 16, enc.data(), CpuMat(6));
+            auto refDec = DecodeBcBytesToRgba8(MODE_BC3, enc.data(), texSize, texSize);
+            if (!refDec.empty()) texRef[1] = UploadDx12Tex2D(dev, upCmd, stagingHolders, texSize, texSize, DXGI_FORMAT_R8G8B8A8_UNORM, texSize * 4, refDec.data(), CpuMat(11));
             hasMode[MODE_BC3] = (texBc[1] != nullptr);
         }
 
@@ -998,6 +1007,8 @@ struct AaaDx12Renderer {
         if (caps.fmtSupported[DIAG_BC5]) {
             auto enc = EncodeImageBCn(MODE_BC5, nrm, texSize, texSize);
             texBc[2] = UploadDx12Tex2D(dev, upCmd, stagingHolders, texSize, texSize, DXGI_FORMAT_BC5_UNORM, bx * 16, enc.data(), CpuMat(7));
+            auto refDec = DecodeBcBytesToRgba8(MODE_BC5, enc.data(), texSize, texSize);
+            if (!refDec.empty()) texRef[2] = UploadDx12Tex2D(dev, upCmd, stagingHolders, texSize, texSize, DXGI_FORMAT_R8G8B8A8_UNORM, texSize * 4, refDec.data(), CpuMat(12));
             hasMode[MODE_BC5] = (texBc[2] != nullptr);
         }
 
@@ -1007,6 +1018,12 @@ struct AaaDx12Renderer {
         if (caps.fmtSupported[DIAG_BC6H]) {
             auto enc6 = EncodeImageBC6HUFloat(hdrF, texSize, texSize);
             texBc[3] = UploadDx12Tex2D(dev, upCmd, stagingHolders, texSize, texSize, DXGI_FORMAT_BC6H_UF16, bx * 16, enc6.data(), CpuMat(8));
+            // BC6H decodes to HDR floats; keep them via the half-float path, not an RGBA8 clamp.
+            auto refF = DecodeBcBytesToFloatRgba(MODE_BC6H, enc6.data(), texSize, texSize);
+            if (!refF.empty()) {
+                auto refHalf = FloatRgbaToHalfRgba(refF, texSize, texSize);
+                texRef[3] = UploadDx12Tex2D(dev, upCmd, stagingHolders, texSize, texSize, DXGI_FORMAT_R16G16B16A16_FLOAT, texSize * 8, refHalf.data(), CpuMat(13));
+            }
             hasMode[MODE_BC6H] = (texBc[3] != nullptr);
         }
 
@@ -1015,6 +1032,8 @@ struct AaaDx12Renderer {
         if (caps.fmtSupported[DIAG_BC7]) {
             auto enc = EncodeImageBCn(MODE_BC7, col, texSize, texSize);
             texBc[4] = UploadDx12Tex2D(dev, upCmd, stagingHolders, texSize, texSize, DXGI_FORMAT_BC7_UNORM, bx * 16, enc.data(), CpuMat(9));
+            auto refDec = DecodeBcBytesToRgba8(MODE_BC7, enc.data(), texSize, texSize);
+            if (!refDec.empty()) texRef[4] = UploadDx12Tex2D(dev, upCmd, stagingHolders, texSize, texSize, DXGI_FORMAT_R8G8B8A8_UNORM, texSize * 4, refDec.data(), CpuMat(14));
             hasMode[MODE_BC7] = (texBc[4] != nullptr);
         }
 
@@ -1036,15 +1055,13 @@ struct AaaDx12Renderer {
         return true;
     }
 
-    // Rewrites descriptor slots [0..4] ONLY if needed; actually better: create a 5-slot active table?
-    // Wait: we can keep [0..4] as raw, [5..9] as bc, and copy individual SRV descriptors into scratch slots or even simpler:
-    // Actually CopyDescriptorsSimple for 5 active descriptors in a scratch heap OR pass 5 separate root descriptor tables!
-    // Even simpler: pre-copy per-mode into a 5-slot active region? Wait: let's add 5 slots [15].. wait our heap size is 16! Let's check:
-    // Why not bind per-frame CopyDescriptorsSimple(1, ...) into slots [15..19] with NumDescriptors = 24? Let's make sure heap has 24 descriptors!
-    // No wait, we already created heap of 16 above; let's bump heap size to 24 in CreateDescriptorHeap above, OR bind from [0..4] vs [5..9]? Wait: a pass may test BC1 ONLY while BC3/BC5/BC6H/BC7 remain RAW! So CopyDescriptorsSimple into [15..19] before recording guarantees per-format isolation cleanly!
+    // Stages the 5 active material SRVs into [15..19] each frame: RAW, BC, or the
+    // CPU-decoded reference for refSlot, keeping per-format isolation between passes.
+    // refSlot >= 0 binds the decoded reference texture of that slot (BC case reference
+    // frame); -1 renders the plain RAW/BC selection.
     void RecordScene(ID3D12Device* dev, ID3D12GraphicsCommandList* cmd, ID3D12Resource* outRtRes,
                      D3D12_CPU_DESCRIPTOR_HANDLE outRtv, int w, int h, float sceneTimeSec,
-                     bool useBc1, bool useBc3, bool useBc5, bool useBc6h, bool useBc7) {
+                     bool useBc1, bool useBc3, bool useBc5, bool useBc6h, bool useBc7, int refSlot = -1) {
         GameWorldBundle dynamicFrame = BuildGameWorldGeometry(API_DX12, sceneTimeSec, kDefaultGameSeed);
         GameWorldCamera cam{};
         GameWorldLights lgt{};
@@ -1089,7 +1106,9 @@ struct AaaDx12Renderer {
 
         const bool wantBc[GMAT_SLOT_COUNT] = { useBc1, useBc3, useBc5, useBc6h, useBc7 };
         for (UINT s = 0; s < GMAT_SLOT_COUNT; s++) {
-            UINT srcIdx = (wantBc[s] && texBc[s] != nullptr) ? (5u + s) : s;
+            UINT srcIdx = s;
+            if (refSlot == (int)s && texRef[s] != nullptr) srcIdx = 10u + s;
+            else if (wantBc[s] && texBc[s] != nullptr) srcIdx = 5u + s;
             dev->CopyDescriptorsSimple(1, SrvCpu(15u + s), CpuMat(srcIdx), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         }
         ID3D12DescriptorHeap* heaps[] = { srvHeap };
@@ -1170,10 +1189,12 @@ struct AaaDx12Wrapper {
         return r.InitResources(ldr, dev, q, seed, caps, outRtFmt, diag);
     }
 
-    void StageTextures(ID3D12Device* dev, bool b1, bool b3, bool b5, bool b6h, bool b7) {
+    void StageTextures(ID3D12Device* dev, bool b1, bool b3, bool b5, bool b6h, bool b7, int refSlot = -1) {
         bool flags[5] = { b1, b3, b5, b6h, b7 };
         for (UINT s = 0; s < 5; s++) {
-            UINT srcIdx = (flags[s] && r.texBc[s]) ? (5u + s) : s;
+            UINT srcIdx = s;
+            if (refSlot == (int)s && r.texRef[s]) srcIdx = 10u + s;
+            else if (flags[s] && r.texBc[s]) srcIdx = 5u + s;
             dev->CopyDescriptorsSimple(1, r.SrvCpu(15u + s), r.CpuMat(srcIdx), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         }
     }
@@ -1483,7 +1504,7 @@ int RunGameSuiteDx12(const Options& opt, const char* out_path,
         !aaa.r.CreateGBuffer(dev, kGameOffscreenSize, kGameOffscreenSize)) {
         aaa.Release();
         CloseHandle(fenceEv); fence->Release(); cmd->Release(); alloc->Release(); queue->Release(); dev->Release();
-        for (const auto& c : cases) pushRow(MakeGameFailedRow(c, "dx12", "aaa_engine_init_failed", 0), c.diagFmt, false);
+        for (const auto& c : cases) pushRow(MakeGameFailedRow(c, "dx12", "dx12_engine_init_failed", 0), c.diagFmt, false);
         emitLine(FormatEngageResultComment("dx12", CollectDxvkEngageInfo(API_DX12)));
         emitLine(FormatSummary(sum.pass, sum.fail, sum.skipped, sum.limited, sum.uploads, sum.required_skipped));
         writer.Close();
@@ -1505,11 +1526,12 @@ int RunGameSuiteDx12(const Options& opt, const char* out_path,
                                                D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
 
     const float camTime = GameVerifyCameraTime(API_DX12);
-    auto renderModeAndReadback = [&](bool b1, bool b3, bool b5, bool b6h, bool b7, std::vector<uint8_t>& dst) -> bool {
+    auto renderModeAndReadback = [&](bool b1, bool b3, bool b5, bool b6h, bool b7,
+                                     std::vector<uint8_t>& dst, int refSlot = -1) -> bool {
         alloc->Reset();
         cmd->Reset(alloc, nullptr);
-        aaa.StageTextures(dev, b1, b3, b5, b6h, b7);
-        aaa.r.RecordScene(dev, cmd, outRt, aaa.r.RtvCpu(3), kGameOffscreenSize, kGameOffscreenSize, camTime, b1, b3, b5, b6h, b7);
+        aaa.StageTextures(dev, b1, b3, b5, b6h, b7, refSlot);
+        aaa.r.RecordScene(dev, cmd, outRt, aaa.r.RtvCpu(3), kGameOffscreenSize, kGameOffscreenSize, camTime, b1, b3, b5, b6h, b7, refSlot);
         cmd->Close();
         ID3D12CommandList* cls[] = { cmd };
         queue->ExecuteCommandLists(1, cls);
@@ -1534,7 +1556,7 @@ int RunGameSuiteDx12(const Options& opt, const char* out_path,
         if (c.kind == GCASE_OPTIONAL_FEATURE) {
             bool supported = false;
             std::string note = c.fallbackNote;
-            if (std::strcmp(c.caseName, "aaa_sm65_bindless_cull") == 0) {
+            if (std::strcmp(c.caseName, "dx12_feature_bindless") == 0) {
                 supported = caps.dx12BindlessSm65 && caps.dx12AsyncCompute;
                 note = supported ? "sm65_bindless_async_ok" : "fallback_static_root";
             } else {
@@ -1559,6 +1581,13 @@ int RunGameSuiteDx12(const Options& opt, const char* out_path,
             continue;
         }
 
+        // Fair reference: CPU decode of the uploaded BC bytes for this case's slot,
+        // RAW for the other slots, so the delta isolates driver decode & sampling.
+        std::vector<uint8_t> caseRef;
+        bool haveCaseRef = renderModeAndReadback(false, false, false, false, false,
+                                                 caseRef, GameMaterialSlotForMode(c.texMode));
+        const uint8_t* refData = (haveCaseRef && !caseRef.empty()) ? caseRef.data() : refFrame.data();
+
         std::vector<uint8_t> testFrame;
         bool okRead = renderModeAndReadback(c.texMode == MODE_BC1, c.texMode == MODE_BC3,
                                             c.texMode == MODE_BC5, c.texMode == MODE_BC6H,
@@ -1566,12 +1595,12 @@ int RunGameSuiteDx12(const Options& opt, const char* out_path,
         int ms = (int)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
         totalMs += ms; timedCount++;
 
-        GamePassEval ev = EvaluateGamePassFrame(refFrame.data(),
+        GamePassEval ev = EvaluateGamePassFrame(refData,
                                                 okRead ? testFrame.data() : nullptr,
                                                 kGameOffscreenSize, kGameOffscreenSize, c.maxDeltaLimit);
         if (!ev.ok && !testFrame.empty() && !refFrame.empty()) {
             WriteGameFailPngPair(".", API_DX12, VariantArchTag(), c.caseName,
-                                 testFrame.data(), refFrame.data(), kGameOffscreenSize, kGameOffscreenSize);
+                                 testFrame.data(), refData, kGameOffscreenSize, kGameOffscreenSize);
         }
         pushRow(MakeGamePassResultRow(c, "dx12", ev, ms), c.diagFmt, false);
     }

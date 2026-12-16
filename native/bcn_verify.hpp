@@ -1,6 +1,8 @@
 // bcn_verify.hpp — Pure CPU Reference Decode & Delta Module (No Windows/D3D11 headers)
 #pragma once
 
+#include "bcn_core.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -33,6 +35,16 @@ struct RefImage {
 
 bool DecodeReference(Fmt fmt, const uint8_t* blocks, size_t bytes,
                      int w, int h, int row_pitch_bytes, RefImage* out);
+
+// CPU decode of uploaded BC blocks to RGBA8 texels, matching the GPU texture decode
+// for UNORM BC formats (BC1/BC2/BC3/BC4/BC5/BC7). `bytes` must point to the full
+// tight block buffer for (w, h). Returns an empty vector on invalid input, for
+// MODE_RAW, for HDR modes (use DecodeBcBytesToFloatRgba) and for signed modes.
+std::vector<uint8_t> DecodeBcBytesToRgba8(TexMode mode, const uint8_t* bytes, int w, int h);
+
+// CPU decode of uploaded BC6H blocks to linear float RGBA (alpha = 1), for HDR
+// reference upload without the RGBA8 clamp. Empty for non-BC6H modes.
+std::vector<float> DecodeBcBytesToFloatRgba(TexMode mode, const uint8_t* bytes, int w, int h);
 
 void LinearizeSrgb(RefImage* img);
 

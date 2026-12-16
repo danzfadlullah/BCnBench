@@ -125,32 +125,32 @@ static const char* const kTranslations[STR_STRING_COUNT][LANG_COUNT] = {
       u8"مراحل عرض اللعبة وفحص BCn" },
 
     // STR_GAME_NAME_DX9
-    { "Need for Speed: Most Wanted (2005) [EAGL]",
-      "Need for Speed: Most Wanted (2005) [EAGL]",
-      "Need for Speed: Most Wanted (2005) [EAGL]",
-      "Need for Speed: Most Wanted (2005) [EAGL]",
-      "Need for Speed: Most Wanted (2005) [EAGL]" },
+    { "night-rain street",
+      "jalan malam ber hujan",
+      u8"ночная улица под дождём",
+      u8"夜雨街道",
+      u8"شارع ليلي ممطر" },
 
     // STR_GAME_DESC_DX9
-    { "SM2.0/3.0 Fresnel car paint + sky cubemap, wet asphalt normals, Visual Treatment bloom & sepia.",
-      "Cat mobil Fresnel SM2.0/3.0 + cubemap langit, normal aspal basah, bloom & sepia Visual Treatment.",
-      u8"Френелевская окраска авто SM2.0/3.0 + кубмапа, мокрый асфальт, bloom и сепия Visual Treatment.",
-      u8"SM2.0/3.0 菲涅尔车漆与天空立方体贴图、湿润路面法线及 Visual Treatment 泛光后处理。",
-      u8"طلاء سيارة فرينل SM2.0/3.0 مع خريطة سماء، إسفلت رطب، وتوهج Visual Treatment." },
+    { "SM2.0/3.0 Fresnel car paint + sky cubemap, wet asphalt normals, bloom & sepia night grade.",
+      "Cat mobil Fresnel SM2.0/3.0 + cubemap langit, normal aspal basah, bloom & grade sepia malam.",
+      u8"Френелевская окраска авто SM2.0/3.0 + кубмапа, мокрый асфальт, bloom и сепия ночного грейда.",
+      u8"SM2.0/3.0 菲涅尔车漆与天空立方体贴图、湿润路面法线及泛光与棕褐色调夜间后处理。",
+      u8"طلاء سيارة فرينل SM2.0/3.0 مع خريطة سماء، إسفلت رطب، وتوهج وتدرج سيبيا ليلي." },
 
     // STR_GAME_NAME_DX11
-    { "Naruto Storm 3 Full Burst [CyberConnect2 NUCC]",
-      "Naruto Storm 3 Full Burst [CyberConnect2 NUCC]",
-      "Naruto Storm 3 Full Burst [CyberConnect2 NUCC]",
-      "Naruto Storm 3 Full Burst [CyberConnect2 NUCC]",
-      "Naruto Storm 3 Full Burst [CyberConnect2 NUCC]" },
+    { "arena duel",
+      "duel arena",
+      u8"дуэль на арене",
+      u8"竞技场对决",
+      u8"نزال الساحة" },
 
     // STR_GAME_DESC_DX11
-    { "2D cel-ramp LUT toon shading, inverted-hull outline extrusion, PCF shadows & Rasengan chakra VFX.",
-      "Cel-shading LUT 2D, outline inverted-hull, bayangan PCF & efek cakra Rasengan.",
-      u8"2D cel-LUT шейдинг, инвертированный контур обводки, тени PCF и эффекты чакры.",
-      u8"2D 卡通色阶查表着色、反向壳描边、PCF 阴影与螺旋丸查克拉特效。",
-      u8"تظليل كرتوني 2D LUT، حدود هيكل معكوس، ظلال PCF ومؤثرات تشاكرا." },
+    { "2D cel-ramp LUT toon shading, inverted-hull outline extrusion, PCF shadows & energy VFX.",
+      "Cel-shading LUT 2D, outline inverted-hull, bayangan PCF & efek VFX energi.",
+      u8"2D cel-LUT шейдинг, инвертированный контур обводки, тени PCF и энергетические VFX.",
+      u8"2D 卡通色阶查表着色、反向壳描边、PCF 阴影与能量特效。",
+      u8"تظليل كرتوني 2D LUT، حدود هيكل معكوس، ظلال PCF ومؤثرات VFX طاقة." },
 
     // STR_GAME_NAME_DX12
     { "AAA GPU-Driven Deferred PBR Engine",
@@ -167,11 +167,11 @@ static const char* const kTranslations[STR_STRING_COUNT][LANG_COUNT] = {
       u8"حساب الإخفاء -> ExecuteIndirect مع MRT G-Buffer GGX PBR و ACES." },
 
     // STR_GAME_NAME_GL
-    { "DOOM (2016) [id Tech 6 AZDO]",
-      "DOOM (2016) [id Tech 6 AZDO]",
-      "DOOM (2016) [id Tech 6 AZDO]",
-      "DOOM (2016) [id Tech 6 AZDO]",
-      "DOOM (2016) [id Tech 6 AZDO]" },
+    { "AZDO scene",
+      "adegan AZDO",
+      u8"сцена AZDO",
+      u8"AZDO 场景",
+      u8"مشهد AZDO" },
 
     // STR_GAME_DESC_GL
     { "AZDO Direct State Access, persistent coherent map + glFenceSync, MultiDrawIndirect & MegaTexture PBR.",
@@ -181,11 +181,11 @@ static const char* const kTranslations[STR_STRING_COUNT][LANG_COUNT] = {
       u8"وصول مباشر للحالة AZDO ورسم متعدد غير مباشر مع MegaTexture PBR." },
 
     // STR_GAME_NAME_VK
-    { "DOOM Eternal [id Tech 7]",
-      "DOOM Eternal [id Tech 7]",
-      "DOOM Eternal [id Tech 7]",
-      "DOOM Eternal [id Tech 7]",
-      "DOOM Eternal [id Tech 7]" },
+    { "compute+cull",
+      "compute+cull",
+      u8"compute+cull",
+      u8"计算剔除",
+      u8"إخفاء حسابي" },
 
     // STR_GAME_DESC_VK
     { "Compute culling, Timeline Semaphores, descriptor indexing / Dynamic Rendering, Clustered Forward PBR.",
@@ -432,10 +432,10 @@ static const char* const kTranslations[STR_STRING_COUNT][LANG_COUNT] = {
       u8"تشخيص مباشر لـ Vulkan و OpenGL. شغّل كافة الحزم أو اختر تبويب API." },
 
     // STR_OVERVIEW_VK_CARD
-    { "Vulkan Info (DOOM Eternal)", "Info Vulkan (DOOM Eternal)", u8"Инфо Vulkan (DOOM Eternal)", u8"Vulkan 信息 (DOOM Eternal)", u8"معلومات Vulkan (DOOM Eternal)" },
+    { "Vulkan Info", "Info Vulkan", u8"Инфо Vulkan", u8"Vulkan 信息", u8"معلومات Vulkan" },
 
     // STR_OVERVIEW_GL_CARD
-    { "OpenGL Info (DOOM 2016 AZDO)", "Info OpenGL (DOOM 2016 AZDO)", u8"Инфо OpenGL (DOOM 2016 AZDO)", u8"OpenGL 信息 (DOOM 2016 AZDO)", u8"معلومات OpenGL (DOOM 2016 AZDO)" },
+    { "OpenGL Info", "Info OpenGL", u8"Инфо OpenGL", u8"OpenGL 信息", u8"معلومات OpenGL" },
 
     // STR_OVERVIEW_COPY_INFO
     { "Copy Vulkan & OpenGL Info", "Salin Info Vulkan & OpenGL", u8"Копировать Vulkan и OpenGL", u8"复制 Vulkan 与 OpenGL 信息", u8"نسخ معلومات Vulkan و OpenGL" },

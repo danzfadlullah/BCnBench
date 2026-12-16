@@ -40,22 +40,22 @@ inline const char* ApiDisplayName(GraphicsApi api) {
 
 inline const char* GameTitleForApi(GraphicsApi api) {
     switch (api) {
-        case API_DX9:  return "NFS: Most Wanted (2005) [EAGL]";
-        case API_DX11: return "Naruto Storm 3 Full Burst [CC2 NUCC]";
-        case API_DX12: return "AAA GPU-Driven Deferred PBR";
-        case API_GL:   return "DOOM (2016) [id Tech 6 AZDO]";
-        case API_VK:   return "DOOM Eternal [id Tech 7]";
+        case API_DX9:  return "night-rain street";
+        case API_DX11: return "arena duel";
+        case API_DX12: return "deferred PBR";
+        case API_GL:   return "AZDO scene";
+        case API_VK:   return "compute+cull";
         default:       return "Unknown Game Pipeline";
     }
 }
 
 inline const char* GameTagForApi(GraphicsApi api) {
     switch (api) {
-        case API_DX9:  return "nfsmw";
-        case API_DX11: return "naruto";
-        case API_DX12: return "aaa_dx12";
-        case API_GL:   return "doom2016";
-        case API_VK:   return "doom_eternal";
+        case API_DX9:  return "dx9";
+        case API_DX11: return "dx11";
+        case API_DX12: return "dx12";
+        case API_GL:   return "gl";
+        case API_VK:   return "vk";
         default:       return "game";
     }
 }

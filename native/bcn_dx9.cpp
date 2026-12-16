@@ -1,4 +1,4 @@
-// bcn_dx9.cpp — Direct3D 9 NFS: Most Wanted (2005) [EAGL / Speed] Capability Probe, Game Suite & Live Viewport
+// bcn_dx9.cpp - Direct3D 9 Night-Street Capability Probe, Game Suite & Live Viewport
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -13,6 +13,7 @@
 #include "bcn_png.hpp"
 #include "bcn_result.hpp"
 #include "bcn_unified_report.hpp"
+#include "bcn_verify.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -178,7 +179,7 @@ static std::string BuildDx9CapsReport(IDirect3D9* d3d, IDirect3DDevice9* dev,
     char hdrBuf[640];
     std::snprintf(hdrBuf, sizeof(hdrBuf),
         "=== %s Hardware Capability Dump ===\r\n"
-        "Game Pipe  : Need for Speed: Most Wanted (2005) [EAGL / Speed]\r\n"
+        "Game Pipe  : %s\r\n"
         "API        : %s\r\n"
         "Adapter    : %s\r\n"
         "Driver Ver : %s\r\n"
@@ -187,7 +188,7 @@ static std::string BuildDx9CapsReport(IDirect3D9* d3d, IDirect3DDevice9* dev,
         "TexMem     : ~%llu MB\r\n\r\n"
         "Format       | Mask      | Flags (CheckDeviceFormat)\r\n"
         "-------------+-----------+--------------------------\r\n",
-        VariantAppTitle(), det, gpuName.c_str(), driverVersion.c_str(),
+        VariantAppTitle(), GameTitleForApi(API_DX9), det, gpuName.c_str(), driverVersion.c_str(),
         vendorId, deviceId,
         vsMaj, vsMin, (unsigned)caps.VertexShaderVersion,
         psMaj, psMin, (unsigned)caps.PixelShaderVersion, vramMB);
@@ -288,10 +289,10 @@ void ProbeCapabilitiesDx9(ApiCapabilities* out) {
 }
 
 // =========================================================================
-// Need for Speed: Most Wanted (2005) — EAGL/Speed HLSL Shaders & Textures
+// Direct3D 9 HLSL Shaders & Textures
 // =========================================================================
 
-static const char* kNfsVsHlsl = R"(
+static const char* kDx9VsHlsl = R"(
 float4x4 uWorld    : register(c0);
 float4x4 uViewProj : register(c4);
 
@@ -325,7 +326,7 @@ VSOut VSMain(VSIn i) {
 }
 )";
 
-static const char* kNfsPs30Hlsl = R"(
+static const char* kDx9Ps30Hlsl = R"(
 float4 uCamPosFog : register(c0);
 float4 uSunDir    : register(c1);
 float4 uSunCol    : register(c2);
@@ -403,7 +404,7 @@ float4 PSMain(PSIn i) : COLOR0 {
     float fogT = saturate(1.0f - exp(-dist * uCamPosFog.w));
     lit = lerp(lit, uFogCol.rgb, fogT);
 
-    // NFSMW Visual Treatment (amber bloom + iconic sepia/olive night grading)
+    // Post grade pass (amber bloom + sepia/olive night grading)
     if (uFlags.y > 0.5f) {
         float lum = dot(lit, float3(0.299f, 0.587f, 0.114f));
         float3 bloom = max(0.0f, lit - 0.55f) * float3(0.75f, 0.56f, 0.30f);
@@ -414,7 +415,7 @@ float4 PSMain(PSIn i) : COLOR0 {
 }
 )";
 
-static const char* kNfsPs20Hlsl = R"(
+static const char* kDx9Ps20Hlsl = R"(
 float4 uCamPosFog : register(c0);
 float4 uSunDir    : register(c1);
 float4 uSunCol    : register(c2);
@@ -507,7 +508,7 @@ static bool UploadDx9Cubemap(IDirect3DDevice9* dev, int size, IDirect3DCubeTextu
     }
     std::vector<uint8_t> face;
     for (int f = 0; f < 6; f++) {
-        BuildNfsCubemapFace(f, size, face);
+        BuildNightStreetCubemapFace(f, size, face);
         D3DLOCKED_RECT lr{};
         if (SUCCEEDED(cube->LockRect((D3DCUBEMAP_FACES)f, 0, &lr, nullptr, 0))) {
             uint8_t* dst = static_cast<uint8_t*>(lr.pBits);
@@ -528,7 +529,7 @@ static bool UploadDx9Cubemap(IDirect3DDevice9* dev, int size, IDirect3DCubeTextu
     return true;
 }
 
-struct NfsRenderer {
+struct Dx9Renderer {
     IDirect3DVertexShader9* vs = nullptr;
     IDirect3DPixelShader9* ps = nullptr;
     IDirect3DVertexDeclaration9* decl = nullptr;
@@ -537,6 +538,8 @@ struct NfsRenderer {
     IDirect3DCubeTexture9* skyCube = nullptr;
     IDirect3DTexture9* texRaw[GMAT_SLOT_COUNT]{};
     IDirect3DTexture9* texBc[GMAT_SLOT_COUNT]{};
+    // CPU decode of the uploaded BC bytes per slot; reference frame for BC cases.
+    IDirect3DTexture9* texRef[GMAT_SLOT_COUNT]{};
     bool hasMode[MODE_COUNT]{};
     bool sm3Active = false;
     bool ati2Supported = false;
@@ -548,6 +551,7 @@ struct NfsRenderer {
         for (int i = 0; i < GMAT_SLOT_COUNT; i++) {
             if (texRaw[i]) { texRaw[i]->Release(); texRaw[i] = nullptr; }
             if (texBc[i]) { texBc[i]->Release(); texBc[i] = nullptr; }
+            if (texRef[i]) { texRef[i]->Release(); texRef[i] = nullptr; }
         }
         if (skyCube) { skyCube->Release(); skyCube = nullptr; }
         if (ib) { ib->Release(); ib = nullptr; }
@@ -569,23 +573,23 @@ struct NfsRenderer {
 
         const char* vsTgt = sm3Active ? "vs_3_0" : "vs_2_0";
         const char* psTgt = sm3Active ? "ps_3_0" : "ps_2_0";
-        const char* psSrc = sm3Active ? kNfsPs30Hlsl : kNfsPs20Hlsl;
+        const char* psSrc = sm3Active ? kDx9Ps30Hlsl : kDx9Ps20Hlsl;
 
         ID3DBlob* vsB = nullptr; ID3DBlob* psB = nullptr; ID3DBlob* errB = nullptr;
-        HRESULT hrV = pComp(kNfsVsHlsl, std::strlen(kNfsVsHlsl), nullptr, nullptr, nullptr, "VSMain", vsTgt, 0, 0, &vsB, &errB);
-        if (diag) diag->Record("dx9", "compile_nfsmw_vs", vsTgt, (uint32_t)hrV, sm3Active ? "sm3" : "sm2", Dx9BlobMsg(errB));
+        HRESULT hrV = pComp(kDx9VsHlsl, std::strlen(kDx9VsHlsl), nullptr, nullptr, nullptr, "VSMain", vsTgt, 0, 0, &vsB, &errB);
+        if (diag) diag->Record("dx9", "compile_dx9_vs", vsTgt, (uint32_t)hrV, sm3Active ? "sm3" : "sm2", Dx9BlobMsg(errB));
         if (errB) { errB->Release(); errB = nullptr; }
         if (FAILED(hrV) || !vsB) {
-            if (errOut) *errOut = "DX9 NFS VS compile failed";
+            if (errOut) *errOut = "DX9 VS compile failed";
             return false;
         }
 
         HRESULT hrP = pComp(psSrc, std::strlen(psSrc), nullptr, nullptr, nullptr, "PSMain", psTgt, 0, 0, &psB, &errB);
-        if (diag) diag->Record("dx9", "compile_nfsmw_ps", psTgt, (uint32_t)hrP, sm3Active ? "sm3" : "sm2", Dx9BlobMsg(errB));
+        if (diag) diag->Record("dx9", "compile_dx9_ps", psTgt, (uint32_t)hrP, sm3Active ? "sm3" : "sm2", Dx9BlobMsg(errB));
         if (errB) { errB->Release(); errB = nullptr; }
         if (FAILED(hrP) || !psB) {
             vsB->Release();
-            if (errOut) *errOut = "DX9 NFS PS compile failed";
+            if (errOut) *errOut = "DX9 PS compile failed";
             return false;
         }
 
@@ -633,21 +637,30 @@ struct NfsRenderer {
         BuildGameMaterialTextures(API_DX9, GMAT_BASE_BC1, texSize, seed, col, nrm);
         UploadDx9Tex2D(dev, texSize, D3DFMT_A8R8G8B8, col, &texRaw[GMAT_BASE_BC1]);
         if (caps.fmtSupported[DIAG_BC1]) {
-            UploadDx9Tex2D(dev, texSize, D3DFMT_DXT1, EncodeImageBCn(MODE_BC1, col, texSize, texSize), &texBc[GMAT_BASE_BC1]);
+            auto enc = EncodeImageBCn(MODE_BC1, col, texSize, texSize);
+            UploadDx9Tex2D(dev, texSize, D3DFMT_DXT1, enc, &texBc[GMAT_BASE_BC1]);
+            auto refDec = DecodeBcBytesToRgba8(MODE_BC1, enc.data(), texSize, texSize);
+            if (!refDec.empty()) UploadDx9Tex2D(dev, texSize, D3DFMT_A8R8G8B8, refDec, &texRef[GMAT_BASE_BC1]);
             hasMode[MODE_BC1] = (texBc[GMAT_BASE_BC1] != nullptr);
         }
 
         BuildGameMaterialTextures(API_DX9, GMAT_ALPHA_BC3, texSize, seed, col, nrm);
         UploadDx9Tex2D(dev, texSize, D3DFMT_A8R8G8B8, col, &texRaw[GMAT_ALPHA_BC3]);
         if (caps.fmtSupported[DIAG_BC3]) {
-            UploadDx9Tex2D(dev, texSize, D3DFMT_DXT5, EncodeImageBCn(MODE_BC3, col, texSize, texSize), &texBc[GMAT_ALPHA_BC3]);
+            auto enc = EncodeImageBCn(MODE_BC3, col, texSize, texSize);
+            UploadDx9Tex2D(dev, texSize, D3DFMT_DXT5, enc, &texBc[GMAT_ALPHA_BC3]);
+            auto refDec = DecodeBcBytesToRgba8(MODE_BC3, enc.data(), texSize, texSize);
+            if (!refDec.empty()) UploadDx9Tex2D(dev, texSize, D3DFMT_A8R8G8B8, refDec, &texRef[GMAT_ALPHA_BC3]);
             hasMode[MODE_BC3] = (texBc[GMAT_ALPHA_BC3] != nullptr);
         }
 
         BuildGameMaterialTextures(API_DX9, GMAT_NORM_BC5, texSize, seed, col, nrm);
         UploadDx9Tex2D(dev, texSize, D3DFMT_A8R8G8B8, nrm, &texRaw[GMAT_NORM_BC5]);
         if (caps.dx9Ati2n) {
-            UploadDx9Tex2D(dev, texSize, D3DFMT_ATI2, EncodeImageBCn(MODE_BC5, nrm, texSize, texSize), &texBc[GMAT_NORM_BC5]);
+            auto enc = EncodeImageBCn(MODE_BC5, nrm, texSize, texSize);
+            UploadDx9Tex2D(dev, texSize, D3DFMT_ATI2, enc, &texBc[GMAT_NORM_BC5]);
+            auto refDec = DecodeBcBytesToRgba8(MODE_BC5, enc.data(), texSize, texSize);
+            if (!refDec.empty()) UploadDx9Tex2D(dev, texSize, D3DFMT_A8R8G8B8, refDec, &texRef[GMAT_NORM_BC5]);
             hasMode[MODE_BC5] = (texBc[GMAT_NORM_BC5] != nullptr);
         }
 
@@ -658,8 +671,10 @@ struct NfsRenderer {
         return true;
     }
 
+    // refSlot >= 0 binds the CPU-decoded reference texture of that material slot
+    // (reference frame for a BC case); -1 renders the plain RAW/BC selection.
     void RenderScene(IDirect3DDevice9* dev, int w, int h, float sceneTimeSec,
-                     bool useBc1, bool useBc3, bool useBc5, bool visualTreatment) {
+                     bool useBc1, bool useBc3, bool useBc5, bool visualTreatment, int refSlot = -1) {
         if (!dev || !vs || !ps || !vb || !ib) return;
 
         GameWorldBundle dynamicFrame = BuildGameWorldGeometry(API_DX9, sceneTimeSec, kDefaultGameSeed);
@@ -688,9 +703,13 @@ struct NfsRenderer {
         dev->SetStreamSource(0, vb, 0, sizeof(GameVertex));
         dev->SetIndices(ib);
 
-        IDirect3DTexture9* tBase  = (useBc1 && texBc[GMAT_BASE_BC1])   ? texBc[GMAT_BASE_BC1]   : texRaw[GMAT_BASE_BC1];
-        IDirect3DTexture9* tAlpha = (useBc3 && texBc[GMAT_ALPHA_BC3])  ? texBc[GMAT_ALPHA_BC3]  : texRaw[GMAT_ALPHA_BC3];
-        IDirect3DTexture9* tNorm  = (useBc5 && texBc[GMAT_NORM_BC5])   ? texBc[GMAT_NORM_BC5]   : texRaw[GMAT_NORM_BC5];
+        auto pickTex = [&](int slot, bool useBc) -> IDirect3DTexture9* {
+            if (refSlot == slot && texRef[slot]) return texRef[slot];
+            return (useBc && texBc[slot]) ? texBc[slot] : texRaw[slot];
+        };
+        IDirect3DTexture9* tBase  = pickTex(GMAT_BASE_BC1, useBc1);
+        IDirect3DTexture9* tAlpha = pickTex(GMAT_ALPHA_BC3, useBc3);
+        IDirect3DTexture9* tNorm  = pickTex(GMAT_NORM_BC5, useBc5);
         IDirect3DTexture9* tHero  = texRaw[GMAT_HERO_BC7] ? texRaw[GMAT_HERO_BC7] : texRaw[GMAT_BASE_BC1];
         bool ati2Swizzle = (useBc5 && texBc[GMAT_NORM_BC5] != nullptr);
 
@@ -740,7 +759,7 @@ struct NfsRenderer {
 struct Dx9GameImpl {
     IDirect3D9* d3d = nullptr;
     IDirect3DDevice9* dev = nullptr;
-    NfsRenderer nfs;
+    Dx9Renderer renderer;
     int w = 640, h = 480;
     std::string label;
 };
@@ -769,21 +788,21 @@ bool Dx9GameContext::Init(HWND renderHwnd, int w, int h, uint32_t texSeed,
     p->dev = dev;
     p->w = std::max(16, w);
     p->h = std::max(16, h);
-    if (!p->nfs.InitResources(dev, texSeed, caps, false, errOut, diagOut)) {
-        p->nfs.Release();
+    if (!p->renderer.InitResources(dev, texSeed, caps, false, errOut, diagOut)) {
+        p->renderer.Release();
         dev->Release();
         d3d->Release();
         delete p;
         return false;
     }
-    p->label = p->nfs.sm3Active ? "NFS MW (SM3.0 Visual Treatment)" : "NFS MW (SM2.0 Fallback)";
+    p->label = p->renderer.sm3Active ? "Night Street (SM3.0 Bloom + Sepia Grade)" : "Night Street (SM2.0 Fallback)";
     impl = p;
     return true;
 }
 
 bool Dx9GameContext::HasMode(TexMode mode) const {
     auto* p = static_cast<Dx9GameImpl*>(impl);
-    return p && (unsigned)mode < MODE_COUNT && p->nfs.hasMode[mode];
+    return p && (unsigned)mode < MODE_COUNT && p->renderer.hasMode[mode];
 }
 
 const char* Dx9GameContext::ActivePipelineLabel() const {
@@ -793,12 +812,12 @@ const char* Dx9GameContext::ActivePipelineLabel() const {
 
 int Dx9GameContext::DrawCallsPerFrame() const {
     auto* p = static_cast<Dx9GameImpl*>(impl);
-    return p ? p->nfs.drawCalls : 0;
+    return p ? p->renderer.drawCalls : 0;
 }
 
 int Dx9GameContext::TriangleCount() const {
     auto* p = static_cast<Dx9GameImpl*>(impl);
-    return p ? p->nfs.triCount : 0;
+    return p ? p->renderer.triCount : 0;
 }
 
 void Dx9GameContext::Resize(int w, int h) {
@@ -812,18 +831,18 @@ void Dx9GameContext::RenderFrame(float /*dt*/, float sceneTimeSec, TexMode activ
     auto* p = static_cast<Dx9GameImpl*>(impl);
     if (!p || !p->dev) return;
     bool useBc = (activeMode != MODE_RAW);
-    p->nfs.RenderScene(p->dev, p->w, p->h, sceneTimeSec,
-                       useBc && p->nfs.hasMode[MODE_BC1],
-                       useBc && p->nfs.hasMode[MODE_BC3],
-                       useBc && p->nfs.hasMode[MODE_BC5],
-                       p->nfs.sm3Active);
+    p->renderer.RenderScene(p->dev, p->w, p->h, sceneTimeSec,
+                            useBc && p->renderer.hasMode[MODE_BC1],
+                            useBc && p->renderer.hasMode[MODE_BC3],
+                            useBc && p->renderer.hasMode[MODE_BC5],
+                            p->renderer.sm3Active);
     p->dev->Present(nullptr, nullptr, nullptr, nullptr);
 }
 
 void Dx9GameContext::Shutdown() {
     auto* p = static_cast<Dx9GameImpl*>(impl);
     if (!p) return;
-    p->nfs.Release();
+    p->renderer.Release();
     if (p->dev) p->dev->Release();
     if (p->d3d) p->d3d->Release();
     delete p;
@@ -831,7 +850,7 @@ void Dx9GameContext::Shutdown() {
 }
 
 // =========================================================================
-// Automated Real-Game Suite Runner (NFS: Most Wanted 2005)
+// Automated Real-Game Suite Runner
 // =========================================================================
 
 static bool ReadbackDx9Offscreen(IDirect3DDevice9* dev, IDirect3DSurface9* rtSurf,
@@ -940,11 +959,11 @@ int RunGameSuiteDx9(const Options& opt, const char* out_path,
     }
 
     ShaderDiagLog diag{};
-    NfsRenderer nfs;
-    if (!nfs.InitResources(dev, kDefaultGameSeed, caps, false, nullptr, &diag)) {
-        nfs.Release(); dev->Release(); DestroyWindow(hwnd); d3d->Release();
+    Dx9Renderer renderer;
+    if (!renderer.InitResources(dev, kDefaultGameSeed, caps, false, nullptr, &diag)) {
+        renderer.Release(); dev->Release(); DestroyWindow(hwnd); d3d->Release();
         for (const auto& c : cases) {
-            pushRow(MakeGameFailedRow(c, "game", "nfsmw_init_failed", 0), c.diagFmt, false);
+            pushRow(MakeGameFailedRow(c, "game", "dx9_init_failed", 0), c.diagFmt, false);
         }
         emitLine(FormatEngageResultComment("dx9", CollectDxvkEngageInfo(API_DX9)));
         emitLine(FormatSummary(sum.pass, sum.fail, sum.skipped, sum.limited, sum.uploads, sum.required_skipped));
@@ -972,8 +991,8 @@ int RunGameSuiteDx9(const Options& opt, const char* out_path,
 
     const float camTime = GameVerifyCameraTime(API_DX9);
     std::vector<uint8_t> refFrame;
-    nfs.RenderScene(dev, kGameOffscreenSize, kGameOffscreenSize, camTime,
-                    false, false, false, nfs.sm3Active);
+    renderer.RenderScene(dev, kGameOffscreenSize, kGameOffscreenSize, camTime,
+                         false, false, false, renderer.sm3Active);
     bool haveRef = ReadbackDx9Offscreen(dev, rtSurf, sysSurf, kGameOffscreenSize, kGameOffscreenSize, refFrame);
     sum.uploads = 5;
 
@@ -989,7 +1008,7 @@ int RunGameSuiteDx9(const Options& opt, const char* out_path,
                 continue;
             }
             std::vector<uint8_t> vtFrame;
-            nfs.RenderScene(dev, kGameOffscreenSize, kGameOffscreenSize, camTime, false, false, false, true);
+            renderer.RenderScene(dev, kGameOffscreenSize, kGameOffscreenSize, camTime, false, false, false, true);
             bool okRead = ReadbackDx9Offscreen(dev, rtSurf, sysSurf, kGameOffscreenSize, kGameOffscreenSize, vtFrame);
             int ms = (int)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
             totalMs += ms; timedCount++;
@@ -1012,27 +1031,36 @@ int RunGameSuiteDx9(const Options& opt, const char* out_path,
             pushRow(MakeGameSkippedRow(c, "dx9", "ati2n_unsupported", "fallback_rgba8_norm", 0), c.diagFmt, false);
             continue;
         }
-        if (!nfs.hasMode[c.texMode] || !haveRef) {
+        if (!renderer.hasMode[c.texMode] || !haveRef) {
             pushRow(MakeGameFailedRow(c, "dx9", haveRef ? "texture_upload_failed" : "ref_readback_failed", 0), c.diagFmt, false);
             continue;
         }
 
+        // Fair reference: CPU decode of the uploaded BC bytes for this case's slot,
+        // RAW for the other slots, so the delta isolates driver decode & sampling.
+        std::vector<uint8_t> caseRef;
+        renderer.RenderScene(dev, kGameOffscreenSize, kGameOffscreenSize, camTime,
+                             false, false, false, renderer.sm3Active,
+                             GameMaterialSlotForMode(c.texMode));
+        bool haveCaseRef = ReadbackDx9Offscreen(dev, rtSurf, sysSurf, kGameOffscreenSize, kGameOffscreenSize, caseRef);
+        const uint8_t* refData = (haveCaseRef && !caseRef.empty()) ? caseRef.data() : refFrame.data();
+
         std::vector<uint8_t> testFrame;
-        nfs.RenderScene(dev, kGameOffscreenSize, kGameOffscreenSize, camTime,
-                        c.texMode == MODE_BC1,
-                        c.texMode == MODE_BC3,
-                        c.texMode == MODE_BC5,
-                        nfs.sm3Active);
+        renderer.RenderScene(dev, kGameOffscreenSize, kGameOffscreenSize, camTime,
+                             c.texMode == MODE_BC1,
+                             c.texMode == MODE_BC3,
+                             c.texMode == MODE_BC5,
+                             renderer.sm3Active);
         bool okRead = ReadbackDx9Offscreen(dev, rtSurf, sysSurf, kGameOffscreenSize, kGameOffscreenSize, testFrame);
         int ms = (int)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
         totalMs += ms; timedCount++;
 
-        GamePassEval ev = EvaluateGamePassFrame(refFrame.data(),
+        GamePassEval ev = EvaluateGamePassFrame(refData,
                                                 okRead ? testFrame.data() : nullptr,
                                                 kGameOffscreenSize, kGameOffscreenSize, c.maxDeltaLimit);
         if (!ev.ok && !testFrame.empty() && !refFrame.empty()) {
             WriteGameFailPngPair(".", API_DX9, VariantArchTag(), c.caseName,
-                                 testFrame.data(), refFrame.data(), kGameOffscreenSize, kGameOffscreenSize);
+                                 testFrame.data(), refData, kGameOffscreenSize, kGameOffscreenSize);
         }
         pushRow(MakeGamePassResultRow(c, "dx9", ev, ms), c.diagFmt, false);
     }
@@ -1043,7 +1071,7 @@ int RunGameSuiteDx9(const Options& opt, const char* out_path,
     if (dsSurf) dsSurf->Release();
     if (sysSurf) sysSurf->Release();
     if (rtSurf) rtSurf->Release();
-    nfs.Release();
+    renderer.Release();
     dev->Release();
     DestroyWindow(hwnd);
     d3d->Release();

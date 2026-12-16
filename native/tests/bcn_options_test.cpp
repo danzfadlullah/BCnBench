@@ -75,17 +75,17 @@ int main() {
         assert(std::string(bcn::ApiDisplayName(bcn::API_GL))   == "OpenGL");
         assert(std::string(bcn::ApiDisplayName(bcn::API_VK))   == "Vulkan");
 
-        assert(std::string(bcn::GameTitleForApi(bcn::API_DX9)).find("NFS") != std::string::npos);
-        assert(std::string(bcn::GameTitleForApi(bcn::API_DX11)).find("Naruto") != std::string::npos);
-        assert(std::string(bcn::GameTitleForApi(bcn::API_DX12)).find("AAA") != std::string::npos);
-        assert(std::string(bcn::GameTitleForApi(bcn::API_GL)).find("DOOM (2016)") != std::string::npos);
-        assert(std::string(bcn::GameTitleForApi(bcn::API_VK)).find("DOOM Eternal") != std::string::npos);
+        assert(std::string(bcn::GameTitleForApi(bcn::API_DX9))  == "night-rain street");
+        assert(std::string(bcn::GameTitleForApi(bcn::API_DX11)) == "arena duel");
+        assert(std::string(bcn::GameTitleForApi(bcn::API_DX12)) == "deferred PBR");
+        assert(std::string(bcn::GameTitleForApi(bcn::API_GL))   == "AZDO scene");
+        assert(std::string(bcn::GameTitleForApi(bcn::API_VK))   == "compute+cull");
 
-        assert(std::string(bcn::GameTagForApi(bcn::API_DX9))  == "nfsmw");
-        assert(std::string(bcn::GameTagForApi(bcn::API_DX11)) == "naruto");
-        assert(std::string(bcn::GameTagForApi(bcn::API_DX12)) == "aaa_dx12");
-        assert(std::string(bcn::GameTagForApi(bcn::API_GL))   == "doom2016");
-        assert(std::string(bcn::GameTagForApi(bcn::API_VK))   == "doom_eternal");
+        assert(std::string(bcn::GameTagForApi(bcn::API_DX9))  == "dx9");
+        assert(std::string(bcn::GameTagForApi(bcn::API_DX11)) == "dx11");
+        assert(std::string(bcn::GameTagForApi(bcn::API_DX12)) == "dx12");
+        assert(std::string(bcn::GameTagForApi(bcn::API_GL))   == "gl");
+        assert(std::string(bcn::GameTagForApi(bcn::API_VK))   == "vk");
 
         const struct { const char* flag; bcn::GraphicsApi exp; } kCases[] = {
             { "--api=dx9",      bcn::API_DX9  },
@@ -119,13 +119,13 @@ int main() {
     // 4. --formats= filtering & --force-bc
     {
         char arg0[] = "BCnBench";
-        char arg1[] = "--formats=BC1_UNORM, naruto_celramp_bc7 ";
+        char arg1[] = "--formats=BC1_UNORM, dx11_celramp_bc7 ";
         char arg2[] = "--force-bc";
         char* argv[] = { arg0, arg1, arg2 };
         bcn::Options o = bcn::ParseOptions(3, argv);
         assert(o.error == nullptr && o.verify && o.full && o.force_bc);
         assert(bcn::FormatEnabled(o, "bc1_unorm"));
-        assert(bcn::FormatEnabled(o, "naruto_celramp_bc7"));
+        assert(bcn::FormatEnabled(o, "dx11_celramp_bc7"));
         assert(!bcn::FormatEnabled(o, "BC3_UNORM"));
         assert(!bcn::FormatEnabled(o, "BC1"));
     }

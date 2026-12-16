@@ -31,6 +31,7 @@ jobs:
           g++ -std=c++17 -O2 -Wall -Wextra -Werror native/tests/bcn_verify_progress_test.cpp native/bcn_game_suite.cpp native/bcn_result.cpp -o /tmp/t12 && /tmp/t12
           g++ -std=c++17 -O2 -Wall -Wextra -Werror native/tests/bcn_game_worlds_test.cpp native/bcn_game_worlds.cpp -o /tmp/t13 && /tmp/t13
           g++ -std=c++17 -O2 -Wall -Wextra -Werror native/tests/bcn_game_suite_test.cpp native/bcn_game_suite.cpp native/bcn_unified_report.cpp native/bcn_result.cpp -o /tmp/t14 && /tmp/t14
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror native/tests/bcn_decode_ref_test.cpp native/bcn_verify.cpp native/bcn_bc6h.cpp -o /tmp/t15 && /tmp/t15
 
   build-windows:
     name: Windows (${{ matrix.arch }} DX9/DX11/DX12/GL/VK Game Suites)

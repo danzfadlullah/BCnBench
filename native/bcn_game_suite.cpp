@@ -18,79 +18,79 @@ std::vector<GameCaseSpec> GameSuiteCases(GraphicsApi api, const Options& opt) {
     };
 
     switch (api) {
-        case API_DX9: // Need for Speed: Most Wanted (2005) [EAGL / Speed]
-            push({ API_DX9, "nfsmw_sm3_visual_treatment", "SM3_VISUAL_TREATMENT", "PS30_Bloom_Sepia_SpeedBlur",
+        case API_DX9: // Night-rain street, SM2.0/3.0
+            push({ API_DX9, "dx9_feature_visual_treatment", "SM3_VISUAL_TREATMENT", "PS30_Bloom_Sepia_Grade",
                    GCASE_OPTIONAL_FEATURE, GMAT_BASE_BC1, MODE_RAW, -1, 0.05f, false, false, "fallback_sm2_0" });
-            push({ API_DX9, "nfsmw_carpaint_bc1", "BC1_UNORM", "DXT1_CarPaint_Cubemap",
-                   GCASE_BCN_SHADER_PASS, GMAT_BASE_BC1, MODE_BC1, DIAG_BC1, 0.06f, true, true, "eagl_road_paint" });
-            push({ API_DX9, "nfsmw_vinyl_alpha_bc3", "BC3_UNORM", "DXT5_Vinyl_Chainlink_Gloss",
-                   GCASE_BCN_SHADER_PASS, GMAT_ALPHA_BC3, MODE_BC3, DIAG_BC3, 0.06f, true, true, "eagl_alpha_vinyl" });
-            push({ API_DX9, "nfsmw_wetasphalt_bc5", "BC5_UNORM", "ATI2N_WetAsphalt_Normal",
+            push({ API_DX9, "dx9_albedo_bc1", "BC1_UNORM", "DXT1_CarPaint_Cubemap",
+                   GCASE_BCN_SHADER_PASS, GMAT_BASE_BC1, MODE_BC1, DIAG_BC1, 0.06f, true, true, "road_paint" });
+            push({ API_DX9, "dx9_alpha_bc3", "BC3_UNORM", "DXT5_Vinyl_Chainlink_Gloss",
+                   GCASE_BCN_SHADER_PASS, GMAT_ALPHA_BC3, MODE_BC3, DIAG_BC3, 0.06f, true, true, "alpha_vinyl" });
+            push({ API_DX9, "dx9_normal_bc5", "BC5_UNORM", "ATI2N_WetAsphalt_Normal",
                    GCASE_BCN_SHADER_PASS, GMAT_NORM_BC5, MODE_BC5, DIAG_BC5, 0.08f, false, false, "fallback_rgba8_norm" });
-            push({ API_DX9, "nfsmw_livery_bc7", "BC7_UNORM", "DX9_NO_BC7_STRUCTURAL",
+            push({ API_DX9, "dx9_livery_bc7", "BC7_UNORM", "DX9_NO_BC7_STRUCTURAL",
                    GCASE_BCN_SHADER_PASS, GMAT_HERO_BC7, MODE_BC7, DIAG_BC7, 0.05f, false, true, "dx9_no_bc7" });
             break;
 
-        case API_DX11: // Naruto Shippuden: Ultimate Ninja Storm 3 Full Burst [CC2 NUCC]
-            push({ API_DX11, "naruto_fl11_1_outline", "FL11_1_OUTLINE", "InvertedHull_PCFShadow",
+        case API_DX11: // Cel-shaded arena duel, FL11.1
+            push({ API_DX11, "dx11_feature_outline", "FL11_1_OUTLINE", "InvertedHull_PCFShadow",
                    GCASE_OPTIONAL_FEATURE, GMAT_HERO_BC7, MODE_RAW, -1, 0.05f, false, false, "fallback_fl11_0" });
-            push({ API_DX11, "naruto_arena_bc1", "BC1_UNORM", "BC1_ArenaStone_PCFShadow",
-                   GCASE_BCN_SHADER_PASS, GMAT_BASE_BC1, MODE_BC1, DIAG_BC1, 0.06f, true, true, "cc2_arena_pass" });
-            push({ API_DX11, "naruto_chakra_vfx_bc3", "BC3_UNORM", "BC3_Rasengan_ChakraAlpha",
-                   GCASE_BCN_SHADER_PASS, GMAT_ALPHA_BC3, MODE_BC3, DIAG_BC3, 0.06f, true, true, "cc2_vfx_bloom" });
-            push({ API_DX11, "naruto_cloth_norm_bc5", "BC5_UNORM", "BC5_ShinobiCloth_Normal",
-                   GCASE_BCN_SHADER_PASS, GMAT_NORM_BC5, MODE_BC5, DIAG_BC5, 0.08f, true, true, "cc2_rim_light" });
-            push({ API_DX11, "naruto_celramp_bc7", "BC7_UNORM", "BC7_CelRampLUT_HeroToon",
-                   GCASE_BCN_SHADER_PASS, GMAT_HERO_BC7, MODE_BC7, DIAG_BC7, 0.05f, true, true, "cc2_cel_lut" });
+            push({ API_DX11, "dx11_albedo_bc1", "BC1_UNORM", "BC1_ArenaStone_PCFShadow",
+                   GCASE_BCN_SHADER_PASS, GMAT_BASE_BC1, MODE_BC1, DIAG_BC1, 0.06f, true, true, "arena_pass" });
+            push({ API_DX11, "dx11_alpha_bc3", "BC3_UNORM", "BC3_EnergyVfx_Alpha",
+                   GCASE_BCN_SHADER_PASS, GMAT_ALPHA_BC3, MODE_BC3, DIAG_BC3, 0.06f, true, true, "vfx_bloom" });
+            push({ API_DX11, "dx11_normal_bc5", "BC5_UNORM", "BC5_Cloth_Normal",
+                   GCASE_BCN_SHADER_PASS, GMAT_NORM_BC5, MODE_BC5, DIAG_BC5, 0.08f, true, true, "rim_light" });
+            push({ API_DX11, "dx11_celramp_bc7", "BC7_UNORM", "BC7_CelRampLUT_HeroToon",
+                   GCASE_BCN_SHADER_PASS, GMAT_HERO_BC7, MODE_BC7, DIAG_BC7, 0.05f, true, true, "cel_lut" });
             break;
 
-        case API_DX12: // Modern AAA GPU-Driven Deferred PBR (UE5 / Cyberpunk / Frostbite)
-            push({ API_DX12, "aaa_sm65_bindless_cull", "SM65_BINDLESS_CULL", "ExecuteIndirect_AsyncCompute",
+        case API_DX12: // Modern AAA GPU-Driven Deferred PBR
+            push({ API_DX12, "dx12_feature_bindless", "SM65_BINDLESS_CULL", "ExecuteIndirect_AsyncCompute",
                    GCASE_OPTIONAL_FEATURE, GMAT_BASE_BC1, MODE_RAW, -1, 0.05f, false, false, "fallback_static_root" });
-            push({ API_DX12, "aaa_enhanced_barriers", "DX12_ENHANCED_BARRIERS", "EnhancedBarriers_Mesh_VRS",
+            push({ API_DX12, "dx12_feature_barriers", "DX12_ENHANCED_BARRIERS", "EnhancedBarriers_Mesh_VRS",
                    GCASE_OPTIONAL_FEATURE, GMAT_BASE_BC1, MODE_RAW, -1, 0.05f, false, false, "fallback_legacy_barrier" });
-            push({ API_DX12, "aaa_concrete_bc1", "BC1_UNORM", "BC1_Megastructure_GBuf",
-                   GCASE_BCN_SHADER_PASS, GMAT_BASE_BC1, MODE_BC1, DIAG_BC1, 0.06f, true, true, "aaa_gbuffer_pbr" });
-            push({ API_DX12, "aaa_foliage_decal_bc3", "BC3_UNORM", "BC3_AlphaCutout_Foliage",
-                   GCASE_BCN_SHADER_PASS, GMAT_ALPHA_BC3, MODE_BC3, DIAG_BC3, 0.06f, true, true, "aaa_decal_cutout" });
-            push({ API_DX12, "aaa_gbuffer_normal_bc5", "BC5_UNORM", "BC5_CookTorrance_GBufNorm",
-                   GCASE_BCN_SHADER_PASS, GMAT_NORM_BC5, MODE_BC5, DIAG_BC5, 0.08f, true, true, "aaa_ggx_normal" });
-            push({ API_DX12, "aaa_hdr_sky_bc6h", "BC6H_UF16", "BC6H_HDR_IBL_ACESTonemap",
-                   GCASE_BCN_SHADER_PASS, GMAT_HDR_BC6H, MODE_BC6H, DIAG_BC6H, 0.08f, true, false, "aaa_hdr_aces" });
-            push({ API_DX12, "aaa_pbr_orm_bc7", "BC7_UNORM", "BC7_HeroAlbedoORM_Clustered",
-                   GCASE_BCN_SHADER_PASS, GMAT_HERO_BC7, MODE_BC7, DIAG_BC7, 0.05f, true, true, "aaa_hero_pbr" });
+            push({ API_DX12, "dx12_albedo_bc1", "BC1_UNORM", "BC1_Megastructure_GBuf",
+                   GCASE_BCN_SHADER_PASS, GMAT_BASE_BC1, MODE_BC1, DIAG_BC1, 0.06f, true, true, "gbuffer_pbr" });
+            push({ API_DX12, "dx12_alpha_bc3", "BC3_UNORM", "BC3_AlphaCutout_Foliage",
+                   GCASE_BCN_SHADER_PASS, GMAT_ALPHA_BC3, MODE_BC3, DIAG_BC3, 0.06f, true, true, "decal_cutout" });
+            push({ API_DX12, "dx12_normal_bc5", "BC5_UNORM", "BC5_CookTorrance_GBufNorm",
+                   GCASE_BCN_SHADER_PASS, GMAT_NORM_BC5, MODE_BC5, DIAG_BC5, 0.08f, true, true, "ggx_normal" });
+            push({ API_DX12, "dx12_hdr_bc6h", "BC6H_UF16", "BC6H_HDR_IBL_ACESTonemap",
+                   GCASE_BCN_SHADER_PASS, GMAT_HDR_BC6H, MODE_BC6H, DIAG_BC6H, 0.08f, true, false, "hdr_aces" });
+            push({ API_DX12, "dx12_pbr_bc7", "BC7_UNORM", "BC7_HeroAlbedoORM_Clustered",
+                   GCASE_BCN_SHADER_PASS, GMAT_HERO_BC7, MODE_BC7, DIAG_BC7, 0.05f, true, true, "hero_pbr" });
             break;
 
-        case API_VK: // DOOM Eternal [id Tech 7]
-            push({ API_VK, "doom_et_timeline_bindless", "VK12_TIMELINE_BINDLESS", "TimelineSem_DescriptorIdx",
+        case API_VK: // Compute+cull clustered forward PBR
+            push({ API_VK, "vk_feature_timeline_bindless", "VK12_TIMELINE_BINDLESS", "TimelineSem_DescriptorIdx",
                    GCASE_OPTIONAL_FEATURE, GMAT_BASE_BC1, MODE_RAW, -1, 0.05f, false, false, "fallback_binary_sem" });
-            push({ API_VK, "doom_et_dynamic_rendering", "VK_DYNAMIC_RENDERING", "KHR_DynamicRendering",
+            push({ API_VK, "vk_feature_dynamic_rendering", "VK_DYNAMIC_RENDERING", "KHR_DynamicRendering",
                    GCASE_OPTIONAL_FEATURE, GMAT_BASE_BC1, MODE_RAW, -1, 0.05f, false, false, "fallback_vk_renderpass" });
-            push({ API_VK, "doom_et_megatex_bc1", "BC1_UNORM", "BC1_FoundryWall_MegaTex",
-                   GCASE_BCN_SHADER_PASS, GMAT_BASE_BC1, MODE_BC1, DIAG_BC1, 0.06f, false, true, "idtech7_fwd_pbr" });
-            push({ API_VK, "doom_et_decal_bc3", "BC3_UNORM", "BC3_ForgeGrate_Alpha",
-                   GCASE_BCN_SHADER_PASS, GMAT_ALPHA_BC3, MODE_BC3, DIAG_BC3, 0.06f, false, true, "idtech7_grate" });
-            push({ API_VK, "doom_et_normal_bc5", "BC5_UNORM", "BC5_MegaTex_Normal",
-                   GCASE_BCN_SHADER_PASS, GMAT_NORM_BC5, MODE_BC5, DIAG_BC5, 0.08f, false, true, "idtech7_norm" });
-            push({ API_VK, "doom_et_plasma_bc6h", "BC6H_UF16", "BC6H_ArgentPlasma_HDR",
-                   GCASE_BCN_SHADER_PASS, GMAT_HDR_BC6H, MODE_BC6H, DIAG_BC6H, 0.08f, false, false, "idtech7_hdr" });
-            push({ API_VK, "doom_et_albedo_bc7", "BC7_UNORM", "BC7_HeroMegaTex_Clustered",
-                   GCASE_BCN_SHADER_PASS, GMAT_HERO_BC7, MODE_BC7, DIAG_BC7, 0.05f, false, true, "idtech7_hero" });
+            push({ API_VK, "vk_albedo_bc1", "BC1_UNORM", "BC1_Wall_MegaTex",
+                   GCASE_BCN_SHADER_PASS, GMAT_BASE_BC1, MODE_BC1, DIAG_BC1, 0.06f, false, true, "fwd_pbr" });
+            push({ API_VK, "vk_alpha_bc3", "BC3_UNORM", "BC3_ForgeGrate_Alpha",
+                   GCASE_BCN_SHADER_PASS, GMAT_ALPHA_BC3, MODE_BC3, DIAG_BC3, 0.06f, false, true, "grate" });
+            push({ API_VK, "vk_normal_bc5", "BC5_UNORM", "BC5_MegaTex_Normal",
+                   GCASE_BCN_SHADER_PASS, GMAT_NORM_BC5, MODE_BC5, DIAG_BC5, 0.08f, false, true, "norm" });
+            push({ API_VK, "vk_hdr_bc6h", "BC6H_UF16", "BC6H_Plasma_HDR",
+                   GCASE_BCN_SHADER_PASS, GMAT_HDR_BC6H, MODE_BC6H, DIAG_BC6H, 0.08f, false, false, "hdr" });
+            push({ API_VK, "vk_albedo_bc7", "BC7_UNORM", "BC7_HeroMegaTex_Clustered",
+                   GCASE_BCN_SHADER_PASS, GMAT_HERO_BC7, MODE_BC7, DIAG_BC7, 0.05f, false, true, "hero" });
             break;
 
-        case API_GL: // DOOM (2016) [id Tech 6 AZDO]
-            push({ API_GL, "doom16_azdo_dsa_mdi", "GL45_AZDO_DSA_MDI", "DSA_PersistentMap_MDI",
+        case API_GL: // AZDO scene, GL4.5 DSA + MDI
+            push({ API_GL, "gl_feature_dsa_mdi", "GL45_AZDO_DSA_MDI", "DSA_PersistentMap_MDI",
                    GCASE_OPTIONAL_FEATURE, GMAT_BASE_BC1, MODE_RAW, -1, 0.05f, false, false, "fallback_gl33_core" });
-            push({ API_GL, "doom16_bulkhead_bc1", "BC1_UNORM", "S3TC_DXT1_Bulkhead",
-                   GCASE_BCN_SHADER_PASS, GMAT_BASE_BC1, MODE_BC1, DIAG_BC1, 0.06f, false, true, "idtech6_s3tc" });
-            push({ API_GL, "doom16_grille_bc3", "BC3_UNORM", "S3TC_DXT5_UACGrille",
-                   GCASE_BCN_SHADER_PASS, GMAT_ALPHA_BC3, MODE_BC3, DIAG_BC3, 0.06f, false, true, "idtech6_alpha" });
-            push({ API_GL, "doom16_deck_norm_bc5", "BC5_UNORM", "RGTC2_Deck_Normal",
-                   GCASE_BCN_SHADER_PASS, GMAT_NORM_BC5, MODE_BC5, DIAG_BC5, 0.08f, false, true, "idtech6_rgtc" });
-            push({ API_GL, "doom16_hellglow_bc6h", "BC6H_UF16", "BPTC_UF16_HellPortal_HDR",
-                   GCASE_BCN_SHADER_PASS, GMAT_HDR_BC6H, MODE_BC6H, DIAG_BC6H, 0.08f, false, false, "idtech6_hdr" });
-            push({ API_GL, "doom16_uac_pbr_bc7", "BC7_UNORM", "BPTC_UNORM_MegaTex_PBR",
-                   GCASE_BCN_SHADER_PASS, GMAT_HERO_BC7, MODE_BC7, DIAG_BC7, 0.05f, false, true, "idtech6_bptc" });
+            push({ API_GL, "gl_albedo_bc1", "BC1_UNORM", "S3TC_DXT1_Panel",
+                   GCASE_BCN_SHADER_PASS, GMAT_BASE_BC1, MODE_BC1, DIAG_BC1, 0.06f, false, true, "s3tc" });
+            push({ API_GL, "gl_alpha_bc3", "BC3_UNORM", "S3TC_DXT5_Grille",
+                   GCASE_BCN_SHADER_PASS, GMAT_ALPHA_BC3, MODE_BC3, DIAG_BC3, 0.06f, false, true, "alpha" });
+            push({ API_GL, "gl_normal_bc5", "BC5_UNORM", "RGTC2_Deck_Normal",
+                   GCASE_BCN_SHADER_PASS, GMAT_NORM_BC5, MODE_BC5, DIAG_BC5, 0.08f, false, true, "rgtc" });
+            push({ API_GL, "gl_hdr_bc6h", "BC6H_UF16", "BPTC_UF16_Portal_HDR",
+                   GCASE_BCN_SHADER_PASS, GMAT_HDR_BC6H, MODE_BC6H, DIAG_BC6H, 0.08f, false, false, "hdr" });
+            push({ API_GL, "gl_pbr_bc7", "BC7_UNORM", "BPTC_UNORM_MegaTex_PBR",
+                   GCASE_BCN_SHADER_PASS, GMAT_HERO_BC7, MODE_BC7, DIAG_BC7, 0.05f, false, true, "bptc" });
             break;
 
         default:

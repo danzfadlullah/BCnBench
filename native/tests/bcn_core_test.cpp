@@ -90,9 +90,9 @@ int main() {
     {
         bcn::ReportInfo rep;
         rep.platformLabel = "Host Unit Test";
-        rep.gamePipelineName = "DOOM Eternal [id Tech 7]";
+        rep.gamePipelineName = "compute+cull";
         rep.gpuName = "Test GPU";
-        rep.driverDetail = "Vulkan 1.3 (id Tech 7)";
+        rep.driverDetail = "Vulkan 1.3";
         rep.driverVersion = "31.0.101.5555";
         rep.shaderModel = "SPIR-V 1.5";
         rep.resolution = 512;
@@ -100,7 +100,7 @@ int main() {
         rep.liveFps = 144.0;
         rep.liveOnePercentLowFps = 118.0;
         rep.textureSeed = 0xBC702026u;
-        rep.sceneChecksum = "doom_et_normal_bc5:avg_rgba=0.250,0.300,0.350,1.000#deadbeef";
+        rep.sceneChecksum = "vk_normal_bc5:avg_rgba=0.250,0.300,0.350,1.000#deadbeef";
         rep.benchDone = true;
         rep.benchFps[bcn::MODE_BC5] = 120.0;
         bcn::FormatTelemetrySummary bc5Sum{};
@@ -129,7 +129,7 @@ int main() {
         std::remove(repPath);
 
         assert(txt.find("BCnBench Real-Game Pipeline Report (Host Unit Test)") != std::string::npos);
-        assert(txt.find("Game Pipeline : DOOM Eternal [id Tech 7]") != std::string::npos);
+        assert(txt.find("Game Pipeline : compute+cull") != std::string::npos);
         assert(txt.find("31.0.101.5555") != std::string::npos);
         assert(txt.find("SPIR-V 1.5") != std::string::npos);
         assert(txt.find("Resolution    : 512x512") != std::string::npos);
@@ -139,7 +139,7 @@ int main() {
         assert(txt.find("RGBA8 (kept)") != std::string::npos);
         assert(txt.find("BC5_UNORM") != std::string::npos);
         assert(txt.find("No Score") != std::string::npos);
-        assert(txt.find("doom_et_normal_bc5") != std::string::npos);
+        assert(txt.find("vk_normal_bc5") != std::string::npos);
         std::printf("PASS: WriteBenchmarkReport\n");
     }
 

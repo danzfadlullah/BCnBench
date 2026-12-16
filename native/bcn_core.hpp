@@ -614,7 +614,7 @@ struct ReportInfo {
     std::string gpuName;
     std::string driverDetail;
     std::string driverVersion;
-    std::string gamePipelineName = "NFS: Most Wanted (2005)";
+    std::string gamePipelineName = "GPU Rendering Pipeline";
     std::string shaderModel;
     uint32_t textureSeed = 0xBC702026u;
     std::string sceneChecksum;

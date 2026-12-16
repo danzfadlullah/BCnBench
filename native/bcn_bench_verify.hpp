@@ -105,21 +105,21 @@ inline const char* VariantCapsFilename(GraphicsApi api = API_DX11) {
 inline const char* VariantWindowTitle(GraphicsApi api = API_DX11) {
 #if defined(_WIN64) || defined(__x86_64__)
     switch (api) {
-        case API_DX9:  return "BCnBench x64 - Direct3D 9 (NFS Most Wanted)";
-        case API_DX12: return "BCnBench x64 - Direct3D 12 (AAA GPU-Driven)";
-        case API_GL:   return "BCnBench x64 - OpenGL (DOOM 2016 AZDO)";
-        case API_VK:   return "BCnBench x64 - Vulkan (DOOM Eternal)";
+        case API_DX9:  return "BCnBench x64 - Direct3D 9";
+        case API_DX12: return "BCnBench x64 - Direct3D 12 (GPU-Driven)";
+        case API_GL:   return "BCnBench x64 - OpenGL (AZDO)";
+        case API_VK:   return "BCnBench x64 - Vulkan (Compute Cull)";
         case API_DX11:
-        default:       return "BCnBench x64 - Direct3D 11 (Naruto Storm 3)";
+        default:       return "BCnBench x64 - Direct3D 11 (Cel Arena)";
     }
 #else
     switch (api) {
-        case API_DX9:  return "BCnBench x32 - Direct3D 9 (NFS Most Wanted)";
-        case API_DX12: return "BCnBench x32 - Direct3D 12 (AAA GPU-Driven)";
-        case API_GL:   return "BCnBench x32 - OpenGL (DOOM 2016 AZDO)";
-        case API_VK:   return "BCnBench x32 - Vulkan (DOOM Eternal)";
+        case API_DX9:  return "BCnBench x32 - Direct3D 9";
+        case API_DX12: return "BCnBench x32 - Direct3D 12 (GPU-Driven)";
+        case API_GL:   return "BCnBench x32 - OpenGL (AZDO)";
+        case API_VK:   return "BCnBench x32 - Vulkan (Compute Cull)";
         case API_DX11:
-        default:       return "BCnBench x32 - Direct3D 11 (Naruto Storm 3)";
+        default:       return "BCnBench x32 - Direct3D 11 (Cel Arena)";
     }
 #endif
 }
@@ -151,11 +151,11 @@ struct ApiCapabilities {
     std::string fmtCapsLabel[DIAG_COUNT];
     std::string capsClipboardReport;
 
-    // Direct3D 9 (NFS Most Wanted) optional tier probes
+    // Direct3D 9 optional tier probes
     bool dx9Sm3 = false;
     bool dx9Ati2n = false;
 
-    // Direct3D 11 (Naruto Storm 3) optional tier probes
+    // Direct3D 11 optional tier probes
     bool dx11Fl11_1 = false;
 
     // Direct3D 12 (Modern AAA) optional modern features
@@ -165,7 +165,7 @@ struct ApiCapabilities {
     bool dx12VrsTier1 = false;
     bool dx12MeshShader = false;
 
-    // Vulkan Overview + DOOM Eternal modern extensions
+    // Vulkan Overview + modern extensions
     std::string vkApiVersion;
     std::string vkDriverName;
     std::string vkDriverInfo;
@@ -179,7 +179,7 @@ struct ApiCapabilities {
     std::string vkLimitsText;
     std::string vkFeaturesText;
 
-    // OpenGL Overview + DOOM 2016 AZDO extensions
+    // OpenGL Overview + AZDO extensions
     std::string glVendor;
     std::string glRenderer;
     std::string glVersion;

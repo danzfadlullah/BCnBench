@@ -73,14 +73,14 @@ int main() {
             bcn::IncrementalResultWriter w;
             assert(w.Open(tmpPath));
             w.WriteLine("BCnBench x64 api=dx11 adapter=TestGPU");
-            w.WriteLine("RESULT case=naruto_celramp_bc7 fmt=BC7_UNORM vke=BC7_CelRampLUT_HeroToon size=256x256 mips=1 layers=1 mode=DX11 raw=0.040..0.980 ok=1 max_delta=0.0110 limit=0.0500 ms=14");
+            w.WriteLine("RESULT case=dx11_celramp_bc7 fmt=BC7_UNORM vke=BC7_CelRampLUT_HeroToon size=256x256 mips=1 layers=1 mode=DX11 raw=0.040..0.980 ok=1 max_delta=0.0110 limit=0.0500 ms=14");
 
             std::ifstream ifs(tmpPath, std::ios::binary);
             assert(ifs.is_open());
             std::ostringstream oss;
             oss << ifs.rdbuf();
             std::string partial = oss.str();
-            assert(partial.find("naruto_celramp_bc7") != std::string::npos);
+            assert(partial.find("dx11_celramp_bc7") != std::string::npos);
         }
         std::remove(tmpPath);
     }
@@ -89,8 +89,8 @@ int main() {
     {
         const std::string partialCrash =
             "BCnBench x64 api=dx9 adapter=Mali-G615\r\n"
-            "RESULT case=nfsmw_carpaint_bc1 fmt=BC1_UNORM vke=DXT1_CarPaint_Cubemap size=256x256 mips=1 layers=1 mode=DX9 raw=0.020..0.950 ok=1 max_delta=0.0180 limit=0.0600 ms=12\r\n"
-            "RESULT case=nfsmw_livery_bc7 fmt=BC7_UNORM vke=DX9_NO_BC7_STRUCTURAL size=256x256 mips=1 layers=1 mode=DX9 skipped=1 reason=dx9_no_bc7\r\n";
+            "RESULT case=dx9_albedo_bc1 fmt=BC1_UNORM vke=DXT1_CarPaint_Cubemap size=256x256 mips=1 layers=1 mode=DX9 raw=0.020..0.950 ok=1 max_delta=0.0180 limit=0.0600 ms=12\r\n"
+            "RESULT case=dx9_livery_bc7 fmt=BC7_UNORM vke=DX9_NO_BC7_STRUCTURAL size=256x256 mips=1 layers=1 mode=DX9 skipped=1 reason=dx9_no_bc7\r\n";
 
         bcn::ParsedApiResult rDx9 = bcn::ParseApiResultText("DX9", partialCrash, true, true, -1073741819);
         assert(rDx9.processDied);
@@ -98,43 +98,43 @@ int main() {
         assert(rDx9.pass == 1);
         assert(rDx9.skipped == 1);
         assert(rDx9.adapterName == "Mali-G615");
-        assert(rDx9.gameTitle.find("NFS: Most Wanted") != std::string::npos);
+        assert(rDx9.gameTitle.find("night-rain street") != std::string::npos);
 
         const std::string okDx11 =
             "BCnBench x64 api=dx11 adapter=Mali-G615\r\n"
             "ENGAGE api=dx11 log=1 dxvk_ver=v2.4.1 gpl=not_supported desc_buf=0 config_env=1 dev=Mali-G615\r\n"
-            "RESULT case=naruto_fl11_1_outline fmt=FL11_1_OUTLINE vke=InvertedHull_PCFShadow size=256x256 mips=1 layers=1 mode=DX11 raw=0.000..1.000 ok=1 max_delta=0.0000 limit=0.0500 ms=6\r\n"
-            "RESULT case=naruto_celramp_bc7 fmt=BC7_UNORM vke=BC7_CelRampLUT_HeroToon size=256x256 mips=1 layers=1 mode=DX11 raw=0.040..0.980 ok=1 max_delta=0.0110 limit=0.0500 ms=15\r\n"
+            "RESULT case=dx11_feature_outline fmt=FL11_1_OUTLINE vke=InvertedHull_PCFShadow size=256x256 mips=1 layers=1 mode=DX11 raw=0.000..1.000 ok=1 max_delta=0.0000 limit=0.0500 ms=6\r\n"
+            "RESULT case=dx11_celramp_bc7 fmt=BC7_UNORM vke=BC7_CelRampLUT_HeroToon size=256x256 mips=1 layers=1 mode=DX11 raw=0.040..0.980 ok=1 max_delta=0.0110 limit=0.0500 ms=15\r\n"
             "SUMMARY pass=2 fail=0 skipped=0 limited=0 uploads=2 exit=0\r\n";
         bcn::ParsedApiResult rDx11 = bcn::ParseApiResultText("DX11", okDx11, true, true, 0);
         assert(!rDx11.processDied);
         assert(rDx11.hasSummary);
         assert(rDx11.pass == 2);
-        assert(rDx11.featuresNote.find("naruto_fl11_1_outline=PASS(6ms)") != std::string::npos);
-        assert(rDx11.gameDigestNote.find("naruto_celramp_bc7=PASS(15ms,0.0110)") != std::string::npos);
+        assert(rDx11.featuresNote.find("dx11_feature_outline=PASS(6ms)") != std::string::npos);
+        assert(rDx11.gameDigestNote.find("dx11_celramp_bc7=PASS(15ms,0.0110)") != std::string::npos);
 
         const std::string okVk =
             "BCnBench x64 api=vk adapter=RADV POLARIS10\r\n"
-            "RESULT case=doom_et_dynamic_rendering fmt=VK_DYNAMIC_RENDERING vke=KHR_DynamicRendering size=256x256 mips=1 layers=1 mode=VK skipped=1 reason=fallback_vk_renderpass\r\n"
-            "RESULT case=doom_et_plasma_bc6h fmt=BC6H_UF16 vke=BC6H_ArgentPlasma_HDR size=256x256 mips=1 layers=1 mode=VK raw=0.010..0.990 ok=0 max_delta=0.1400 limit=0.0800 reason=game_delta_exceeded ms=21\r\n"
+            "RESULT case=vk_feature_dynamic_rendering fmt=VK_DYNAMIC_RENDERING vke=KHR_DynamicRendering size=256x256 mips=1 layers=1 mode=VK skipped=1 reason=fallback_vk_renderpass\r\n"
+            "RESULT case=vk_hdr_bc6h fmt=BC6H_UF16 vke=BC6H_Plasma_HDR size=256x256 mips=1 layers=1 mode=VK raw=0.010..0.990 ok=0 max_delta=0.1400 limit=0.0800 reason=game_delta_exceeded ms=21\r\n"
             "SUMMARY pass=0 fail=1 skipped=1 limited=0 uploads=1 exit=1\r\n";
         bcn::ParsedApiResult rVk = bcn::ParseApiResultText("VK", okVk, true, true, 1);
         assert(!rVk.processDied);
         assert(rVk.layerName == "Native-VK");
-        assert(rVk.gameTitle.find("DOOM Eternal") != std::string::npos);
-        assert(rVk.featuresNote.find("doom_et_dynamic_rendering=SKIP(fallback_vk_renderpass)") != std::string::npos);
-        assert(rVk.gameDigestNote.find("doom_et_plasma_bc6h=FAIL(game_delta_exceeded,21ms,0.1400)") != std::string::npos);
+        assert(rVk.gameTitle.find("compute+cull") != std::string::npos);
+        assert(rVk.featuresNote.find("vk_feature_dynamic_rendering=SKIP(fallback_vk_renderpass)") != std::string::npos);
+        assert(rVk.gameDigestNote.find("vk_hdr_bc6h=FAIL(game_delta_exceeded,21ms,0.1400)") != std::string::npos);
 
         const std::string okGl =
             "BCnBench x64 api=gl adapter=Mesa_GL45\r\n"
-            "RESULT case=doom16_azdo_dsa_mdi fmt=GL45_AZDO_DSA_MDI vke=DSA_PersistentMap_MDI size=256x256 mips=1 layers=1 mode=GL raw=0.000..1.000 ok=1 max_delta=0.0000 limit=0.0500 ms=9\r\n"
-            "RESULT case=doom16_uac_pbr_bc7 fmt=BC7_UNORM vke=BPTC_UNORM_MegaTex_PBR size=256x256 mips=1 layers=1 mode=GL raw=0.030..0.960 ok=1 max_delta=0.0130 limit=0.0500 ms=11\r\n"
+            "RESULT case=gl_feature_dsa_mdi fmt=GL45_AZDO_DSA_MDI vke=DSA_PersistentMap_MDI size=256x256 mips=1 layers=1 mode=GL raw=0.000..1.000 ok=1 max_delta=0.0000 limit=0.0500 ms=9\r\n"
+            "RESULT case=gl_pbr_bc7 fmt=BC7_UNORM vke=BPTC_UNORM_MegaTex_PBR size=256x256 mips=1 layers=1 mode=GL raw=0.030..0.960 ok=1 max_delta=0.0130 limit=0.0500 ms=11\r\n"
             "SUMMARY pass=2 fail=0 skipped=0 limited=0 uploads=2 exit=0\r\n";
         bcn::ParsedApiResult rGl = bcn::ParseApiResultText("GL", okGl, true, true, 0);
         assert(rGl.layerName == "Native-GL");
-        assert(rGl.gameTitle.find("DOOM (2016)") != std::string::npos);
-        assert(rGl.featuresNote.find("doom16_azdo_dsa_mdi=PASS(9ms)") != std::string::npos);
-        assert(rGl.gameDigestNote.find("doom16_uac_pbr_bc7=PASS(11ms,0.0130)") != std::string::npos);
+        assert(rGl.gameTitle.find("AZDO scene") != std::string::npos);
+        assert(rGl.featuresNote.find("gl_feature_dsa_mdi=PASS(9ms)") != std::string::npos);
+        assert(rGl.gameDigestNote.find("gl_pbr_bc7=PASS(11ms,0.0130)") != std::string::npos);
 
         std::string unified = bcn::FormatUnifiedSuiteReport({ rDx9, rDx11, rVk, rGl }, "x64", false);
         assert(IsPure7BitAscii(unified));

@@ -1,4 +1,4 @@
-// bcn_gl.hpp — OpenGL DOOM (2016) id Tech 6 AZDO Probe, Game Suite & Live Viewport
+// bcn_gl.hpp - OpenGL AZDO Probe, Game Suite & Live Viewport
 // Header-free of <windows.h>, <GL/gl.h>, and <X11/Xlib.h> for portable Windows & Linux builds.
 #pragma once
 
