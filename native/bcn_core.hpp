@@ -23,7 +23,8 @@ enum TexMode {
     MODE_BC4 = 6,
     MODE_BC4_SNORM = 7,
     MODE_BC5_SNORM = 8,
-    MODE_COUNT = 9
+    MODE_BC6H = 9,
+    MODE_COUNT = 10
 };
 
 enum TexPreset {
@@ -42,13 +43,8 @@ static const char* kModeNames[MODE_COUNT] = {
     "BC2 (DXT3)",
     "BC4 (RGTC1 UNORM)",
     "BC4 (RGTC1 SNORM)",
-    "BC5 (RGTC2 SNORM)"
-};
-
-static const char* kPresetNames[PRESET_COUNT] = {
-    "Stone Masonry (PBR)",
-    "Armored Alloy (Sci-Fi)",
-    "Runic Gradient (BPTC Test)"
+    "BC5 (RGTC2 SNORM)",
+    "BC6H (HDR)"
 };
 
 static const int kResolutions[3] = { 256, 512, 1024 };
@@ -618,11 +614,9 @@ struct ReportInfo {
     std::string gpuName;
     std::string driverDetail;
     std::string driverVersion;
-    std::string sceneName = "Classic Cube (PBR Test)";
+    std::string gamePipelineName = "NFS: Most Wanted (2005)";
     std::string shaderModel;
-    int presentInterval = 0;
     uint32_t textureSeed = 0xBC702026u;
-    std::string warmupRule = "First 1000 ms per format pass discarded (first format pass may include initial shader/PSO/DXVK compile if >1000 ms); camera loop seam frames included consistently";
     std::string sceneChecksum;
     bool supBC1 = false;
     bool supBC3 = false;
@@ -630,7 +624,6 @@ struct ReportInfo {
     bool supBC5 = false;
     bool supBC6H = false;
     bool supBC7 = false;
-    TexPreset preset = PRESET_MASONRY;
     int resolution = 256;
     TexMode activeMode = MODE_BC7;
     double liveFps = 0.0;
@@ -645,8 +638,8 @@ struct ReportInfo {
 inline bool WriteBenchmarkReport(const char* filePath, const ReportInfo& info) {
     std::ofstream f(filePath);
     if (!f) return false;
-    f << "=== BCn Bench Report (" << info.platformLabel << ") ===\n";
-    f << "Scene         : " << info.sceneName << "\n";
+    f << "=== BCnBench Real-Game Pipeline Report (" << info.platformLabel << ") ===\n";
+    f << "Game Pipeline : " << info.gamePipelineName << "\n";
     f << "GPU Adapter   : " << info.gpuName << "\n";
     f << "Driver/API    : " << info.driverDetail << "\n";
     if (!info.driverVersion.empty()) {
@@ -656,11 +649,9 @@ inline bool WriteBenchmarkReport(const char* filePath, const ReportInfo& info) {
         f << "Shader Model  : " << info.shaderModel << "\n";
     }
     f << "Resolution    : " << info.resolution << "x" << info.resolution << "\n";
-    f << "Present Int   : " << info.presentInterval << (info.presentInterval ? " (VSync On)" : " (Immediate/Uncapped)") << "\n";
     char seedBuf[32];
     std::snprintf(seedBuf, sizeof(seedBuf), "0x%08X", (unsigned)info.textureSeed);
     f << "Texture Seed  : " << seedBuf << "\n";
-    f << "Warmup Rule   : " << info.warmupRule << "\n";
     if (!info.sceneChecksum.empty()) {
         f << "Scene Checksum: " << info.sceneChecksum << "\n";
     }
@@ -670,7 +661,6 @@ inline bool WriteBenchmarkReport(const char* filePath, const ReportInfo& info) {
     f << "BC5 (RGTC2)   : " << (info.supBC5 ? "SUPPORTED" : "UNAVAILABLE") << "\n";
     f << "BC6H (HDR)    : " << (info.supBC6H ? "SUPPORTED" : "UNAVAILABLE") << "\n";
     f << "BC7 (BPTC)    : " << (info.supBC7 ? "SUPPORTED" : "UNAVAILABLE") << "\n";
-    f << "Cube Preset   : " << kPresetNames[info.preset] << "\n";
     if (info.liveFps > 0.0) {
         f << "Active Mode   : " << kModeNames[info.activeMode] << "\n";
         f << "Live FPS      : " << info.liveFps;

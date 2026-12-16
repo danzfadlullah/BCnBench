@@ -1,19 +1,24 @@
-// bcn_bench_verify.hpp — Windows-header-free verification cases, HLSL shader source & entry API
+// bcn_bench_verify.hpp — Pure C++17 Capabilities, Game Suite Spec, Frame Evaluator & Entry API
 #pragma once
 
+#include "bcn_core.hpp"
+#include "bcn_diag.hpp"
+#include "bcn_game_worlds.hpp"
 #include "bcn_options.hpp"
-#include "bcn_verify.hpp"
+#include "bcn_result.hpp"
 #include "bcn_verify_progress.hpp"
 
-#include <cmath>
-#include <cstdlib>
-#include <cstring>
+#include <cstdint>
+#include <string>
 #include <vector>
 
 struct ID3D11Device;
 struct ID3D11DeviceContext;
 
 namespace bcn {
+
+static constexpr int kGameOffscreenSize = 256;
+static constexpr float kGameNonBlankMinSpread = 0.05f;
 
 inline const char* VariantArchTag() {
 #if defined(_WIN64) || defined(__x86_64__)
@@ -25,9 +30,9 @@ inline const char* VariantArchTag() {
 
 inline const char* VariantAppTitle() {
 #if defined(_WIN64) || defined(__x86_64__)
-    return "BCn Bench x64";
+    return "BCnBench x64";
 #else
-    return "BCn Bench x32";
+    return "BCnBench x32";
 #endif
 }
 
@@ -100,78 +105,33 @@ inline const char* VariantCapsFilename(GraphicsApi api = API_DX11) {
 inline const char* VariantWindowTitle(GraphicsApi api = API_DX11) {
 #if defined(_WIN64) || defined(__x86_64__)
     switch (api) {
-        case API_DX9:  return "BCn Bench x64 - Direct3D 9";
-        case API_DX12: return "BCn Bench x64 - Direct3D 12";
-        case API_GL:   return "BCn Bench x64 - OpenGL";
-        case API_VK:   return "BCn Bench x64 - Vulkan";
+        case API_DX9:  return "BCnBench x64 - Direct3D 9 (NFS Most Wanted)";
+        case API_DX12: return "BCnBench x64 - Direct3D 12 (AAA GPU-Driven)";
+        case API_GL:   return "BCnBench x64 - OpenGL (DOOM 2016 AZDO)";
+        case API_VK:   return "BCnBench x64 - Vulkan (DOOM Eternal)";
         case API_DX11:
-        default:       return "BCn Bench x64 - Direct3D 11";
+        default:       return "BCnBench x64 - Direct3D 11 (Naruto Storm 3)";
     }
 #else
     switch (api) {
-        case API_DX9:  return "BCn Bench x32 - Direct3D 9";
-        case API_DX12: return "BCn Bench x32 - Direct3D 12";
-        case API_GL:   return "BCn Bench x32 - OpenGL";
-        case API_VK:   return "BCn Bench x32 - Vulkan";
+        case API_DX9:  return "BCnBench x32 - Direct3D 9 (NFS Most Wanted)";
+        case API_DX12: return "BCnBench x32 - Direct3D 12 (AAA GPU-Driven)";
+        case API_GL:   return "BCnBench x32 - OpenGL (DOOM 2016 AZDO)";
+        case API_VK:   return "BCnBench x32 - Vulkan (DOOM Eternal)";
         case API_DX11:
-        default:       return "BCn Bench x32 - Direct3D 11";
+        default:       return "BCnBench x32 - Direct3D 11 (Naruto Storm 3)";
     }
 #endif
 }
 
-// Relaxed thresholds reflecting quantization & ASTC transcode precision on mobile/translation GPUs
-// Max-composed rules: BC5S (0.085) | BC5U (0.045) | BC4S/SNORM (0.04) | <=64x64 + sRGB (16/255) | sRGB (12/255) | <=64x64 (10/255) | odd (>=0.11) | base (6/255)
-// BC5 tiers are raised globally for the ASTC-transcode edge artifact (measured
-// max delta 0.0358 UNORM / 0.0714 SNORM through DXVM->ASTC; averages exact).
-inline float CaseThreshold(Fmt fmt, int w = 256, int h = 256, bool srgb = false) {
-    float limit = 6.0f / 255.0f;
-    switch (fmt) {
-        case FMT_BC4U:
-            limit = 0.02f;
-            break;
-        case FMT_BC5U:
-            limit = 0.045f;
-            break;
-        case FMT_BC4S:
-            limit = 0.04f;
-            break;
-        case FMT_BC5S:
-            limit = 0.085f;
-            break;
-        default:
-            limit = 6.0f / 255.0f;
-            break;
-    }
-    const bool isOdd = (w > 0 && h > 0) && (((w % 4) != 0) || ((h % 4) != 0)) &&
-                     fmt != FMT_BC4S && fmt != FMT_BC5S;
-    const bool isSmall = (w > 0 && h > 0 && w <= 64 && h <= 64);
-    if (isOdd) {
-        if (limit < 0.11f) limit = 0.11f; // transcode spikes at pattern discontinuities inside blocks for odd sizes (PanVK-validated)
-    }
-    if (isSmall) {
-        const float smallLim = 10.0f / 255.0f;
-        if (limit < smallLim) limit = smallLim;
-    }
-    if (srgb) {
-        const float srgbLim = isSmall ? (16.0f / 255.0f) : (12.0f / 255.0f);
-        if (limit < srgbLim) limit = srgbLim;
-    }
-    return limit;
-}
-
-inline float OddEdgeRingThreshold(Fmt fmt, int w, int h, bool srgb = false) {
-    float base = CaseThreshold(fmt, w, h, srgb);
-    return base > 0.14f ? base : 0.14f;
-}
-
 enum DiagFamily {
-    DIAG_BC1 = 0,
-    DIAG_BC2 = 1,
-    DIAG_BC3 = 2,
-    DIAG_BC4 = 3,
-    DIAG_BC5 = 4,
-    DIAG_BC6H = 5,
-    DIAG_BC7 = 6,
+    DIAG_BC1   = 0,
+    DIAG_BC2   = 1,
+    DIAG_BC3   = 2,
+    DIAG_BC4   = 3,
+    DIAG_BC5   = 4,
+    DIAG_BC6H  = 5,
+    DIAG_BC7   = 6,
     DIAG_COUNT = 7
 };
 
@@ -191,24 +151,35 @@ struct ApiCapabilities {
     std::string fmtCapsLabel[DIAG_COUNT];
     std::string capsClipboardReport;
 
-    // Vulkan Overview metadata (populated by ProbeCapabilitiesVk)
+    // Direct3D 9 (NFS Most Wanted) optional tier probes
+    bool dx9Sm3 = false;
+    bool dx9Ati2n = false;
+
+    // Direct3D 11 (Naruto Storm 3) optional tier probes
+    bool dx11Fl11_1 = false;
+
+    // Direct3D 12 (Modern AAA) optional modern features
+    bool dx12BindlessSm65 = false;
+    bool dx12AsyncCompute = false;
+    bool dx12EnhancedBarriers = false;
+    bool dx12VrsTier1 = false;
+    bool dx12MeshShader = false;
+
+    // Vulkan Overview + DOOM Eternal modern extensions
     std::string vkApiVersion;
     std::string vkDriverName;
     std::string vkDriverInfo;
     bool vkTexCompBC = false;
-    bool vkCustomBorderColor = false;
-    bool vkSamplerMirrorClamp = false;
-    bool vkDrawParams = false;
-    bool vkGeomShader = false;
-    bool vkTessShader = false;
     bool vkSamplerAniso = false;
-    bool vkPipelineStats = false;
+    bool vkTimelineSemaphores = false;
+    bool vkDescriptorIndexing = false;
+    bool vkDynamicRendering = false;
     std::string vkExtensionsList;
     int vkExtensionCount = 0;
     std::string vkLimitsText;
     std::string vkFeaturesText;
 
-    // OpenGL Overview metadata (populated by ProbeCapabilitiesGl)
+    // OpenGL Overview + DOOM 2016 AZDO extensions
     std::string glVendor;
     std::string glRenderer;
     std::string glVersion;
@@ -217,12 +188,10 @@ struct ApiCapabilities {
     bool glS3tc = false;
     bool glRgtc = false;
     bool glBptc = false;
-    bool glBaseVertex = false;
-    bool glBaseInstance = false;
-    bool glTessShader = false;
-    bool glGeomShader = false;
-    bool glPrimRestart = false;
-    bool glSnormOk = true; // false when signed RGTC sampling clamps negatives (Mesa llvmpipe/Zink)
+    bool glAzdoDsa = false;
+    bool glAzdoBufferStorage = false;
+    bool glAzdoMultiDrawIndirect = false;
+    bool glComputeShader = false;
     bool glIsSurfaceless = false;
     std::string glExtensionsList;
     int glExtensionCount = 0;
@@ -238,19 +207,6 @@ struct FormatDiagStats {
     float limit = 0.0f;
 };
 
-struct VerifyCase {
-    Fmt fmt;
-    bool srgb;
-    int w;
-    int h;
-    int mips;
-    int layers;
-    int depth;
-    int src_row_pitch_pad;
-    const char* name;
-    bool subrect_skipped;
-};
-
 struct VerifySummary {
     int pass = 0;
     int fail = 0;
@@ -262,235 +218,119 @@ struct VerifySummary {
     FormatDiagStats per_format[DIAG_COUNT]{};
     int not_run = 0;
     int info_skipped = 0;
+    double avg_frame_ms = 0.0;
 };
 
-inline int CalcMaxMips(int w, int h) {
-    int m = 1;
-    int dim = (w > h) ? w : h;
-    while (dim > 1) {
-        dim >>= 1;
-        m++;
-    }
-    return m;
-}
-
-inline std::vector<VerifyCase> VerificationCases(const Options& opt) {
-    std::vector<VerifyCase> all;
-    auto push = [&](Fmt fmt, bool srgb, int w, int h, int mips, int layers, int depth,
-                    int pad, const char* name, bool subrect_skipped) {
-        if (!FormatEnabled(opt, name)) return;
-        all.push_back({ fmt, srgb, w, h, mips, layers, depth, pad, name, subrect_skipped });
-    };
-
-    if (opt.quick) {
-        push(FMT_BC1, false, 256, 256, 1, 1, 1, 0, "BC1_UNORM", false);
-        push(FMT_BC3, false, 256, 256, 1, 1, 1, 0, "BC3_UNORM", false);
-        push(FMT_BC5U, false, 256, 256, 1, 1, 1, 0, "BC5_UNORM", false);
-        push(FMT_BC7, false, 256, 256, 1, 1, 1, 0, "BC7_UNORM", false);
-        return all;
-    }
-
-    // 8-bit UNORM & SRGB matrix (Task 3 & 4)
-    push(FMT_BC1, false, 256, 256, 1, 1, 1, 0, "BC1_UNORM", false);
-    push(FMT_BC1, true,  256, 256, 1, 1, 1, 0, "BC1_SRGB",  false);
-    push(FMT_BC2, false, 256, 256, 1, 1, 1, 0, "BC2_UNORM", false);
-    push(FMT_BC2, true,  256, 256, 1, 1, 1, 0, "BC2_SRGB",  false);
-    push(FMT_BC3, false, 256, 256, 1, 1, 1, 0, "BC3_UNORM", false);
-    push(FMT_BC3, true,  256, 256, 1, 1, 1, 0, "BC3_SRGB",  false);
-    push(FMT_BC7, false, 256, 256, 1, 1, 1, 0, "BC7_UNORM", false);
-    push(FMT_BC7, true,  256, 256, 1, 1, 1, 0, "BC7_SRGB",  false);
-
-    // BC4 / BC5 UNORM & SNORM (Task 5)
-    push(FMT_BC4U, false, 256, 256, 1, 1, 1, 0, "BC4_UNORM", false);
-    push(FMT_BC4S, false, 256, 256, 1, 1, 1, 0, "BC4_SNORM", false);
-    push(FMT_BC5U, false, 256, 256, 1, 1, 1, 0, "BC5_UNORM", false);
-    push(FMT_BC5S, false, 256, 256, 1, 1, 1, 0, "BC5_SNORM", false);
-
-    // Sizes, mip chains, arrays, 3D, pitch & subrect (Task 6)
-    push(FMT_BC1, false, 256, 256, 9, 1, 1, 0,  "BC1_mips9",        false);
-    push(FMT_BC1, false,   1,   1, 1, 1, 1, 0,  "BC1_1x1",          false);
-    push(FMT_BC1, false,   2,   2, 1, 1, 1, 0,  "BC1_2x2",          false);
-    push(FMT_BC1, false,   7,   3, 1, 1, 1, 0,  "BC1_7x3",          false);
-    push(FMT_BC1, false,  15,  17, 1, 1, 1, 0,  "BC1_15x17",        false);
-    push(FMT_BC1, false, 130,  66, 1, 1, 1, 0,  "BC1_130x66",       false);
-    push(FMT_BC3, false,  64,  64, 1, 2, 1, 0,  "BC3_array2",       false);
-    push(FMT_BC1, false,  64,  64, 1, 1, 2, 0,  "BC1_3d2",          false);
-    push(FMT_BC3, false,  64,  64, 1, 1, 1, 64, "BC3_padded_pitch", false);
-    push(FMT_BC3, false,  64,  64, 1, 1, 1, 0,  "BC3_subrect",      true);
-
-    // Memory-heavy 2048x2048 at the end
-    push(FMT_BC1, false, 2048, 2048, 1, 1, 1, 0, "BC1_2048", false);
-
-    return all;
-}
-
-inline const char* PsSource() {
-    return R"(
-cbuffer VerifyCB : register(b0) {
-    uint2 texSize;
-    uint mode;
-    uint slice;
-    float sliceW;
-    float3 _pad;
+enum GameCaseKind {
+    GCASE_OPTIONAL_FEATURE = 0, // Optional modern feature pass; SKIP with safe fallback if missing
+    GCASE_BCN_SHADER_PASS  = 1  // Integrated BCn texture pass compared against live RGBA8 reference
 };
 
-Texture2D<float4> tex2d : register(t0);
-Texture2DArray<float4> texArr : register(t1);
-Texture3D<float4> tex3d : register(t2);
-SamplerState sampPoint : register(s0);
-
-struct VSOut {
-    float4 pos : SV_POSITION;
-    nointerpolation uint tag : TEXCOORD0;
+struct GameCaseSpec {
+    GraphicsApi api = API_DX11;
+    const char* caseName = "";
+    const char* fmt = "";
+    const char* vke = "";
+    GameCaseKind kind = GCASE_BCN_SHADER_PASS;
+    GameMaterialSlot matSlot = GMAT_BASE_BC1;
+    TexMode texMode = MODE_BC1;
+    int diagFmt = DIAG_BC1; // -1 if pure pipeline/feature pass
+    float maxDeltaLimit = 0.06f;
+    bool requiredByApi = true;     // false for optional features or structurally absent formats
+    bool runInQuickMode = true;
+    const char* fallbackNote = "";
 };
 
-VSOut VSMain(uint vid : SV_VertexID) {
-    VSOut o;
-    float2 uv = float2((vid << 1) & 2, vid & 2);
-    o.pos = float4(uv * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f), 0.0f, 1.0f);
-    o.tag = vid;
-    return o;
-}
+std::vector<GameCaseSpec> GameSuiteCases(GraphicsApi api, const Options& opt);
+void EstimateGameSuiteTotals(const Options& opt, GraphicsApi api, int* outTotal, int perFmt[DIAG_COUNT]);
 
-float4 PSMain(VSOut input) : SV_TARGET {
-    float2 size = float2(texSize);
-    float2 uv = (floor(input.pos.xy) + 0.5f) / size;
-    if (mode == 1u) {
-        return texArr.SampleLevel(sampPoint, float3(uv, (float)slice), 0.0f);
-    }
-    if (mode == 2u) {
-        return tex3d.SampleLevel(sampPoint, float3(uv, sliceW), 0.0f);
-    }
-    return tex2d.SampleLevel(sampPoint, uv, 0.0f);
-}
-)";
-}
+struct GamePassEval {
+    bool ok = false;
+    bool blankRef = false;
+    float rawMin = 0.0f;
+    float rawMax = 0.0f;
+    float maxDelta = 0.0f;
+    std::string checksumToken;
+    std::string reason;
+};
 
-inline int DiagFamilyFromFmt(Fmt fmt) {
-    switch (fmt) {
-        case FMT_BC1:   return DIAG_BC1;
-        case FMT_BC2:   return DIAG_BC2;
-        case FMT_BC3:   return DIAG_BC3;
-        case FMT_BC4U:
-        case FMT_BC4S:  return DIAG_BC4;
-        case FMT_BC5U:
-        case FMT_BC5S:  return DIAG_BC5;
-        case FMT_BC6HU:
-        case FMT_BC6HS: return DIAG_BC6H;
-        case FMT_BC7:   return DIAG_BC7;
-        default:        return -1;
-    }
-}
+// Pure evaluation of GPU offscreen RGBA8 uint8 readback against RGBA8 reference frame
+GamePassEval EvaluateGamePassFrame(const uint8_t* refRgba,
+                                   const uint8_t* testRgba,
+                                   int w, int h,
+                                   float maxDeltaLimit);
 
-inline void EstimateVerificationTotals(const Options& opt, GraphicsApi api,
-                                       int* outTotal, int perFmt[DIAG_COUNT]) {
-    if (perFmt) {
-        for (int i = 0; i < DIAG_COUNT; i++) perFmt[i] = 0;
-    }
-    int total = 0;
-    if (opt.sim.empty()) {
-        auto cases = VerificationCases(opt);
-        for (const auto& vc : cases) {
-            total++;
-            int df = DiagFamilyFromFmt(vc.fmt);
-            if (perFmt && df >= 0 && df < DIAG_COUNT) perFmt[df]++;
-        }
-        if (!opt.quick) {
-            if (api == API_DX11 || api == API_DX12 || api == API_GL || api == API_VK) {
-                if (FormatEnabled(opt, "BC1_RGB")) {
-                    total++;
-                    if (perFmt) perFmt[DIAG_BC1]++;
-                }
-                const int bc6Pos = 9;
-                const int bc6Neg = 3;
-                if (FormatEnabled(opt, "BC6H_UF16")) {
-                    total += bc6Pos;
-                    if (perFmt) perFmt[DIAG_BC6H] += bc6Pos;
-                }
-                if (FormatEnabled(opt, "BC6H_SF16")) {
-                    total += bc6Pos + bc6Neg;
-                    if (perFmt) perFmt[DIAG_BC6H] += bc6Pos + bc6Neg;
-                }
-            }
-            if (FormatEnabled(opt, "viewformat_dual")) {
-                total++;
-                if (perFmt) perFmt[DIAG_BC1]++;
-            }
-            if (FormatEnabled(opt, "srgb_vs_unorm")) {
-                total++;
-                if (perFmt) perFmt[DIAG_BC1]++;
-            }
-            if (FormatEnabled(opt, "lifecycle")) {
-                total++;
-                if (perFmt) perFmt[api == API_DX9 ? DIAG_BC3 : DIAG_BC7]++;
-            }
-            if (FormatEnabled(opt, "image_to_image")) {
-                total++;
-                if (perFmt) perFmt[DIAG_BC1]++;
-            }
-            if (FormatEnabled(opt, "capability")) total++;
-            const char* noCourt = std::getenv("BCNBENCH_NO_COURTYARD");
-            if (!noCourt || std::strcmp(noCourt, "1") != 0) {
-                const struct { const char* name; int df; } kCourt[] = {
-                    { "courtyard_bc1", DIAG_BC1 },
-                    { "courtyard_bc3", DIAG_BC3 },
-                    { "courtyard_bc5", DIAG_BC5 },
-                    { "courtyard_bc7", DIAG_BC7 },
-                };
-                for (const auto& c : kCourt) {
-                    if (opt.formats.empty() || FormatEnabled(opt, c.name) || FormatEnabled(opt, "courtyard")) {
-                        total++;
-                        if (perFmt) perFmt[c.df]++;
-                    }
-                }
-            }
-        }
-        // Account for DXVK / VKD3D / Native GL / Native VK workload & PanProbe rows
-        if (api == API_DX9) total += opt.quick ? 1 : 17;
-        else if (api == API_DX12) total += opt.quick ? 2 : 25;
-        else if (api == API_GL || api == API_VK) total += opt.quick ? 1 : 8;
-        else total += opt.quick ? 1 : 22;
-    } else {
-        auto isOnlyPanProbeToken = [&]() -> bool {
-            if (opt.quick) return false;
-            std::string tok = opt.sim;
-            while (!tok.empty() && tok.front() == ' ') tok.erase(tok.begin());
-            while (!tok.empty() && tok.back() == ' ') tok.pop_back();
-            int p = ParseSimPhaseToken(tok);
-            return (p == 100) || (p == PanProbePhaseForApi(api));
-        };
-        if (isOnlyPanProbeToken()) {
-            total = (api == API_DX9) ? 5 : 7;
-        } else if (api == API_GL || api == API_VK) {
-            total = 8;
-        } else {
-            total = (api == API_DX12) ? 25 : ((api == API_DX11) ? 22 : 17);
-        }
-    }
-    if (outTotal) *outTotal = total;
-}
+std::string FormatGameChecksumToken(const uint8_t* rgba, int w, int h);
 
-int RunVerification(ID3D11Device* dev, ID3D11DeviceContext* ctx,
-                    const Options& opt, const char* out_path,
+ResultRow MakeGamePassResultRow(const GameCaseSpec& spec,
+                                const char* modeLabel,
+                                const GamePassEval& eval,
+                                int ms);
+
+ResultRow MakeGameSkippedRow(const GameCaseSpec& spec,
+                             const char* modeLabel,
+                             const char* reason,
+                             const char* note = "",
+                             int ms = 0);
+
+ResultRow MakeGameFeaturePassRow(const GameCaseSpec& spec,
+                                 const char* modeLabel,
+                                 const char* note,
+                                 int ms);
+
+ResultRow MakeGameFailedRow(const GameCaseSpec& spec,
+                            const char* modeLabel,
+                            const char* reason,
+                            int ms = 0);
+
+bool WriteGameFailPngPair(const char* dumpDir,
+                          GraphicsApi api,
+                          const char* archTag,
+                          const char* caseName,
+                          const uint8_t* gpuRgba,
+                          const uint8_t* refRgba,
+                          int w, int h,
+                          std::string* outGpuPath = nullptr,
+                          std::string* outRefPath = nullptr);
+
+void ProbeCapabilitiesDx11(ApiCapabilities* out);
+
+struct Dx11GameContext {
+    void* impl = nullptr;
+
+    bool Init(void* renderHwnd, int w, int h, uint32_t texSeed,
+              const ApiCapabilities& caps, std::string* errOut = nullptr,
+              ShaderDiagLog* diagOut = nullptr);
+    bool HasMode(TexMode mode) const;
+    const char* ActivePipelineLabel() const;
+    int DrawCallsPerFrame() const;
+    int TriangleCount() const;
+    void Resize(int w, int h);
+    void RenderFrame(float dt, float sceneTimeSec, TexMode activeMode);
+    void Shutdown();
+};
+
+int RunGameSuiteDx9(const Options& opt, const char* out_path,
                     VerifySummary* summary_out = nullptr,
                     VerifyProgressTracker* progress = nullptr);
 
-int RunVerificationDx9(const Options& opt, const char* out_path,
-                       VerifySummary* summary_out = nullptr,
-                       VerifyProgressTracker* progress = nullptr);
+int RunGameSuiteDx11(ID3D11Device* dev, ID3D11DeviceContext* ctx,
+                     const Options& opt, const char* out_path,
+                     VerifySummary* summary_out = nullptr,
+                     VerifyProgressTracker* progress = nullptr);
 
-int RunVerificationDx12(const Options& opt, const char* out_path,
-                        VerifySummary* summary_out = nullptr,
-                        VerifyProgressTracker* progress = nullptr);
+int RunGameSuiteDx12(const Options& opt, const char* out_path,
+                     VerifySummary* summary_out = nullptr,
+                     VerifyProgressTracker* progress = nullptr);
 
-int RunVerificationGl(const Options& opt, const char* out_path,
-                      VerifySummary* summary_out = nullptr,
-                      VerifyProgressTracker* progress = nullptr,
-                      const ApiCapabilities* cachedCaps = nullptr);
+int RunGameSuiteGl(const Options& opt, const char* out_path,
+                   VerifySummary* summary_out = nullptr,
+                   VerifyProgressTracker* progress = nullptr,
+                   const ApiCapabilities* cachedCaps = nullptr);
 
-int RunVerificationVk(const Options& opt, const char* out_path,
-                      VerifySummary* summary_out = nullptr,
-                      VerifyProgressTracker* progress = nullptr,
-                      const ApiCapabilities* cachedCaps = nullptr);
+int RunGameSuiteVk(const Options& opt, const char* out_path,
+                   VerifySummary* summary_out = nullptr,
+                   VerifyProgressTracker* progress = nullptr,
+                   const ApiCapabilities* cachedCaps = nullptr);
 
 } // namespace bcn

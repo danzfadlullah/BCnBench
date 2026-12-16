@@ -1,0 +1,45 @@
+#version 450
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform SceneUbo {
+    mat4 viewProj;
+    vec4 camPosFog;
+    vec4 sunDir;
+    vec4 sunCol;
+    vec4 keyLightPos;
+    vec4 keyLightCol;
+    vec4 rimLightPos;
+    vec4 rimLightCol;
+    vec4 fogColor;
+    vec4 cullPlane;
+} uScene;
+
+struct BatchInfo {
+    mat4 model;
+    vec4 bounds;
+    vec4 tint;
+    vec4 param;
+    uvec4 drawMeta;
+};
+
+layout(std140, set = 0, binding = 1) buffer BatchTable {
+    BatchInfo batches[64];
+} uBatches;
+
+layout(std430, set = 0, binding = 2) buffer IndirectOut {
+    uint words[320];
+} uIndirect;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    BatchInfo b = uBatches.batches[idx];
+    vec3 toObj = b.bounds.xyz - uScene.camPosFog.xyz;
+    float fwd = dot(toObj, uScene.cullPlane.xyz);
+    uint visible = (fwd + b.bounds.w > -2.0) ? 1u : 0u;
+    uint base = idx * 5u;
+    uIndirect.words[base + 0u] = b.drawMeta.x;
+    uIndirect.words[base + 1u] = visible;
+    uIndirect.words[base + 2u] = b.drawMeta.y;
+    uIndirect.words[base + 3u] = 0u;
+    uIndirect.words[base + 4u] = 0u;
+}

@@ -90,14 +90,17 @@ int main() {
     {
         bcn::ReportInfo rep;
         rep.platformLabel = "Host Unit Test";
-        rep.sceneName = "Temple Courtyard (Game Scene)";
+        rep.gamePipelineName = "DOOM Eternal [id Tech 7]";
         rep.gpuName = "Test GPU";
-        rep.driverDetail = "Direct3D 11 (FL 11_0)";
+        rep.driverDetail = "Vulkan 1.3 (id Tech 7)";
         rep.driverVersion = "31.0.101.5555";
-        rep.shaderModel = "SM5.0 (FL 11_0)";
-        rep.presentInterval = 1;
+        rep.shaderModel = "SPIR-V 1.5";
+        rep.resolution = 512;
+        rep.activeMode = bcn::MODE_BC5;
+        rep.liveFps = 144.0;
+        rep.liveOnePercentLowFps = 118.0;
         rep.textureSeed = 0xBC702026u;
-        rep.sceneChecksum = "courtyard@10s_RAW RGBA8:avg_rgba=0.250,0.300,0.350,1.000#deadbeef";
+        rep.sceneChecksum = "doom_et_normal_bc5:avg_rgba=0.250,0.300,0.350,1.000#deadbeef";
         rep.benchDone = true;
         rep.benchFps[bcn::MODE_BC5] = 120.0;
         bcn::FormatTelemetrySummary bc5Sum{};
@@ -125,15 +128,18 @@ int main() {
         ifs.close();
         std::remove(repPath);
 
-        assert(txt.find("Temple Courtyard (Game Scene)") != std::string::npos);
+        assert(txt.find("BCnBench Real-Game Pipeline Report (Host Unit Test)") != std::string::npos);
+        assert(txt.find("Game Pipeline : DOOM Eternal [id Tech 7]") != std::string::npos);
         assert(txt.find("31.0.101.5555") != std::string::npos);
-        assert(txt.find("SM5.0 (FL 11_0)") != std::string::npos);
+        assert(txt.find("SPIR-V 1.5") != std::string::npos);
+        assert(txt.find("Resolution    : 512x512") != std::string::npos);
         assert(txt.find("0xBC702026") != std::string::npos);
-        assert(txt.find("Present Int   : 1") != std::string::npos);
+        assert(txt.find("Active Mode   : BC5 (Normal)") != std::string::npos);
+        assert(txt.find("Live FPS      : 144") != std::string::npos);
         assert(txt.find("RGBA8 (kept)") != std::string::npos);
         assert(txt.find("BC5_UNORM") != std::string::npos);
         assert(txt.find("No Score") != std::string::npos);
-        assert(txt.find("courtyard@10s_RAW RGBA8") != std::string::npos);
+        assert(txt.find("doom_et_normal_bc5") != std::string::npos);
         std::printf("PASS: WriteBenchmarkReport\n");
     }
 

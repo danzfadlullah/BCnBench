@@ -100,17 +100,17 @@ int main() {
     }
     {
         bcn::ResultRow r{};
-        r.case_name = "sim_phase1_heap_1m";
-        r.fmt = "CBV_SRV_UAV_1M";
-        r.vke = "DescriptorHeap";
-        r.mode = "compute";
-        r.w = 1000000;
-        r.h = 1;
+        r.case_name = "aaa_sm65_bindless_cull";
+        r.fmt = "SM65_BINDLESS_CULL";
+        r.vke = "ExecuteIndirect_AsyncCompute";
+        r.mode = "DX12";
+        r.w = 256;
+        r.h = 256;
         r.not_run = true;
-        r.reason = "dx12_heavy_not_enabled";
-        r.note = "phase0_uab_limit=1000000";
+        r.reason = "optional_feature_pending";
+        r.note = "fallback_static_root";
         std::string s = bcn::FormatResult(r);
-        assert(s.find("not_run=1 reason=dx12_heavy_not_enabled") != std::string::npos);
+        assert(s.find("not_run=1 reason=optional_feature_pending") != std::string::npos);
         assert(s.find("skipped=") == std::string::npos);
         assert(s.find("ok=") == std::string::npos);
         // not_run rows do not set required_skipped so summary stays exit=0

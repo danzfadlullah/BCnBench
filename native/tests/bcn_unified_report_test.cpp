@@ -1,5 +1,6 @@
-// Host unit tests for bcn_unified_report: engage parser, incremental writer, unified aggregator, and DX9/DX11 offline schemas
+// Host unit tests for bcn_unified_report: engage parser, incremental writer, unified aggregator, and real-game unavailable schemas
 #include "../bcn_unified_report.hpp"
+#include "../bcn_bench_verify.hpp"
 
 #include <cassert>
 #include <cstdio>
@@ -38,7 +39,7 @@ int main() {
         assert(line.find("config_env=1") != std::string::npos);
     }
 
-    // 2. Engage log parser: GPL not supported (DXVM/Mali path)
+    // 2. Engage log parser: GPL not supported
     {
         const std::string logNoGpl =
             "info:  DXVK: v2.3.1\n"
@@ -71,26 +72,25 @@ int main() {
         {
             bcn::IncrementalResultWriter w;
             assert(w.Open(tmpPath));
-            w.WriteLine("BCn Bench x64 1.0.0 api=dx11 adapter=TestGPU");
-            w.WriteLine("RESULT case=sim_d11_phase1_deferred_ctx fmt=DEFERRED_CMDLIST vke=FinishCommandList size=64x64 mips=1 layers=1 mode=dxvk raw=0.000..1.000 ok=1 max_delta=0.0000 limit=0.0200 ms=2");
+            w.WriteLine("BCnBench x64 api=dx11 adapter=TestGPU");
+            w.WriteLine("RESULT case=naruto_celramp_bc7 fmt=BC7_UNORM vke=BC7_CelRampLUT_HeroToon size=256x256 mips=1 layers=1 mode=DX11 raw=0.040..0.980 ok=1 max_delta=0.0110 limit=0.0500 ms=14");
 
-            // Read while writer is still open to verify incremental flush!
             std::ifstream ifs(tmpPath, std::ios::binary);
             assert(ifs.is_open());
             std::ostringstream oss;
             oss << ifs.rdbuf();
             std::string partial = oss.str();
-            assert(partial.find("sim_d11_phase1_deferred_ctx") != std::string::npos);
+            assert(partial.find("naruto_celramp_bc7") != std::string::npos);
         }
         std::remove(tmpPath);
     }
 
-    // 5. ParseApiResultText: crashed subprocess mid-run preserves incremental rows
+    // 5. ParseApiResultText across all 5 game engines + crashed subprocess handling
     {
         const std::string partialCrash =
-            "BCn Bench x64 1.0.0 api=dx9 adapter=Mali-G615\r\n"
-            "RESULT case=sim_d9_phase1_ffp_sm3 fmt=DX9_FFP_SM3 vke=VS30 size=64x64 mips=1 layers=1 mode=dxvk raw=0.000..1.000 ok=1 max_delta=0.0000 limit=0.0200 ms=4\r\n"
-            "RESULT case=sim_d9_phase4_dx9ex_intz fmt=DX9EX_INTZ vke=FOURCC_INTZ size=64x64 mips=1 layers=1 mode=dxvk skipped=1 reason=dx9_vendor_format_unsupported\r\n";
+            "BCnBench x64 api=dx9 adapter=Mali-G615\r\n"
+            "RESULT case=nfsmw_carpaint_bc1 fmt=BC1_UNORM vke=DXT1_CarPaint_Cubemap size=256x256 mips=1 layers=1 mode=DX9 raw=0.020..0.950 ok=1 max_delta=0.0180 limit=0.0600 ms=12\r\n"
+            "RESULT case=nfsmw_livery_bc7 fmt=BC7_UNORM vke=DX9_NO_BC7_STRUCTURAL size=256x256 mips=1 layers=1 mode=DX9 skipped=1 reason=dx9_no_bc7\r\n";
 
         bcn::ParsedApiResult rDx9 = bcn::ParseApiResultText("DX9", partialCrash, true, true, -1073741819);
         assert(rDx9.processDied);
@@ -98,38 +98,59 @@ int main() {
         assert(rDx9.pass == 1);
         assert(rDx9.skipped == 1);
         assert(rDx9.adapterName == "Mali-G615");
+        assert(rDx9.gameTitle.find("NFS: Most Wanted") != std::string::npos);
 
         const std::string okDx11 =
-            "BCn Bench x64 1.0.0 api=dx11 adapter=Mali-G615\r\n"
+            "BCnBench x64 api=dx11 adapter=Mali-G615\r\n"
             "ENGAGE api=dx11 log=1 dxvk_ver=v2.4.1 gpl=not_supported desc_buf=0 config_env=1 dev=Mali-G615\r\n"
-            "RESULT case=sim_d11_phase7_pipeline_burst fmt=D3D11_PIPE_BURST vke=ColdWarm size=64x64 mips=1 layers=1 mode=dxvk raw=0.000..1.000 ok=1 max_delta=0.0000 limit=0.0200 note=cold_ms=145,warm_ms=12 ms=158\r\n"
-            "SUMMARY pass=15 fail=0 skipped=1 limited=0 uploads=16 exit=0\r\n";
+            "RESULT case=naruto_fl11_1_outline fmt=FL11_1_OUTLINE vke=InvertedHull_PCFShadow size=256x256 mips=1 layers=1 mode=DX11 raw=0.000..1.000 ok=1 max_delta=0.0000 limit=0.0500 ms=6\r\n"
+            "RESULT case=naruto_celramp_bc7 fmt=BC7_UNORM vke=BC7_CelRampLUT_HeroToon size=256x256 mips=1 layers=1 mode=DX11 raw=0.040..0.980 ok=1 max_delta=0.0110 limit=0.0500 ms=15\r\n"
+            "SUMMARY pass=2 fail=0 skipped=0 limited=0 uploads=2 exit=0\r\n";
         bcn::ParsedApiResult rDx11 = bcn::ParseApiResultText("DX11", okDx11, true, true, 0);
         assert(!rDx11.processDied);
         assert(rDx11.hasSummary);
-        assert(rDx11.pass == 15);
+        assert(rDx11.pass == 2);
+        assert(rDx11.featuresNote.find("naruto_fl11_1_outline=PASS(6ms)") != std::string::npos);
+        assert(rDx11.gameDigestNote.find("naruto_celramp_bc7=PASS(15ms,0.0110)") != std::string::npos);
 
-        const std::string okDx12 =
-            "BCn Bench x64 1.0.0 api=dx12 adapter=Mali-G615\r\n"
-            "RESULT case=sim_phase8_raytracing fmt=RAYTRACING_TIER vke=RaytracingTier size=1x1 mips=1 layers=1 mode=probe skipped=1 reason=raytracing_not_supported\r\n"
-            "RESULT case=sim_phase9_wave_ops fmt=WAVE_OPS_SM65 vke=WaveActiveSum size=64x1 mips=1 layers=1 mode=compute not_run=1 reason=dx12_prereq_pending\r\n"
-            "SUMMARY pass=70 fail=0 skipped=8 limited=0 uploads=20 exit=0\r\n";
-        bcn::ParsedApiResult rDx12 = bcn::ParseApiResultText("DX12", okDx12, true, true, 0);
-        assert(!rDx12.processDied);
-        assert(rDx12.notRun == 1);
+        const std::string okVk =
+            "BCnBench x64 api=vk adapter=RADV POLARIS10\r\n"
+            "RESULT case=doom_et_dynamic_rendering fmt=VK_DYNAMIC_RENDERING vke=KHR_DynamicRendering size=256x256 mips=1 layers=1 mode=VK skipped=1 reason=fallback_vk_renderpass\r\n"
+            "RESULT case=doom_et_plasma_bc6h fmt=BC6H_UF16 vke=BC6H_ArgentPlasma_HDR size=256x256 mips=1 layers=1 mode=VK raw=0.010..0.990 ok=0 max_delta=0.1400 limit=0.0800 reason=game_delta_exceeded ms=21\r\n"
+            "SUMMARY pass=0 fail=1 skipped=1 limited=0 uploads=1 exit=1\r\n";
+        bcn::ParsedApiResult rVk = bcn::ParseApiResultText("VK", okVk, true, true, 1);
+        assert(!rVk.processDied);
+        assert(rVk.layerName == "Native-VK");
+        assert(rVk.gameTitle.find("DOOM Eternal") != std::string::npos);
+        assert(rVk.featuresNote.find("doom_et_dynamic_rendering=SKIP(fallback_vk_renderpass)") != std::string::npos);
+        assert(rVk.gameDigestNote.find("doom_et_plasma_bc6h=FAIL(game_delta_exceeded,21ms,0.1400)") != std::string::npos);
 
-        std::string unified = bcn::FormatUnifiedSuiteReport({ rDx9, rDx11, rDx12 }, "x64", true);
+        const std::string okGl =
+            "BCnBench x64 api=gl adapter=Mesa_GL45\r\n"
+            "RESULT case=doom16_azdo_dsa_mdi fmt=GL45_AZDO_DSA_MDI vke=DSA_PersistentMap_MDI size=256x256 mips=1 layers=1 mode=GL raw=0.000..1.000 ok=1 max_delta=0.0000 limit=0.0500 ms=9\r\n"
+            "RESULT case=doom16_uac_pbr_bc7 fmt=BC7_UNORM vke=BPTC_UNORM_MegaTex_PBR size=256x256 mips=1 layers=1 mode=GL raw=0.030..0.960 ok=1 max_delta=0.0130 limit=0.0500 ms=11\r\n"
+            "SUMMARY pass=2 fail=0 skipped=0 limited=0 uploads=2 exit=0\r\n";
+        bcn::ParsedApiResult rGl = bcn::ParseApiResultText("GL", okGl, true, true, 0);
+        assert(rGl.layerName == "Native-GL");
+        assert(rGl.gameTitle.find("DOOM (2016)") != std::string::npos);
+        assert(rGl.featuresNote.find("doom16_azdo_dsa_mdi=PASS(9ms)") != std::string::npos);
+        assert(rGl.gameDigestNote.find("doom16_uac_pbr_bc7=PASS(11ms,0.0130)") != std::string::npos);
+
+        std::string unified = bcn::FormatUnifiedSuiteReport({ rDx9, rDx11, rVk, rGl }, "x64", false);
         assert(IsPure7BitAscii(unified));
         assert(unified.find("[DXVK-DX9]") != std::string::npos);
         assert(unified.find("[DXVK-DX11]") != std::string::npos);
-        assert(unified.find("[VKD3D-DX12]") != std::string::npos);
+        assert(unified.find("[Native-VK]") != std::string::npos);
+        assert(unified.find("[Native-GL]") != std::string::npos);
+        assert(unified.find("Features  :") != std::string::npos);
+        assert(unified.find("GamePasses:") != std::string::npos);
         assert(unified.find("FAIL_PROCESS_DIED") != std::string::npos);
         assert(unified.find("PARTIAL_PROCESS_DIED") != std::string::npos);
         assert(unified.find("apis_died=1") != std::string::npos);
         assert(unified.find("exit=1") != std::string::npos);
     }
 
-    // 6. All-passing Unified Report yields ALL_OK / PASS_WITH_INFO_SKIPS and exit=0
+    // 6. All-passing Unified Report yields PASS_WITH_INFO_SKIPS / exit=0
     {
         const std::string okRow = "SUMMARY pass=10 fail=0 skipped=2 limited=0 uploads=8 exit=0\r\n";
         bcn::ParsedApiResult a = bcn::ParseApiResultText("DX9", okRow, true, true, 0);
@@ -141,142 +162,71 @@ int main() {
         assert(unified.find("UNIFIED_SUMMARY pass=30 fail=0 skipped=6 not_run=0 apis_run=3 apis_died=0 exit=0") != std::string::npos);
     }
 
-    // 7. DX9 & DX11 device_unavailable offline schema emitters + --sim filter
+    // 7. AppendGameUnavailableRows across all 5 APIs (--full, --quick, --formats=)
     {
         char arg0[] = "BCnBench";
         char arg1[] = "--full";
         char* argv[] = { arg0, arg1 };
         bcn::Options opt = bcn::ParseOptions(2, argv);
 
-        int d9ReqSkip = 0, d9Total = 0;
-        bcn::AppendDx9DeviceUnavailableRows(opt, [&](const bcn::ResultRow& r, bool req) {
-            d9Total++;
-            if (req) d9ReqSkip++;
-            assert(r.skipped && r.reason == "device_unavailable");
-            assert(IsPure7BitAscii(bcn::FormatResult(r)));
-        });
-        assert(d9Total == 17);
-        assert(d9ReqSkip == 6); // D9-0, D9-1, D9-2 + Courtyard BC1/BC3/BC5 mandatory; D9-3..D9-6 + Courtyard BC7 optional
-
-        int d11ReqSkip = 0, d11Total = 0;
-        bcn::AppendDx11DeviceUnavailableRows(opt, [&](const bcn::ResultRow& r, bool req) {
-            d11Total++;
-            if (req) d11ReqSkip++;
-            assert(r.skipped && r.reason == "device_unavailable");
-            assert(IsPure7BitAscii(bcn::FormatResult(r)));
-        });
-        assert(d11Total == 24);
-        assert(d11ReqSkip == 9); // D11-0, D11-1, D11-2, D11-3 indirect, D11-6 dynmap + 4 Courtyard rows mandatory
-
-        int glTotal = 0, glCourt = 0, vkTotal = 0, vkCourt = 0;
-        bcn::AppendGlDeviceUnavailableRows(opt, [&](const bcn::ResultRow& r, bool req) {
-            glTotal++;
-            if (r.case_name.rfind("courtyard_bc", 0) == 0) {
-                glCourt++;
-                assert(!req);
-                assert(r.mode == "courtyard");
-            }
-            assert(r.skipped && r.reason == "device_unavailable");
-        });
-        bcn::AppendVkDeviceUnavailableRows(opt, [&](const bcn::ResultRow& r, bool req) {
-            vkTotal++;
-            if (r.case_name.rfind("courtyard_bc", 0) == 0) {
-                vkCourt++;
-                assert(!req);
-                assert(r.mode == "courtyard");
-            }
-            assert(r.skipped && r.reason == "device_unavailable");
-        });
-        assert(glTotal == 12 && glCourt == 4);
-        assert(vkTotal == 12 && vkCourt == 4);
-    }
-    {
-        char arg0[] = "BCnBench";
-        char arg1[] = "--sim=d9_4";
-        char* argv[] = { arg0, arg1 };
-        bcn::Options opt = bcn::ParseOptions(2, argv);
-        int cnt = 0;
-        bcn::AppendDx9DeviceUnavailableRows(opt, [&](const bcn::ResultRow& r, bool req) {
-            cnt++;
-            assert(!req); // D9-4 is informational
-            assert(r.case_name.find("phase4") != std::string::npos);
-        });
-        assert(cnt == 3);
-    }
-    {
-        char arg0[] = "BCnBench";
-        char arg1[] = "--sim=panprobe";
-        char* argv[] = { arg0, arg1 };
-        bcn::Options opt = bcn::ParseOptions(2, argv);
-        int d9Cnt = 0, d11Cnt = 0;
-        bcn::AppendDx9DeviceUnavailableRows(opt, [&](const bcn::ResultRow& r, bool req) {
-            d9Cnt++;
-            assert(!req);
-            assert(r.case_name.rfind("sim_d9_panprobe_", 0) == 0);
-        });
-        bcn::AppendDx11DeviceUnavailableRows(opt, [&](const bcn::ResultRow& r, bool req) {
-            d11Cnt++;
-            assert(!req);
-            assert(r.case_name.rfind("sim_d11_panprobe_", 0) == 0);
-        });
-        assert(d9Cnt == 5 && d11Cnt == 7);
+        struct ExpectCounts { bcn::GraphicsApi api; int total; int required; };
+        const ExpectCounts kFullExpect[] = {
+            { bcn::API_DX9,  5, 2 }, // BC1 & BC3 required; SM3, BC5, BC7 optional/informational
+            { bcn::API_DX11, 5, 4 }, // BC1/3/5/7 required; FL11_1 optional
+            { bcn::API_DX12, 7, 5 }, // BC1/3/5/6H/7 required; SM65 & EnhancedBarriers optional
+            { bcn::API_GL,   6, 0 }, // Optional info skips when GL unavailable
+            { bcn::API_VK,   7, 0 }, // Optional info skips when VK unavailable
+        };
+        for (const auto& exp : kFullExpect) {
+            int tot = 0, reqCnt = 0;
+            bcn::AppendGameUnavailableRows(exp.api, opt, [&](const bcn::ResultRow& r, bool req) {
+                tot++;
+                if (req) reqCnt++;
+                assert(r.skipped && r.reason == "device_unavailable");
+                assert(IsPure7BitAscii(bcn::FormatResult(r)));
+            });
+            assert(tot == exp.total);
+            assert(reqCnt == exp.required);
+        }
 
         char qArg1[] = "--quick";
         char* qArgv[] = { arg0, qArg1 };
         bcn::Options qOpt = bcn::ParseOptions(2, qArgv);
-        int qPp9 = 0, qPp11 = 0;
-        bcn::AppendDx9DeviceUnavailableRows(qOpt, [&](const bcn::ResultRow& r, bool) {
-            if (r.case_name.find("panprobe") != std::string::npos) qPp9++;
+        int q12Tot = 0;
+        bcn::AppendGameUnavailableRows(bcn::API_DX12, qOpt, [&](const bcn::ResultRow& r, bool) {
+            q12Tot++;
+            assert(r.skipped);
         });
-        bcn::AppendDx11DeviceUnavailableRows(qOpt, [&](const bcn::ResultRow& r, bool) {
-            if (r.case_name.find("panprobe") != std::string::npos) qPp11++;
+        assert(q12Tot == 4); // BC1, BC3, BC5, BC7 (no BC6H or optional features in quick mode)
+
+        char fArg1[] = "--formats=BC1_UNORM,BC7_UNORM";
+        char* fArgv[] = { arg0, fArg1 };
+        bcn::Options fOpt = bcn::ParseOptions(2, fArgv);
+        int f11Tot = 0;
+        bcn::AppendGameUnavailableRows(bcn::API_DX11, fOpt, [&](const bcn::ResultRow& r, bool) {
+            f11Tot++;
+            assert(r.fmt == "BC1_UNORM" || r.fmt == "BC7_UNORM");
         });
-        assert(qPp9 == 0 && qPp11 == 0);
-
-        const std::string ppResult =
-            "BCn Bench x64 1.0.0 api=dx11 arch=x64 adapter=Mali-G615 mode=full rt=auto\r\n"
-            "RESULT case=sim_d11_panprobe_draw_params fmt=PP_DRAW_PARAMS vke=BaseVertex_StartInst w=64 h=64 mips=1 layers=1 mode=dxvk raw_min=0.0000 raw_max=1.0000 max_delta=0.0000 limit=0.0400 ok=1 ms=2 note=inst_base\r\n"
-            "RESULT case=sim_d11_panprobe_bc_perf fmt=PP_BC_PERF vke=MipChain_ColdWarmBC w=64 h=64 mips=7 layers=1 mode=dxvk raw_min=0.0000 raw_max=1.0000 max_delta=0.0110 limit=0.0400 ok=1 ms=5 note=cold_3ms_warm_1ms\r\n"
-            "SUMMARY pass=2 fail=0 skipped=0 limited=0 uploads=2 exit=0\r\n";
-        bcn::ParsedApiResult p11 = bcn::ParseApiResultText("DX11", ppResult, true, true, 0);
-        assert(p11.panprobeNote.find("draw_params=PASS(2ms)") != std::string::npos);
-        assert(p11.panprobeNote.find("bc_perf=PASS(5ms)") != std::string::npos);
-        std::string unifiedPp = bcn::FormatUnifiedSuiteReport({ p11 }, "x64", false);
-        assert(IsPure7BitAscii(unifiedPp));
-        assert(unifiedPp.find("PanProbe  : draw_params=PASS(2ms) bc_perf=PASS(5ms)\r\n") != std::string::npos);
-
-        const std::string courtResult =
-            "BCn Bench x64 1.0.0 api=dx9 arch=x64 adapter=Mali-G615 mode=full rt=auto\r\n"
-            "RESULT case=courtyard_bc1 fmt=BC1_UNORM vke=BC1_RGBA_UNORM_BLOCK size=256x256 mips=1 layers=1 mode=courtyard raw=0.020..0.960 ok=1 max_delta=0.0190 limit=0.0600 ms=14\r\n"
-            "RESULT case=courtyard_bc3 fmt=BC3_UNORM vke=BC3_UNORM_BLOCK size=256x256 mips=1 layers=1 mode=courtyard raw=0.020..0.960 ok=0 max_delta=0.1200 limit=0.0600 reason=courtyard_delta_exceeded ms=18\r\n"
-            "RESULT case=courtyard_bc7 fmt=BC7_UNORM vke=BC7_UNORM_BLOCK size=256x256 mips=1 layers=1 mode=courtyard skipped=1 reason=dx9_unsupported_format\r\n"
-            "SUMMARY pass=1 fail=1 skipped=1 limited=0 uploads=3 exit=1\r\n";
-        bcn::ParsedApiResult pCourt = bcn::ParseApiResultText("DX9", courtResult, true, true, 1);
-        assert(pCourt.courtyardNote.find("bc1=PASS(14ms,0.0190)") != std::string::npos);
-        assert(pCourt.courtyardNote.find("bc3=FAIL(courtyard_delta_exceeded,18ms,0.1200)") != std::string::npos);
-        assert(pCourt.courtyardNote.find("bc7=SKIP(dx9_unsupported_format)") != std::string::npos);
-        std::string unifiedCourt = bcn::FormatUnifiedSuiteReport({ pCourt }, "x64", false);
-        assert(IsPure7BitAscii(unifiedCourt));
-        assert(unifiedCourt.find("Courtyard : bc1=PASS(14ms,0.0190) bc3=FAIL(courtyard_delta_exceeded,18ms,0.1200) bc7=SKIP(dx9_unsupported_format)\r\n") != std::string::npos);
+        assert(f11Tot == 2);
     }
 
-    // 8. Bug 1 regression: multi-word adapter names are preserved intact in RESULT -> Unified Report
+    // 8. Multi-word adapter name preservation in RESULT -> Unified Report
     {
         const std::string multiWordDx12 =
-            "BCn Bench x64 1.0.0 api=dx12 arch=x64 adapter=DXVM(Mali-G615 MC2) 0.5.10 mode=full rt=auto heavy=1\r\n"
-            "SUMMARY pass=20 fail=0 skipped=4 limited=0 uploads=10 exit=0\r\n";
+            "BCnBench x64 api=dx12 arch=x64 adapter=DXVM(Mali-G615 MC2) 0.5.10 mode=full\r\n"
+            "SUMMARY pass=7 fail=0 skipped=0 limited=0 uploads=5 exit=0\r\n";
         bcn::ParsedApiResult r12 = bcn::ParseApiResultText("DX12", multiWordDx12, true, true, 0);
         assert(r12.adapterName == "DXVM(Mali-G615 MC2) 0.5.10");
 
         const std::string multiWordNv =
-            "BCn Bench x64 1.0.0 api=dx11 arch=x64 adapter=NVIDIA GeForce RTX 4090 mode=quick rt=auto\r\n"
+            "BCnBench x64 api=dx11 arch=x64 adapter=NVIDIA GeForce RTX 4090 mode=quick\r\n"
             "SUMMARY pass=4 fail=0 skipped=0 limited=0 uploads=4 exit=0\r\n";
         bcn::ParsedApiResult r11 = bcn::ParseApiResultText("DX11", multiWordNv, true, true, 0);
         assert(r11.adapterName == "NVIDIA GeForce RTX 4090");
 
         const std::string quotedAdapter =
-            "BCn Bench x64 1.0.0 api=dx9 arch=x64 adapter=\"AMD Radeon RX 7900 XTX\" mode=full rt=auto\r\n"
-            "SUMMARY pass=10 fail=0 skipped=0 limited=0 uploads=10 exit=0\r\n";
+            "BCnBench x64 api=dx9 arch=x64 adapter=\"AMD Radeon RX 7900 XTX\" mode=full\r\n"
+            "SUMMARY pass=4 fail=0 skipped=1 limited=0 uploads=4 exit=0\r\n";
         bcn::ParsedApiResult r9 = bcn::ParseApiResultText("DX9", quotedAdapter, true, true, 0);
         assert(r9.adapterName == "AMD Radeon RX 7900 XTX");
 
@@ -287,7 +237,7 @@ int main() {
         assert(unified.find("Adapter   : AMD Radeon RX 7900 XTX\r\n") != std::string::npos);
     }
 
-    // 9. Bug 2 regression: strict "DXVK: v<digit>" match ignores "dxvk: Using ..." and prioritizes dxgi.log
+    // 9. Strict "DXVK: v<digit>" match & prioritized dxgi.log + d3d11.log merge
     {
         const std::string noisyLog =
             "info:  dxvk: Using DXVK_CONFIG environment variable\n"
@@ -310,7 +260,6 @@ int main() {
                << "info:  Graphics pipeline libraries not supported\n"
                << "info:  VK_EXT_descriptor_buffer: 0\n";
         }
-        // Prioritize dxgi.log before d3d11.log and verify merged fields
         bcn::DxvkEngageInfo merged = bcn::CollectDxvkEngageInfoFromPaths({ dxgiPath, d3d11Path });
         assert(merged.logFound);
         assert(merged.dxvkVersion == "v2.5.1");
@@ -320,34 +269,6 @@ int main() {
         assert(merged.foundConfigEnv);
         std::remove(dxgiPath);
         std::remove(d3d11Path);
-    }
-
-    // 10. Bug 3 regression: DX9 non-4px-aligned BCn CreateTexture rejection is informational skip, never FAIL
-    {
-        const int oddDims[5][2] = { {1, 1}, {2, 2}, {7, 3}, {15, 17}, {130, 66} };
-        for (const auto& d : oddDims) {
-            bcn::ResultRow r{};
-            r.case_name = "BC1_odd";
-            r.fmt = "BC1_UNORM";
-            r.vke = "BC1_RGBA_UNORM_BLOCK";
-            r.w = d[0];
-            r.h = d[1];
-            r.mode = "shader";
-            bool classified = bcn::TryClassifyDx9Non4pxBcSkip(d[0], d[1], r);
-            assert(classified);
-            assert(r.skipped);
-            assert(!r.known_limitation);
-            assert(r.reason == "dx9_non_4px_bcn_unsupported");
-            std::string formatted = bcn::FormatResult(r);
-            assert(IsPure7BitAscii(formatted));
-            assert(formatted.find("skipped=1 reason=dx9_non_4px_bcn_unsupported") != std::string::npos);
-            assert(formatted.find("ok=0") == std::string::npos);
-        }
-
-        // Multiple-of-4 failure must NOT be classified as non-4px skip
-        bcn::ResultRow aligned{};
-        assert(!bcn::TryClassifyDx9Non4pxBcSkip(256, 256, aligned));
-        assert(!aligned.skipped);
     }
 
     std::printf("PASS: bcn_unified_report_test\n");

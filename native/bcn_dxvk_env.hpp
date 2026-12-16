@@ -1,8 +1,15 @@
 // bcn_dxvk_env.hpp — DXVK environment configuration & log-path setup (Decision 4 & 6)
 #pragma once
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#else
+#include <cstdlib>
+#endif
 
 #include "bcn_options.hpp"
 #include "bcn_unified_report.hpp"
@@ -22,6 +29,7 @@ inline std::string DxvkLogFilenameForApi(GraphicsApi api) {
     }
 }
 
+#if defined(_WIN32)
 inline std::string CurrentExeLogPrefix() {
     char modPath[MAX_PATH] = {};
     DWORD len = GetModuleFileNameA(nullptr, modPath, MAX_PATH);
@@ -34,27 +42,13 @@ inline std::string CurrentExeLogPrefix() {
     return base;
 }
 
-// Clean-cache environment: never reuse shader/pipeline disk caches, so
-// every verification run starts from a cold cache. A stale or mismatched
-// disk cache (e.g. written under a different downstream driver identity)
-// otherwise silently poisons results - BC textures read back black with
-// no error anywhere, which looks exactly like a driver/transcode
-// regression. On by default (opt.clean_cache); --clean-cache=off opts out.
 inline void PrepareCleanCacheEnvironment(const Options& opt) {
     if (!opt.clean_cache) return;
-    // Mesa (PanVK/Zink/llvmpipe): disable the shader disk cache entirely.
     SetEnvironmentVariableA("MESA_SHADER_CACHE_DISABLE", "true");
-    // DXVK state cache: point at a dedicated empty directory under the
-    // exe so no state from earlier runs (different driver identities)
-    // can leak into this run.
     SetEnvironmentVariableA("DXVK_STATE_CACHE_PATH", ".\\BCnBench_CleanStateCache");
-    // vkd3d-proton pipeline library disk cache: same treatment.
     SetEnvironmentVariableA("VKD3D_SHADER_CACHE_PATH", ".\\BCnBench_CleanShaderCache");
 }
 
-// Configure DXVK_LOG_PATH / DXVK_LOG_LEVEL (always during verify) and
-// DXVK_CONFIG prefer-enable options (ONLY when opt.heavy / opt.dx12_heavy is set).
-// Must be invoked BEFORE creating the first Direct3D device.
 inline std::string PrepareDxvkVerifyEnvironment(const Options& opt, GraphicsApi api) {
     const char* staleLogs[] = {
         "BCnBench_DXVK_dx9.log", "BCnBench_DXVK_dx11.log", "BCnBench_VKD3D_dx12.log",
@@ -74,9 +68,6 @@ inline std::string PrepareDxvkVerifyEnvironment(const Options& opt, GraphicsApi 
     }
 
     std::string logFile = DxvkLogFilenameForApi(api);
-
-    // DXVK accepts a directory ("." writes <exe>_dxgi.log / <exe>_d3d9.log / <exe>_d3d11.log);
-    // vkd3d-proton accepts VKD3D_LOG_FILE + VKD3D_DEBUG=info.
     SetEnvironmentVariableA("DXVK_LOG_LEVEL", "info");
     SetEnvironmentVariableA("DXVK_LOG_PATH", ".");
 
@@ -86,7 +77,7 @@ inline std::string PrepareDxvkVerifyEnvironment(const Options& opt, GraphicsApi 
         SetEnvironmentVariableA("VKD3D_LOG_FILE", logFile.c_str());
     }
 
-    if (opt.heavy || opt.dx12_heavy) {
+    if (opt.full) {
         const char* cfg =
             "dxvk.enableGraphicsPipelineLibrary=True;"
             "dxvk.enableDescriptorBuffer=True;"
@@ -100,7 +91,6 @@ inline std::string PrepareDxvkVerifyEnvironment(const Options& opt, GraphicsApi 
     return logFile;
 }
 
-// Reads candidate DXVK/VKD3D log files in CWD and returns parsed engage diagnostics.
 inline DxvkEngageInfo CollectDxvkEngageInfo(GraphicsApi api) {
     std::vector<std::string> candidates;
     std::string exePfx = CurrentExeLogPrefix();
@@ -118,8 +108,6 @@ inline DxvkEngageInfo CollectDxvkEngageInfo(GraphicsApi api) {
         candidates.push_back("BCnBench_x32_d3d12.log");
         candidates.push_back("vkd3d-proton.log");
     } else {
-        // For D3D11, prioritize dxgi.log (which holds DXVK: v<ver> and Found device:)
-        // before d3d11.log (which holds pipeline library / descriptor buffer details).
         if (!exePfx.empty()) candidates.push_back(exePfx + "_dxgi.log");
         candidates.push_back("dxgi.log");
         candidates.push_back("BCnBench_x64_dxgi.log");
@@ -156,5 +144,15 @@ inline DxvkEngageInfo CollectDxvkEngageInfo(GraphicsApi api) {
 
     return CollectDxvkEngageInfoFromPaths(candidates);
 }
+#else
+inline void PrepareCleanCacheEnvironment(const Options& opt) {
+    if (!opt.clean_cache) return;
+    setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
+}
+
+inline DxvkEngageInfo CollectDxvkEngageInfo(GraphicsApi /*api*/) {
+    return DxvkEngageInfo{};
+}
+#endif
 
 } // namespace bcn

@@ -54,10 +54,10 @@ int main() {
     assert(sRecover.is_stalled(12000ull) == false);
 
     // 2. RecordCaseResult counts PASS, FAIL, SKIP, and ignores notRun
-    tracker.RecordCaseResult("BC1_mips9", bcn::DIAG_BC1, true, false, false, false, 15000ull);
-    tracker.RecordCaseResult("BC2_UNORM", bcn::DIAG_BC2, false, true, false, false, 15200ull);
-    tracker.RecordCaseResult("BC3_subrect", bcn::DIAG_BC3, false, false, true, false, 15400ull);
-    tracker.RecordCaseResult("sim_phase8_heap_1m", -1, false, false, false, true, 15600ull);
+    tracker.RecordCaseResult("naruto_arena_bc1", bcn::DIAG_BC1, true, false, false, false, 15000ull);
+    tracker.RecordCaseResult("nfsmw_vinyl_alpha_bc3", bcn::DIAG_BC2, false, true, false, false, 15200ull);
+    tracker.RecordCaseResult("aaa_foliage_decal_bc3", bcn::DIAG_BC3, false, false, true, false, 15400ull);
+    tracker.RecordCaseResult("aaa_sm65_bindless_cull", -1, false, false, false, true, 15600ull);
 
     bcn::VerifyProgressSnapshot sCounts = tracker.Snapshot(16000ull);
     assert(sCounts.completed_cases == 3);
@@ -98,18 +98,17 @@ int main() {
     assert(cliActive.find("DX11") != std::string::npos);
 
     // Default-threshold stall formatting: a single long driver call
-    // (cold PanVK pipeline compile) legitimately exceeds the old 12s
-    // threshold, so the default is now 45s (see bcn_verify_progress.hpp).
+    // cleanly exceeds short thresholds so default stall handling is verified.
     bcn::VerifyProgressTracker stallTracker;
     stallTracker.Start(2, "DX12", 105, perFmt, 1000ull, false, 1, 1);
-    stallTracker.BeginCase("sim_phase9_pso_cache_burst", bcn::DIAG_BC5, "pso_cold_3", 2000ull);
+    stallTracker.BeginCase("aaa_sm65_bindless_cull_pass", bcn::DIAG_BC5, "pso_cold_3", 2000ull);
     bcn::VerifyProgressSnapshot sStalled45 =
         stallTracker.Snapshot(2000ull + bcn::kDefaultVerifyStallMs);
     assert(sStalled45.is_stalled());
     std::string cliStall = bcn::FormatCliProgressLine(sStalled45, 2);
     assert(IsPureAsciiLine(cliStall));
     assert(cliStall.find("STALL 120.0s") != std::string::npos);
-    assert(cliStall.find("sim_phase9_pso_cache_b") != std::string::npos); // label truncated to 23 chars
+    assert(cliStall.find("aaa_sm65_bindless_cull_") != std::string::npos); // label truncated to 23 chars
 
     std::string cliFin = bcn::FormatCliProgressLine(sFin, 0);
     assert(IsPureAsciiLine(cliFin));
@@ -120,73 +119,58 @@ int main() {
     std::string cname, fmtStr;
     bool ok = false, failed = false, skipped = false, notRun = false;
     assert(bcn::ParseIncrementalResultLine(
-        "RESULT case=BC1_UNORM fmt=BC1_UNORM vke=BC1_RGBA_UNORM_BLOCK w=256 h=256 mips=1 layers=1 mode=shader raw_min=0.0000 raw_max=1.0000 max_delta=0.0118 limit=0.0235 ok=1 ms=4",
+        "RESULT case=naruto_arena_bc1 fmt=BC1_UNORM vke=BC1_RGBA_UNORM_BLOCK w=256 h=256 mips=1 layers=1 mode=DX11 raw_min=0.0000 raw_max=1.0000 max_delta=0.0118 limit=0.0600 ok=1 ms=4",
         &cname, &fmtStr, &ok, &failed, &skipped, &notRun));
-    assert(cname == "BC1_UNORM" && fmtStr == "BC1_UNORM");
+    assert(cname == "naruto_arena_bc1" && fmtStr == "BC1_UNORM");
     assert(ok && !failed && !skipped && !notRun);
     assert(bcn::MapDiagFamilyFromFmtStr(fmtStr) == bcn::DIAG_BC1);
 
     assert(bcn::ParseIncrementalResultLine(
-        "RESULT case=BC3_subrect fmt=BC3_UNORM ok=0 skipped=1 reason=d3d11_no_subrect_update",
+        "RESULT case=doom_et_dynamic_rendering fmt=VK_DYNAMIC_RENDERING ok=0 skipped=1 reason=fallback_vk_renderpass",
         &cname, &fmtStr, &ok, &failed, &skipped, &notRun));
-    assert(cname == "BC3_subrect" && skipped && !ok && !failed && !notRun);
+    assert(cname == "doom_et_dynamic_rendering" && skipped && !ok && !failed && !notRun);
 
     assert(bcn::ParseIncrementalResultLine(
-        "RESULT case=sim_phase8_heap_1m fmt=DX12_SIM ok=0 not_run=1 reason=requires_flag_dx12_heavy",
+        "RESULT case=aaa_enhanced_barriers fmt=DX12_ENHANCED_BARRIERS ok=0 not_run=1 reason=dx12_prereq_pending",
         &cname, &fmtStr, &ok, &failed, &skipped, &notRun));
     assert(notRun && !ok && !failed && !skipped);
 
     assert(bcn::ParseIncrementalResultLine("# summary pass=10 fail=0", &cname, &fmtStr, &ok, &failed, &skipped, &notRun) == false);
 
-    // 7. EstimateVerificationTotals sanity across APIs (incl. PanProbe, Courtyard, --sim=panprobe, and --quick)
+    // 7. EstimateGameSuiteTotals sanity across all 5 real-game APIs (full, quick, and --formats filter)
     {
         bcn::Options opt{};
         opt.full = true;
         int est9 = 0, est11 = 0, est12 = 0, estGl = 0, estVk = 0;
         int fmt9[bcn::DIAG_COUNT]{}, fmt11[bcn::DIAG_COUNT]{}, fmt12[bcn::DIAG_COUNT]{};
-        bcn::EstimateVerificationTotals(opt, bcn::API_DX9, &est9, fmt9);
-        bcn::EstimateVerificationTotals(opt, bcn::API_DX11, &est11, fmt11);
-        bcn::EstimateVerificationTotals(opt, bcn::API_DX12, &est12, fmt12);
-        bcn::EstimateVerificationTotals(opt, bcn::API_GL, &estGl, nullptr);
-        bcn::EstimateVerificationTotals(opt, bcn::API_VK, &estVk, nullptr);
-        assert(est9 == 49 && est11 == 76 && est12 == 79);
-        assert(estGl == 62 && estVk == 62);
-        assert(fmt11[bcn::DIAG_BC1] > 0 && fmt11[bcn::DIAG_BC6H] > 0 && fmt11[bcn::DIAG_BC7] > 0);
+        bcn::EstimateGameSuiteTotals(opt, bcn::API_DX9, &est9, fmt9);
+        bcn::EstimateGameSuiteTotals(opt, bcn::API_DX11, &est11, fmt11);
+        bcn::EstimateGameSuiteTotals(opt, bcn::API_DX12, &est12, fmt12);
+        bcn::EstimateGameSuiteTotals(opt, bcn::API_GL, &estGl, nullptr);
+        bcn::EstimateGameSuiteTotals(opt, bcn::API_VK, &estVk, nullptr);
+        assert(est9 == 5 && est11 == 5 && est12 == 7);
+        assert(estGl == 6 && estVk == 7);
+        assert(fmt9[bcn::DIAG_BC1] == 1 && fmt9[bcn::DIAG_BC7] == 1);
+        assert(fmt11[bcn::DIAG_BC1] == 1 && fmt11[bcn::DIAG_BC5] == 1 && fmt11[bcn::DIAG_BC7] == 1);
+        assert(fmt12[bcn::DIAG_BC6H] == 1 && fmt12[bcn::DIAG_BC7] == 1);
 
-        bcn::Options optNoCourt = opt;
-        setenv("BCNBENCH_NO_COURTYARD", "1", 1);
-        int est9Off = 0, est11Off = 0, estGlOff = 0;
-        bcn::EstimateVerificationTotals(optNoCourt, bcn::API_DX9, &est9Off, nullptr);
-        bcn::EstimateVerificationTotals(optNoCourt, bcn::API_DX11, &est11Off, nullptr);
-        bcn::EstimateVerificationTotals(optNoCourt, bcn::API_GL, &estGlOff, nullptr);
-        unsetenv("BCNBENCH_NO_COURTYARD");
-        assert(est9Off == 45 && est11Off == 72 && estGlOff == 58);
-
-        bcn::Options optCourtOnly{};
-        optCourtOnly.verify = true;
-        optCourtOnly.formats = "courtyard";
-        int estCourt = 0;
-        bcn::EstimateVerificationTotals(optCourtOnly, bcn::API_DX11, &estCourt, nullptr);
-        // 4 courtyard cases + 22 DX11 sim/panprobe rows (matching EstimateVerificationTotals design)
-        assert(estCourt == 26);
-
-        bcn::Options optPp{};
-        optPp.verify = true;
-        optPp.sim = "panprobe";
-        int pp9 = 0, pp11 = 0, pp12 = 0;
-        bcn::EstimateVerificationTotals(optPp, bcn::API_DX9, &pp9, nullptr);
-        bcn::EstimateVerificationTotals(optPp, bcn::API_DX11, &pp11, nullptr);
-        bcn::EstimateVerificationTotals(optPp, bcn::API_DX12, &pp12, nullptr);
-        assert(pp9 == 5 && pp11 == 7 && pp12 == 7);
+        bcn::Options optFmt{};
+        optFmt.verify = true;
+        optFmt.formats = "BC1_UNORM,BC7_UNORM";
+        int fmtOnly11 = 0;
+        bcn::EstimateGameSuiteTotals(optFmt, bcn::API_DX11, &fmtOnly11, nullptr);
+        assert(fmtOnly11 == 2);
 
         bcn::Options optQuick{};
         optQuick.quick = true;
         optQuick.verify = true;
-        int q9 = 0, q11 = 0, q12 = 0;
-        bcn::EstimateVerificationTotals(optQuick, bcn::API_DX9, &q9, nullptr);
-        bcn::EstimateVerificationTotals(optQuick, bcn::API_DX11, &q11, nullptr);
-        bcn::EstimateVerificationTotals(optQuick, bcn::API_DX12, &q12, nullptr);
-        assert(q9 == 5 && q11 == 5 && q12 == 6);
+        int q9 = 0, q11 = 0, q12 = 0, qGl = 0, qVk = 0;
+        bcn::EstimateGameSuiteTotals(optQuick, bcn::API_DX9, &q9, nullptr);
+        bcn::EstimateGameSuiteTotals(optQuick, bcn::API_DX11, &q11, nullptr);
+        bcn::EstimateGameSuiteTotals(optQuick, bcn::API_DX12, &q12, nullptr);
+        bcn::EstimateGameSuiteTotals(optQuick, bcn::API_GL, &qGl, nullptr);
+        bcn::EstimateGameSuiteTotals(optQuick, bcn::API_VK, &qVk, nullptr);
+        assert(q9 == 3 && q11 == 4 && q12 == 4 && qGl == 4 && qVk == 4);
     }
 
     // 7. Stall-abort watchdog: request at >=30s without activity, consumed once

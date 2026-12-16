@@ -1,4 +1,4 @@
-// bcn_unified_report.hpp — Pure C++ DXVK Engage-Log Parser, Incremental RESULT Writer & Unified DXVK+VKD3D Report Aggregator
+// bcn_unified_report.hpp — Pure C++ DXVK Engage-Log Parser, Incremental RESULT Writer & Unified Game Suite Aggregator
 #pragma once
 
 #include "bcn_options.hpp"
@@ -12,7 +12,7 @@
 namespace bcn {
 
 // =========================================================================
-// Incremental ASCII File Writer (append + immediate flush per phase)
+// Incremental ASCII File Writer (append + immediate flush per pass)
 // =========================================================================
 class IncrementalResultWriter {
 public:
@@ -32,7 +32,7 @@ private:
 };
 
 // =========================================================================
-// DXVK / VKD3D Engage-Log Parser (Decision 4 & 6 honesty report)
+// DXVK / VKD3D Engage-Log Parser
 // =========================================================================
 struct DxvkEngageInfo {
     bool logFound = false;
@@ -51,11 +51,12 @@ DxvkEngageInfo CollectDxvkEngageInfoFromPaths(const std::vector<std::string>& ca
 std::string FormatEngageResultComment(const char* apiTag, const DxvkEngageInfo& info);
 
 // =========================================================================
-// Unified Cross-API Result Aggregation (DXVK DX9 + DXVK DX11 + VKD3D DX12)
+// Unified Cross-API Real-Game Suite Aggregation
 // =========================================================================
 struct ParsedApiResult {
-    std::string apiTag;     // "DX9", "DX11", "DX12"
-    std::string layerName;  // "DXVK-DX9", "DXVK-DX11", "VKD3D-DX12"
+    std::string apiTag;     // "DX9", "DX11", "DX12", "GL", "VK"
+    std::string layerName;  // "DXVK-DX9", "DXVK-DX11", "VKD3D-DX12", "Native-GL", "Native-VK"
+    std::string gameTitle;  // Real-game pipeline title
     std::string resultPath;
     bool fileFound = false;
     bool hasSummary = false;
@@ -74,11 +75,8 @@ struct ParsedApiResult {
 
     std::string adapterName;
     std::string engageLine;
-    std::string pipelineBurstNote;
-    std::string vendorHacksNote;
-    std::string modernVkd3dNote;
-    std::string panprobeNote;
-    std::string courtyardNote;
+    std::string featuresNote;
+    std::string gameDigestNote;
     std::vector<std::string> failedCases;
     std::vector<std::string> skippedCases;
 };
@@ -96,12 +94,12 @@ ParsedApiResult LoadAndParseApiResultFile(const std::string& apiTag,
 
 std::string FormatUnifiedSuiteReport(const std::vector<ParsedApiResult>& entries,
                                      const char* archTag,
-                                     bool heavyMode);
+                                     bool quickMode = false);
 
 bool WriteUnifiedSuiteReportFile(const char* path,
                                  const std::vector<ParsedApiResult>& entries,
                                  const char* archTag,
-                                 bool heavyMode);
+                                 bool quickMode = false);
 
 inline const char* UnifiedReportFilename(const char* archTag) {
     if (archTag && std::strcmp(archTag, "linux_x64") == 0) {
@@ -114,15 +112,10 @@ inline const char* UnifiedReportFilename(const char* archTag) {
 }
 
 // =========================================================================
-// Pure Host-Testable Device-Unavailable Schema Emitters (DX9, DX11, GL, VK)
+// Pure Host-Testable Device-Unavailable Emitter for Any Game Suite API
 // =========================================================================
-using SimPhaseRecordFn = std::function<void(const ResultRow& row, bool requiredIfSkipped)>;
+using GameRecordFn = std::function<void(const ResultRow& row, bool requiredIfSkipped)>;
 
-void AppendDx9DeviceUnavailableRows(const Options& opt, const SimPhaseRecordFn& recordRow);
-void AppendDx11DeviceUnavailableRows(const Options& opt, const SimPhaseRecordFn& recordRow);
-void AppendGlDeviceUnavailableRows(const Options& opt, const SimPhaseRecordFn& recordRow);
-void AppendVkDeviceUnavailableRows(const Options& opt, const SimPhaseRecordFn& recordRow);
-bool TryClassifyDx9Non4pxBcSkip(int w, int h, ResultRow& row);
+void AppendGameUnavailableRows(GraphicsApi api, const Options& opt, const GameRecordFn& recordRow);
 
 } // namespace bcn
-

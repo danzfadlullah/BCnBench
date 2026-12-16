@@ -1,6 +1,6 @@
-// bcn_unified_report.cpp — Pure C++ DXVK Engage-Log Parser, Incremental RESULT Writer & Unified Aggregator
+// bcn_unified_report.cpp — Pure C++ DXVK Engage-Log Parser, Incremental RESULT Writer & Unified Game Suite Aggregator
 #include "bcn_unified_report.hpp"
-#include "bcn_courtyard_verify.hpp"
+#include "bcn_bench_verify.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -126,8 +126,6 @@ DxvkEngageInfo ParseDxvkEngageLogText(const std::string& logText, bool logWasFou
         std::string trim = TrimAscii(line);
         std::string low = ToLowerAscii(trim);
 
-        // Example: "info:  DXVK: v2.4.1" or "DXVK: v2.5.1-12-g..."
-        // Only accept strict "DXVK: v<digit>" so lines like "dxvk: Using ..." do not shadow version.
         if (info.dxvkVersion == "unknown") {
             size_t searchFrom = 0;
             while (searchFrom < trim.size()) {
@@ -151,13 +149,11 @@ DxvkEngageInfo ParseDxvkEngageLogText(const std::string& logText, bool logWasFou
             }
         }
 
-        // Example: "info:  Found config env: ..."
         if (low.find("found config env") != std::string::npos ||
             low.find("effective configuration:") != std::string::npos) {
             info.foundConfigEnv = true;
         }
 
-        // Example: "info:  Graphics pipeline libraries supported" or "not supported"
         if (low.find("graphics pipeline librar") != std::string::npos) {
             if (low.find("not supported") != std::string::npos ||
                 low.find("disabled") != std::string::npos) {
@@ -172,7 +168,6 @@ DxvkEngageInfo ParseDxvkEngageLogText(const std::string& logText, bool logWasFou
             info.gplStatus = "supported";
         }
 
-        // Example: "info:  VK_EXT_descriptor_buffer" or "descriptorBuffer: 1"
         if (low.find("descriptorbuffer") != std::string::npos ||
             low.find("vk_ext_descriptor_buffer") != std::string::npos) {
             if (low.find(": 0") != std::string::npos ||
@@ -185,7 +180,6 @@ DxvkEngageInfo ParseDxvkEngageLogText(const std::string& logText, bool logWasFou
             }
         }
 
-        // Example: "info:  Found device: DXVM(Mali-G615 MC2) 0.5.10" or "Adapter: ..." or "Device Name: ..."
         if (info.deviceName == "unknown") {
             const char* markers[] = { "found device:", "adapter:", "device name:" };
             for (const char* m : markers) {
@@ -266,7 +260,7 @@ std::string FormatEngageResultComment(const char* apiTag, const DxvkEngageInfo& 
 }
 
 // =========================================================================
-// Unified Cross-API Result Aggregation
+// Unified Cross-API Real-Game Result Aggregation
 // =========================================================================
 static std::string MapLayerName(const std::string& apiTag) {
     std::string low = ToLowerAscii(apiTag);
@@ -278,6 +272,26 @@ static std::string MapLayerName(const std::string& apiTag) {
     return apiTag;
 }
 
+static std::string MapGameTitle(const std::string& apiTag) {
+    std::string low = ToLowerAscii(apiTag);
+    if (low == "dx9")  return GameTitleForApi(API_DX9);
+    if (low == "dx11") return GameTitleForApi(API_DX11);
+    if (low == "dx12") return GameTitleForApi(API_DX12);
+    if (low == "gl")   return GameTitleForApi(API_GL);
+    if (low == "vk")   return GameTitleForApi(API_VK);
+    return "Real-Game Pipeline";
+}
+
+static bool IsOptionalFeatureCaseName(const std::string& cname) {
+    return cname.find("_sm3_") != std::string::npos ||
+           cname.find("_fl11_1_") != std::string::npos ||
+           cname.find("_sm65_") != std::string::npos ||
+           cname.find("_enhanced_barriers") != std::string::npos ||
+           cname.find("_timeline_bindless") != std::string::npos ||
+           cname.find("_dynamic_rendering") != std::string::npos ||
+           cname.find("_azdo_dsa_mdi") != std::string::npos;
+}
+
 ParsedApiResult ParseApiResultText(const std::string& apiTag,
                                    const std::string& text,
                                    bool fileFound,
@@ -286,6 +300,7 @@ ParsedApiResult ParseApiResultText(const std::string& apiTag,
     ParsedApiResult res{};
     res.apiTag = apiTag;
     res.layerName = MapLayerName(apiTag);
+    res.gameTitle = MapGameTitle(apiTag);
     res.fileFound = fileFound;
     res.hasProcessExit = hasProcessExit;
     res.processExitCode = processExitCode;
@@ -330,7 +345,8 @@ ParsedApiResult ParseApiResultText(const std::string& apiTag,
             std::string kl = ExtractKeyVal(trim, "known_limitation=");
             std::string fc = ExtractKeyVal(trim, "forced=");
             std::string reason = ExtractKeyVal(trim, "reason=");
-            std::string note = ExtractKeyVal(trim, "note=");
+            std::string msVal = ExtractKeyVal(trim, "ms=");
+            std::string deltaVal = ExtractKeyVal(trim, "max_delta=");
 
             if (kl == "first_layer_only" || fc == "1") rowLim++;
 
@@ -338,7 +354,7 @@ ParsedApiResult ParseApiResultText(const std::string& apiTag,
                 rowNotRun++;
             } else if (sk == "1") {
                 rowSkip++;
-                if (res.skippedCases.size() < 8) {
+                if (res.skippedCases.size() < 12) {
                     res.skippedCases.push_back(cname + (reason.empty() ? "" : (":" + reason)));
                 }
             } else if (ok == "1") {
@@ -350,72 +366,38 @@ ParsedApiResult ParseApiResultText(const std::string& apiTag,
                 }
             }
 
-            // Capture key category notes for executive digest
-            if (cname.find("pipeline_burst") != std::string::npos ||
-                cname.find("pso_cache") != std::string::npos) {
-                std::string st = (nr == "1") ? "NOT_RUN" : ((sk == "1") ? "SKIP" : ((ok == "1") ? "PASS" : "FAIL"));
-                res.pipelineBurstNote = cname + "=" + st + (note.empty() ? "" : ("(" + note + ")"));
-            }
-            if (cname.find("dx9_vendor_") != std::string::npos ||
-                cname.find("dx9ex_") != std::string::npos) {
-                std::string st = (nr == "1") ? "NR" : ((sk == "1") ? "SKIP" : ((ok == "1") ? "PASS" : "FAIL"));
-                if (!res.vendorHacksNote.empty()) res.vendorHacksNote += " ";
-                res.vendorHacksNote += cname + "=" + st;
-            }
-            if (cname.rfind("sim_phase8_", 0) == 0 || cname.rfind("sim_phase9_", 0) == 0) {
-                std::string st = (nr == "1") ? "NR" : ((sk == "1") ? "SKIP" : ((ok == "1") ? "PASS" : "FAIL"));
-                if (res.modernVkd3dNote.size() < 200) {
-                    if (!res.modernVkd3dNote.empty()) res.modernVkd3dNote += " ";
-                    res.modernVkd3dNote += cname.substr(11) + "=" + st;
+            std::string st = (nr == "1") ? "NR" : ((sk == "1") ? "SKIP" : ((ok == "1") ? "PASS" : "FAIL"));
+            std::string detail;
+            if (nr == "1" || sk == "1") {
+                if (!reason.empty()) detail = reason;
+            } else if (ok == "1") {
+                if (!msVal.empty()) detail = msVal + "ms";
+                if (!deltaVal.empty() && !IsOptionalFeatureCaseName(cname)) {
+                    if (!detail.empty()) detail += ",";
+                    detail += deltaVal;
+                }
+            } else {
+                if (!reason.empty()) detail = reason;
+                if (!msVal.empty()) {
+                    if (!detail.empty()) detail += ",";
+                    detail += msVal + "ms";
+                }
+                if (!deltaVal.empty() && !IsOptionalFeatureCaseName(cname)) {
+                    if (!detail.empty()) detail += ",";
+                    detail += deltaVal;
                 }
             }
-            if (cname.rfind("sim_d9_panprobe_", 0) == 0 ||
-                cname.rfind("sim_d11_panprobe_", 0) == 0 ||
-                cname.rfind("sim_phase10_panprobe_", 0) == 0 ||
-                cname.rfind("sim_gl_panprobe_", 0) == 0 ||
-                cname.rfind("sim_vk_panprobe_", 0) == 0) {
-                std::string st = (nr == "1") ? "NR" : ((sk == "1") ? "SKIP" : ((ok == "1") ? "PASS" : "FAIL"));
-                size_t pp = cname.find("panprobe_");
-                std::string shortName = (pp != std::string::npos) ? cname.substr(pp + 9) : cname;
-                std::string msVal = ExtractKeyVal(trim, "ms=");
-                std::string tok = shortName + "=" + st;
-                if (!msVal.empty() && nr != "1" && sk != "1") {
-                    tok += "(" + msVal + "ms)";
+
+            std::string tok = cname + "=" + st + (detail.empty() ? "" : ("(" + detail + ")"));
+            if (IsOptionalFeatureCaseName(cname)) {
+                if (res.featuresNote.size() < 512) {
+                    if (!res.featuresNote.empty()) res.featuresNote += " ";
+                    res.featuresNote += tok;
                 }
-                if (res.panprobeNote.size() < 512) {
-                    if (!res.panprobeNote.empty()) res.panprobeNote += " ";
-                    res.panprobeNote += tok;
-                }
-            }
-            if (cname.rfind("courtyard_bc", 0) == 0) {
-                std::string st = (nr == "1") ? "NR" : ((sk == "1") ? "SKIP" : ((ok == "1") ? "PASS" : "FAIL"));
-                std::string shortName = cname.substr(10);
-                std::string msVal = ExtractKeyVal(trim, "ms=");
-                std::string deltaVal = ExtractKeyVal(trim, "max_delta=");
-                std::string tok = shortName + "=" + st;
-                std::string detail;
-                if (nr == "1" || sk == "1") {
-                    if (!reason.empty()) detail = reason;
-                } else if (ok == "1") {
-                    if (!msVal.empty()) detail = msVal + "ms";
-                    if (!deltaVal.empty()) {
-                        if (!detail.empty()) detail += ",";
-                        detail += deltaVal;
-                    }
-                } else {
-                    if (!reason.empty()) detail = reason;
-                    if (!msVal.empty()) {
-                        if (!detail.empty()) detail += ",";
-                        detail += msVal + "ms";
-                    }
-                    if (!deltaVal.empty() && reason == "courtyard_delta_exceeded") {
-                        detail += "," + deltaVal;
-                    }
-                }
-                if (!detail.empty()) tok += "(" + detail + ")";
-                if (res.courtyardNote.size() < 512) {
-                    if (!res.courtyardNote.empty()) res.courtyardNote += " ";
-                    res.courtyardNote += tok;
+            } else {
+                if (res.gameDigestNote.size() < 768) {
+                    if (!res.gameDigestNote.empty()) res.gameDigestNote += " ";
+                    res.gameDigestNote += tok;
                 }
             }
             continue;
@@ -493,15 +475,15 @@ static std::string StripNonAscii(const std::string& s) {
 
 std::string FormatUnifiedSuiteReport(const std::vector<ParsedApiResult>& entries,
                                      const char* archTag,
-                                     bool heavyMode) {
+                                     bool quickMode) {
     std::string out;
     char hdr[512];
     std::snprintf(hdr, sizeof(hdr),
-        "=== BCnBench Unified Translation Suite Report (DXVK + VKD3D-Proton) ===\r\n"
+        "=== BCnBench Real-Game Pipeline Suite Report ===\r\n"
         "Arch      : %s\r\n"
         "Mode      : %s\r\n\r\n",
         archTag ? archTag : "x64",
-        heavyMode ? "heavy (pipeline_burst + dxvk_config_prefer_enable)" : "standard (safe_default)");
+        quickMode ? "quick (core BCn passes)" : "full (real-game shaders + modern features)");
     out += hdr;
 
     int totPass = 0;
@@ -531,10 +513,12 @@ std::string FormatUnifiedSuiteReport(const std::vector<ParsedApiResult>& entries
         char sec[512];
         std::snprintf(sec, sizeof(sec),
             "--- [%s] (%s) ---\r\n"
+            "Game      : %s\r\n"
             "Verdict   : %s (exit=%d%s)\r\n"
             "Counts    : pass=%d fail=%d skipped=%d not_run=%d uploads=%d\r\n",
             e.layerName.c_str(),
             e.apiTag.c_str(),
+            e.gameTitle.empty() ? MapGameTitle(e.apiTag).c_str() : StripNonAscii(e.gameTitle).c_str(),
             verdict,
             e.summaryExitCode,
             e.processDied ? ", subprocess_died_mid_run" : "",
@@ -547,20 +531,11 @@ std::string FormatUnifiedSuiteReport(const std::vector<ParsedApiResult>& entries
         if (!e.engageLine.empty()) {
             out += "Engage    : " + StripNonAscii(e.engageLine) + "\r\n";
         }
-        if (!e.pipelineBurstNote.empty()) {
-            out += "CacheBurst: " + StripNonAscii(e.pipelineBurstNote) + "\r\n";
+        if (!e.featuresNote.empty()) {
+            out += "Features  : " + StripNonAscii(e.featuresNote) + "\r\n";
         }
-        if (!e.vendorHacksNote.empty()) {
-            out += "DX9Hacks  : " + StripNonAscii(e.vendorHacksNote) + "\r\n";
-        }
-        if (!e.modernVkd3dNote.empty()) {
-            out += "VKD3DMod  : " + StripNonAscii(e.modernVkd3dNote) + "\r\n";
-        }
-        if (!e.panprobeNote.empty()) {
-            out += "PanProbe  : " + StripNonAscii(e.panprobeNote) + "\r\n";
-        }
-        if (!e.courtyardNote.empty()) {
-            out += "Courtyard : " + StripNonAscii(e.courtyardNote) + "\r\n";
+        if (!e.gameDigestNote.empty()) {
+            out += "GamePasses: " + StripNonAscii(e.gameDigestNote) + "\r\n";
         }
         if (!e.failedCases.empty()) {
             out += "Failures  : ";
@@ -604,9 +579,9 @@ std::string FormatUnifiedSuiteReport(const std::vector<ParsedApiResult>& entries
 bool WriteUnifiedSuiteReportFile(const char* path,
                                  const std::vector<ParsedApiResult>& entries,
                                  const char* archTag,
-                                 bool heavyMode) {
+                                 bool quickMode) {
     if (!path || path[0] == '\0') return false;
-    std::string body = FormatUnifiedSuiteReport(entries, archTag, heavyMode);
+    std::string body = FormatUnifiedSuiteReport(entries, archTag, quickMode);
     std::FILE* fp = std::fopen(path, "wb");
     if (!fp) return false;
     bool ok = (std::fwrite(body.data(), 1, body.size(), fp) == body.size());
@@ -616,220 +591,15 @@ bool WriteUnifiedSuiteReportFile(const char* path,
 }
 
 // =========================================================================
-// Host-Testable Device-Unavailable Schema Emitters (DX9 & DX11)
+// Host-Testable Device-Unavailable Schema Emitter for Any Game API
 // =========================================================================
-void AppendDx9DeviceUnavailableRows(const Options& opt, const SimPhaseRecordFn& recordRow) {
-    auto emitSkip = [&](int phase, const char* cname, const char* fmt, const char* vke,
-                        int w, int h, const char* mode, bool req, const char* note) {
-        if (!SimPhaseEnabled(opt, phase)) return;
-        ResultRow r{};
-        r.case_name = cname;
-        r.fmt = fmt;
-        r.vke = vke;
-        r.w = w; r.h = h; r.mips = 1; r.layers = 1;
-        r.mode = mode;
-        r.skipped = true;
-        r.reason = "device_unavailable";
-        if (note && note[0] != '\0') r.note = note;
-        recordRow(r, req);
-    };
-
-    emitSkip(0, "sim_d9_phase0_caps", "DX9_CAPS", "Direct3DCreate9Ex", 1, 1, "probe", true, "dx9_device_unavailable");
-    emitSkip(1, "sim_d9_phase1_ffp_sm3", "DX9_FFP_SM3", "VS30_PS30_Instancing", 64, 64, "dxvk", true, "");
-    emitSkip(2, "sim_d9_phase2_pools_stateblock", "DX9_POOLS_SB", "Managed_Dynamic_StateBlock", 64, 64, "dxvk", true, "");
-    emitSkip(3, "sim_d9_phase3_mrt_query_stretch", "DX9_MRT4_QUERY", "MRT4_Occlusion_StretchRect", 64, 64, "dxvk", false, "");
-    emitSkip(5, "sim_d9_phase5_pipeline_burst", "DX9_PIPE_BURST", "ColdWarmStatePermutations", 64, 64, "dxvk", false, "");
-    // D9-4 runs last in DX9 (PresentEx + vendor hacks are informational capability-gated)
-    emitSkip(4, "sim_d9_phase4_dx9ex_intz", "DX9EX_INTZ", "FOURCC_INTZ", 64, 64, "dxvk", false, "");
-    emitSkip(4, "sim_d9_phase4_dx9ex_null_rt", "DX9EX_NULL", "FOURCC_NULL", 64, 64, "dxvk", false, "");
-    emitSkip(4, "sim_d9_phase4_dx9ex_resz_atoc", "DX9EX_RESZ_ATOC", "FOURCC_RESZ_ATOC", 64, 64, "dxvk", false, "");
-
-    // D9-6: PanProbe-adapted DX9 patterns (excluded in --quick)
-    if (IsPanProbePhaseEnabled(opt, API_DX9)) {
-        auto emitPp = [&](const char* cname, const char* fmt, const char* vke) {
-            ResultRow r{};
-            r.case_name = cname;
-            r.fmt = fmt;
-            r.vke = vke;
-            r.w = 64; r.h = 64; r.mips = 1; r.layers = 1;
-            r.mode = "dxvk";
-            r.skipped = true;
-            r.reason = "device_unavailable";
-            recordRow(r, false);
-        };
-        emitPp("sim_d9_panprobe_draw_params", "PP_DRAW_PARAMS", "BaseVertex+StartIndex+Inst");
-        emitPp("sim_d9_panprobe_strip_restart", "PP_STRIP_ISOLATION", "DegenerateTriStripIdx");
-        emitPp("sim_d9_panprobe_border_color", "PP_BORDER_COLOR", "D3DTADDRESS_BORDER");
-        emitPp("sim_d9_panprobe_large_draw", "PP_LARGE_DRAW", "Index32_MultiDraw");
-        emitPp("sim_d9_panprobe_bc_perf", "PP_BC_PERF", "MipChain_ColdWarmBC");
+void AppendGameUnavailableRows(GraphicsApi api, const Options& opt, const GameRecordFn& recordRow) {
+    const auto cases = GameSuiteCases(api, opt);
+    const char* modeLabel = ApiTag(api);
+    for (const auto& spec : cases) {
+        ResultRow r = MakeGameSkippedRow(spec, modeLabel, "device_unavailable", spec.fallbackNote, 0);
+        recordRow(r, spec.requiredByApi);
     }
-
-    if (IsCourtyardVerifyEnabled(opt)) {
-        for (const auto& sp : CourtyardVerifySpecs()) {
-            if (!IsCourtyardCaseEnabled(opt, sp.caseName)) continue;
-            ResultRow r = MakeCourtyardSkippedRow(sp, "device_unavailable");
-            const bool req = (sp.texMode != MODE_BC7);
-            recordRow(r, req);
-        }
-    }
-}
-
-void AppendDx11DeviceUnavailableRows(const Options& opt, const SimPhaseRecordFn& recordRow) {
-    auto emitSkip = [&](int phase, const char* cname, const char* fmt, const char* vke,
-                        int w, int h, const char* mode, bool req, const char* note) {
-        if (!SimPhaseEnabled(opt, phase)) return;
-        ResultRow r{};
-        r.case_name = cname;
-        r.fmt = fmt;
-        r.vke = vke;
-        r.w = w; r.h = h; r.mips = 1; r.layers = 1;
-        r.mode = mode;
-        r.skipped = true;
-        r.reason = "device_unavailable";
-        if (note && note[0] != '\0') r.note = note;
-        recordRow(r, req);
-    };
-
-    emitSkip(0, "sim_d11_phase0_caps", "DX11_CAPS", "D3D11_FEATURE_OPTIONS", 1, 1, "probe", true, "dx11_device_unavailable");
-    emitSkip(1, "sim_d11_phase1_deferred_ctx", "DEFERRED_CMDLIST", "FinishCommandList", 64, 64, "dxvk", true, "");
-    emitSkip(2, "sim_d11_phase2_compute_uav", "CS_UAV_ATOMIC", "StructuredRawTypedUAV", 64, 1, "dxvk", true, "");
-    emitSkip(3, "sim_d11_phase3_indirect_query", "INDIRECT_QUERY", "DrawDispatchIndirect_Occlusion", 64, 64, "dxvk", true, "");
-    emitSkip(3, "sim_d11_phase3_predication", "PREDICATE_QUERY", "D3D11_QUERY_OCCLUSION_PREDICATE", 64, 64, "dxvk", false, "");
-    emitSkip(4, "sim_d11_phase4_gs_streamout", "GS_STREAM_OUT", "SO_Buffer_Readback", 64, 1, "dxvk", false, "");
-    emitSkip(4, "sim_d11_phase4_tessellation", "HULL_DOMAIN_TESS", "PatchControl_3_Quad", 64, 64, "dxvk", false, "");
-    emitSkip(5, "sim_d11_phase5_blend_depth_msaa", "BLEND_DEPTH_MSAA", "DualSrc_PCF_Resolve4x", 64, 64, "dxvk", false, "");
-    emitSkip(6, "sim_d11_phase6_dynmap_copy", "DYNMAP_SUBRES", "MapDiscardNoOverwrite_Copy", 64, 64, "dxvk", true, "");
-    emitSkip(7, "sim_d11_phase7_pipeline_burst", "D3D11_PIPE_BURST", "ColdWarmStatePermutations", 64, 64, "dxvk", false, "");
-    emitSkip(8, "sim_d11_diag_rgba8_array2", "RGBA8_ARRAY2", "Texture2DArray_FullSRV", 64, 64, "dxvk", false, "");
-    emitSkip(8, "sim_d11_diag_bc3_array2_full", "BC3_ARRAY2_FULL", "Texture2DArray_FullSRV", 64, 64, "dxvk", false, "");
-    emitSkip(8, "sim_d11_diag_bc1_3d2_full", "BC1_3D2_FULL", "Texture3D_FullSRV", 64, 64, "dxvk", false, "");
-
-    // D11-8: PanProbe-adapted DX11 patterns (excluded in --quick)
-    if (IsPanProbePhaseEnabled(opt, API_DX11)) {
-        auto emitPp = [&](const char* cname, const char* fmt, const char* vke) {
-            ResultRow r{};
-            r.case_name = cname;
-            r.fmt = fmt;
-            r.vke = vke;
-            r.w = 64; r.h = 64; r.mips = 1; r.layers = 1;
-            r.mode = "dxvk";
-            r.skipped = true;
-            r.reason = "device_unavailable";
-            recordRow(r, false);
-        };
-        emitPp("sim_d11_panprobe_draw_params", "PP_DRAW_PARAMS", "BaseVertex_StartInst");
-        emitPp("sim_d11_panprobe_strip_restart", "PP_STRIP_ISOLATION", "DegenerateTriStripIdx");
-        emitPp("sim_d11_panprobe_border_color", "PP_BORDER_COLOR", "CustomBorderRGBA");
-        emitPp("sim_d11_panprobe_gs_layers_queries", "PP_GS_LAYERS_QUERY", "RTArray_PipeSO_Stats");
-        emitPp("sim_d11_panprobe_large_draw", "PP_LARGE_DRAW", "Index32_MultiDraw");
-        emitPp("sim_d11_panprobe_tess_perf", "PP_TESS_PERF", "QuadFracEven_LowHigh");
-        emitPp("sim_d11_panprobe_bc_perf", "PP_BC_PERF", "MipChain_ColdWarmBC");
-    }
-
-    if (IsCourtyardVerifyEnabled(opt)) {
-        for (const auto& sp : CourtyardVerifySpecs()) {
-            if (!IsCourtyardCaseEnabled(opt, sp.caseName)) continue;
-            ResultRow r = MakeCourtyardSkippedRow(sp, "device_unavailable");
-            recordRow(r, true);
-        }
-    }
-}
-
-void AppendGlDeviceUnavailableRows(const Options& opt, const SimPhaseRecordFn& recordRow) {
-    if (opt.sim.empty() || SimPhaseEnabled(opt, 0)) {
-        ResultRow r{};
-        r.case_name = "sim_gl_phase0_caps";
-        r.fmt = "GL_CAPS";
-        r.vke = "GL_CONTEXT_PROFILE";
-        r.w = 1; r.h = 1; r.mips = 1; r.layers = 1;
-        r.mode = "probe";
-        r.skipped = true;
-        r.reason = "device_unavailable";
-        r.note = "gl_device_unavailable";
-        recordRow(r, true);
-    }
-    if (IsPanProbePhaseEnabled(opt, API_GL)) {
-        auto emitPp = [&](const char* cname, const char* fmt, const char* vke) {
-            ResultRow r{};
-            r.case_name = cname;
-            r.fmt = fmt;
-            r.vke = vke;
-            r.w = 64; r.h = 64; r.mips = 1; r.layers = 1;
-            r.mode = "opengl";
-            r.skipped = true;
-            r.reason = "device_unavailable";
-            recordRow(r, false);
-        };
-        emitPp("sim_gl_panprobe_draw_params", "PP_DRAW_PARAMS", "BaseVertex_BaseInstance");
-        emitPp("sim_gl_panprobe_strip_restart", "PP_STRIP_RESTART", "GL_PRIMITIVE_RESTART_16_32");
-        emitPp("sim_gl_panprobe_border_color", "PP_BORDER_COLOR", "GL_CLAMP_TO_BORDER_RGBA");
-        emitPp("sim_gl_panprobe_gs_layers_queries", "PP_GS_LAYERS_QUERY", "LayeredFBO_PrimGenQuery");
-        emitPp("sim_gl_panprobe_large_draw", "PP_LARGE_DRAW", "Index32_MultiDraw");
-        emitPp("sim_gl_panprobe_tess_perf", "PP_TESS_PERF", "QuadFracEven_LowHigh");
-        emitPp("sim_gl_panprobe_bc_perf", "PP_BC_PERF", "MipChain_ColdWarmBC");
-    }
-
-    if (IsCourtyardVerifyEnabled(opt)) {
-        for (const auto& sp : CourtyardVerifySpecs()) {
-            if (!IsCourtyardCaseEnabled(opt, sp.caseName)) continue;
-            ResultRow r = MakeCourtyardSkippedRow(sp, "device_unavailable");
-            recordRow(r, false);
-        }
-    }
-}
-
-void AppendVkDeviceUnavailableRows(const Options& opt, const SimPhaseRecordFn& recordRow) {
-    if (opt.sim.empty() || SimPhaseEnabled(opt, 0)) {
-        ResultRow r{};
-        r.case_name = "sim_vk_phase0_caps";
-        r.fmt = "VK_CAPS";
-        r.vke = "VkPhysicalDeviceFeatures";
-        r.w = 1; r.h = 1; r.mips = 1; r.layers = 1;
-        r.mode = "probe";
-        r.skipped = true;
-        r.reason = "device_unavailable";
-        r.note = "vk_device_unavailable";
-        recordRow(r, true);
-    }
-    if (IsPanProbePhaseEnabled(opt, API_VK)) {
-        auto emitPp = [&](const char* cname, const char* fmt, const char* vke) {
-            ResultRow r{};
-            r.case_name = cname;
-            r.fmt = fmt;
-            r.vke = vke;
-            r.w = 64; r.h = 64; r.mips = 1; r.layers = 1;
-            r.mode = "vulkan";
-            r.skipped = true;
-            r.reason = "device_unavailable";
-            recordRow(r, false);
-        };
-        emitPp("sim_vk_panprobe_draw_params", "PP_DRAW_PARAMS", "VertexOffset_FirstInstance");
-        emitPp("sim_vk_panprobe_strip_restart", "PP_STRIP_RESTART", "PrimitiveRestart_16_32");
-        emitPp("sim_vk_panprobe_border_color", "PP_BORDER_COLOR", "VK_EXT_custom_border_color");
-        emitPp("sim_vk_panprobe_gs_layers_queries", "PP_GS_LAYERS_QUERY", "LayerView_PipelineStats");
-        emitPp("sim_vk_panprobe_large_draw", "PP_LARGE_DRAW", "Index32_MultiDraw");
-        emitPp("sim_vk_panprobe_tess_perf", "PP_TESS_PERF", "QuadFracEven_LowHigh");
-        emitPp("sim_vk_panprobe_bc_perf", "PP_BC_PERF", "MipChain_ColdWarmBC");
-    }
-
-    if (IsCourtyardVerifyEnabled(opt)) {
-        for (const auto& sp : CourtyardVerifySpecs()) {
-            if (!IsCourtyardCaseEnabled(opt, sp.caseName)) continue;
-            ResultRow r = MakeCourtyardSkippedRow(sp, "device_unavailable");
-            recordRow(r, false);
-        }
-    }
-}
-
-bool TryClassifyDx9Non4pxBcSkip(int w, int h, ResultRow& row) {
-    if (w > 0 && h > 0 && (w % 4) == 0 && (h % 4) == 0) {
-        return false;
-    }
-    row.skipped = true;
-    row.reason = "dx9_non_4px_bcn_unsupported";
-    row.note = "upstream_dxvk_d3d9_requires_mult4";
-    row.max_delta = 0.0f;
-    return true;
 }
 
 } // namespace bcn
