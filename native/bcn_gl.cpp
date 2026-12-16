@@ -1591,11 +1591,23 @@ int RunGameSuiteGl(const Options& opt, const char* out_path,
 
         // Fair reference: CPU decode of the uploaded BC bytes for this case's slot,
         // RAW for the other slots, so the delta isolates driver decode & sampling.
+        const int refSlot = GameMaterialSlotForMode(c.texMode);
+        const bool refTexOk = (refSlot >= 0) && (ren.texRef[refSlot] != 0);
         std::vector<uint8_t> caseRef;
-        bool haveCaseRef = renderModeAndReadback(false, false, false, false, false,
-                                                 caseRef, GameMaterialSlotForMode(c.texMode));
-        const uint8_t* refData = (haveCaseRef && !caseRef.empty()) ? caseRef.data() : refFrame.data();
+        bool haveCaseRef = renderModeAndReadback(false, false, false, false, false, caseRef, refSlot);
+        const uint8_t* refData;
+        if (refTexOk && haveCaseRef && !caseRef.empty()) {
+            refData = caseRef.data();
+        } else {
+            refData = refFrame.data();
+            const char* refWhy = !refTexOk ? "decoded reference texture missing"
+                              : !haveCaseRef ? "case reference readback failed"
+                                             : "case reference readback empty";
+            diag.Record("gl", "case_reference", c.caseName, 0, "raw_source_fallback", refWhy);
+        }
 
+        // Measure only the test frame; the reference render above is outside this window.
+        t0 = std::chrono::steady_clock::now();
         std::vector<uint8_t> testFrame;
         bool okRead = renderModeAndReadback(c.texMode == MODE_BC1, c.texMode == MODE_BC3,
                                             c.texMode == MODE_BC5, c.texMode == MODE_BC6H,

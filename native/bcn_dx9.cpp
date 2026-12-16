@@ -1038,13 +1038,25 @@ int RunGameSuiteDx9(const Options& opt, const char* out_path,
 
         // Fair reference: CPU decode of the uploaded BC bytes for this case's slot,
         // RAW for the other slots, so the delta isolates driver decode & sampling.
+        const int refSlot = GameMaterialSlotForMode(c.texMode);
+        const bool refTexOk = (refSlot >= 0) && (renderer.texRef[refSlot] != nullptr);
         std::vector<uint8_t> caseRef;
         renderer.RenderScene(dev, kGameOffscreenSize, kGameOffscreenSize, camTime,
-                             false, false, false, renderer.sm3Active,
-                             GameMaterialSlotForMode(c.texMode));
+                             false, false, false, renderer.sm3Active, refSlot);
         bool haveCaseRef = ReadbackDx9Offscreen(dev, rtSurf, sysSurf, kGameOffscreenSize, kGameOffscreenSize, caseRef);
-        const uint8_t* refData = (haveCaseRef && !caseRef.empty()) ? caseRef.data() : refFrame.data();
+        const uint8_t* refData;
+        if (refTexOk && haveCaseRef && !caseRef.empty()) {
+            refData = caseRef.data();
+        } else {
+            refData = refFrame.data();
+            const char* refWhy = !refTexOk ? "decoded reference texture missing"
+                              : !haveCaseRef ? "case reference readback failed"
+                                             : "case reference readback empty";
+            diag.Record("dx9", "case_reference", c.caseName, 0, "raw_source_fallback", refWhy);
+        }
 
+        // Measure only the test frame; the reference render above is outside this window.
+        t0 = std::chrono::steady_clock::now();
         std::vector<uint8_t> testFrame;
         renderer.RenderScene(dev, kGameOffscreenSize, kGameOffscreenSize, camTime,
                              c.texMode == MODE_BC1,

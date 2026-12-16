@@ -2210,12 +2210,24 @@ int RunGameSuiteVk(const Options& opt, const char* out_path,
 
         // Fair reference: CPU decode of the uploaded BC bytes for this case's slot,
         // RAW for the other slots, so the delta isolates driver decode & sampling.
+        const bool refTexOk = (ren.dsRefMode[c.texMode] != VK_NULL_HANDLE);
+        VkDescriptorSet refDs = refTexOk ? ren.dsRefMode[c.texMode] : ren.dsMode[MODE_RAW];
         std::vector<uint8_t> caseRef;
-        VkDescriptorSet refDs = ren.dsRefMode[c.texMode] ? ren.dsRefMode[c.texMode] : ren.dsMode[MODE_RAW];
         bool haveCaseRef = ren.RenderOffscreenReadback(refDs, false,
                                                        kGameOffscreenSize, kGameOffscreenSize, camTime, caseRef);
-        const uint8_t* refData = (haveCaseRef && !caseRef.empty()) ? caseRef.data() : refFrame.data();
+        const uint8_t* refData;
+        if (refTexOk && haveCaseRef && !caseRef.empty()) {
+            refData = caseRef.data();
+        } else {
+            refData = refFrame.data();
+            const char* refWhy = !refTexOk ? "decoded reference texture missing"
+                              : !haveCaseRef ? "case reference readback failed"
+                                             : "case reference readback empty";
+            diag.Record("vk", "case_reference", c.caseName, 0, "raw_source_fallback", refWhy);
+        }
 
+        // Measure only the test frame; the reference render above is outside this window.
+        t0 = std::chrono::steady_clock::now();
         std::vector<uint8_t> testFrame;
         const bool okRead = ren.RenderOffscreenReadback(ren.dsMode[c.texMode], false,
                                                       kGameOffscreenSize, kGameOffscreenSize, camTime, testFrame);
